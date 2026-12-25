@@ -1171,7 +1171,7 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
             ok(Value::from(format!("[{}]", rows.join("; ")).as_str()))
         }
         "string" => { let m = first(&a)?; ok(Arr::new(m.dims.clone(), m.data.iter().map(text).collect::<Vec<String>>()).into()) }
-        "num2str" | "sprintf" | "fprintf" | "disp" | "strcat" | "mat2str" | "error" | "warning" if name != "disp" => {
+        "num2str" | "int2str" | "sprintf" | "fprintf" | "disp" | "strcat" | "mat2str" | "error" | "warning" if name != "disp" => {
             let v = a.iter().map(|v| if let Value::Sym(m) = v {
                 Ok(match to_double(m) { Ok(t) if name != "num2str" || m.data.iter().all(|e| e.rat().is_none()) || m.data.len() > 1 => t.into(), _ => Value::from(text(one_of(m)?).as_str()) })
             } else { Ok(v.clone()) }).collect::<R<Vec<_>>>()?;

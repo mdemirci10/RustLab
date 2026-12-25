@@ -265,6 +265,16 @@ pub fn assume(v: &str, a: Option<Assume>) {
 pub fn assumed(v: &str) -> Assume {
     ASSUMED.with_borrow(|m| m.get(v).copied().unwrap_or_default())
 }
+/// Known to be an integer, also by assumption.
+fn is_integer(e: &S) -> bool {
+    match &**e {
+        Sx::Num(_) => e.int().is_some(),
+        Sx::Var(v) => assumed(v).int,
+        Sx::Add(v) | Sx::Mul(v) => v.iter().all(is_integer),
+        Sx::Pow(b, k) => is_integer(b) && k.int().is_some_and(|k| k > 0),
+        _ => false,
+    }
+}
 pub fn all_assumed() -> Vec<(Rc<str>, Assume)> {
     ASSUMED.with_borrow(|m| m.iter().map(|(k, a)| (k.clone(), *a)).collect())
 }
@@ -820,6 +830,9 @@ pub fn mul(v: Vec<S>) -> S {
 }
 
 pub fn pow(b: &S, e: &S) -> S {
+    if b.int() == Some(-1) && e.cx().is_none() && is_integer(&(e * q(1, 2))) {
+        return n(1);
+    }
     if b.is_nan() || e.is_nan() {
         return nan();
     }
@@ -1150,6 +1163,13 @@ fn fun1(name: &str, u: &S) -> Option<S> {
                     _ if k.is_int() => inf(),
                     _ => { let r = sin_pi(&k, true) / sin_pi(&k, false); if r.any(&mut |e| e.arg("sin").is_some()) { raw("cot", vec![u.clone()]) } else { poly::expand(&r) } }
                 });
+            }
+            // sin(n*pi) for integers n
+            if u.any(&mut |k| matches!(**k, Sx::Const(K::Pi))) {
+                let k = u / pi();
+                if is_integer(&k) {
+                    return Some(match name { "cos" => pow(&n(-1), &k), "cot" => inf(), _ => n(0) });
+                }
             }
             // Take whole quarter turns out of a sum.
             if let Sx::Add(v) = &**u {

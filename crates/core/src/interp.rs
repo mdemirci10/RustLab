@@ -1313,6 +1313,9 @@ impl Interp {
         self.call_user(&f, vec![v, crate::classes::subs_struct(&steps)], nargout).map(Some)
     }
     fn case_eq(&mut self, v: &Value, c: &Value) -> bool {
+        if matches!(v, Value::Sym(_)) || matches!(c, Value::Sym(_)) {
+            return crate::sym::same(v, c);
+        }
         if matches!(v, Value::Obj(_)) || matches!(c, Value::Obj(_)) {
             return self.binary(BinOp::Eq, v, c).and_then(|r| r.is_true()).unwrap_or(false);
         }

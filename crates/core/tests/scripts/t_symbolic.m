@@ -291,3 +291,11 @@ assert(ok)
 ok = false;
 try, sym(1)/0; catch, ok = true; end
 assert(ok)
+syms j1 integer
+same(cos(j1*sym(pi)), '(-1)^j1')
+same(sin(j1*sym(pi)), '0')
+switch sym(7), case 7, ok = true; otherwise, ok = false; end
+assert(ok)
+total = sym(0);
+for i = 1:sym(3), total = total + x^i; end
+same(total, 'x^3 + x^2 + x')
