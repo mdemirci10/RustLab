@@ -429,6 +429,12 @@ fn every_block_draws() {
     click(&mut h, "Hide Library Browser");
     click(&mut h, "Fit View");
     shot(&mut h, "model-blocks");
+    if std::env::var_os("RUSTLAB_SHOTS").is_some() {
+        for (i, c) in [(300.0, 200.0), (850.0, 200.0), (300.0, 560.0), (850.0, 560.0), (300.0, 920.0), (850.0, 920.0)].iter().enumerate() {
+            h.state_mut().diagrams[0].look_at(egui::pos2(c.0, c.1), 1.7);
+            shot(&mut h, &format!("blocks-{i}"));
+        }
+    }
     click(&mut h, "Model Settings");
     shot(&mut h, "model-settings");
 }
@@ -723,4 +729,74 @@ fn model_charts() {
     shot(&mut h, "chart-active");
     click(&mut h, "As text");
     shot(&mut h, "chart-text");
+}
+#[test]
+fn model_scopes_follow_the_run() {
+    let mut h = start();
+    console(&mut h, "new_system('live'); add_block('built-in/Clock','live/t'); add_block('built-in/Scope','live/s'); add_line('live','t/1','s/1'); set_param('live','Solver','ode4','FixedStep','1e-3','StopTime','2e3'); open_system('live');");
+    // An empty window before the run; closed, it can be opened again while the simulation is held.
+    let s = spot(&h, "s", None);
+    click_at(&mut h, s, 2);
+    idle(&mut h);
+    assert_eq!(h.state().figs.len(), 1, "{}", text(&h));
+    console(&mut h, "close all");
+    assert!(h.state().figs.is_empty());
+    click(&mut h, "Step Forward");
+    wait(&mut h, "the first step", |a| a.engine.control.pause.load(Ordering::Relaxed) && a.engine.control.time.load(Ordering::Relaxed) > 0);
+    click_at(&mut h, s, 2);
+    wait(&mut h, "a scope", |a| !a.figs.is_empty());
+    // How far the curve reaches.
+    let last = |a: &App| a.figs.values().flat_map(|f| &f.fig.axes).flat_map(|x| &x.items).filter_map(|i| if let rustlab_core::plot::Kind::Line(l) = &i.kind { l.x.last().copied() } else { None }).fold(0.0, f64::max);
+    let first = last(h.state());
+    // The scope's window lies over the button here.
+    h.get_by_label("Continue").click_accesskit();
+    h.run_steps(2);
+    wait(&mut h, "a longer curve", |a| a.busy && last(a) > first + 1.0);
+    shot(&mut h, "scope-live");
+    h.get_all_by_label("Stop").last().unwrap().click_accesskit();
+    h.run_steps(2);
+    idle(&mut h);
+}
+#[test]
+fn model_links_and_files() {
+    let mut h = start();
+    let dir = std::env::temp_dir().join(format!("rl_links_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.display();
+    console(&mut h, &format!("new_system('parts','Library'); add_block('built-in/SubSystem','parts/Twice'); save_system('parts','{d}/parts.slx'); new_system('uses'); add_block('parts/Twice','uses/tw'); add_block('built-in/Constant','uses/c'); add_line('uses','c/1','tw/1'); save_system('uses','{d}/uses.slx'); close_system('uses'); close_system('parts');"));
+    assert!(h.state().diagrams.is_empty());
+    h.state_mut().open_doc(&dir.join("uses.slx"));
+    idle(&mut h);
+    assert!(!h.state().diagrams.is_empty(), "{}", text(&h));
+    idle(&mut h);
+    assert_eq!(root(&h).blocks.len(), 2, "{}", text(&h));
+    // What comes from the library can be looked at, not changed.
+    let tw = root(&h).find("tw").unwrap();
+    let p = spot(&h, "tw", None);
+    click_at(&mut h, p, 2);
+    assert_eq!(h.state().diagrams[0].at, [tw]);
+    let p = spot(&h, "In1", None);
+    click_at(&mut h, p, 1);
+    let before = root(&h);
+    h.key_press(Key::Delete);
+    h.run_steps(2);
+    assert_eq!(root(&h), before);
+    assert!(h.state().diagrams[0].error.contains("Break the link"), "{}", h.state().diagrams[0].error);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+#[test]
+fn model_example_with_a_chart() {
+    let mut h = start();
+    h.state_mut().open_doc(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/heating.slx"));
+    wait(&mut h, "the model", |a| !a.busy && !a.diagrams.is_empty());
+    h.run_steps(3);
+    h.get_all_by_label("Run").last().unwrap().click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    assert_eq!(h.state().figs.len(), 1);
+    shot(&mut h, "heating");
+    let c = spot(&h, "Controller", None);
+    click_at(&mut h, c, 2);
+    shot(&mut h, "heating-chart");
 }

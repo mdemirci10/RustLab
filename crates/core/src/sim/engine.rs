@@ -1894,7 +1894,7 @@ impl Sim {
         c.time.store(t.to_bits(), Ordering::Relaxed);
         let held = c.pause.load(Ordering::Relaxed);
         let now = Instant::now();
-        if now >= w.next || held {
+        if now >= w.next || held || !c.wanted.lock().unwrap().is_empty() {
             let mut v = c.values.lock().unwrap();
             for (p, n) in &self.displays {
                 v.0.insert(p.clone(), self.y[self.nodes[*n].ins[0]].clone());
@@ -1914,6 +1914,9 @@ impl Sim {
         while c.pause.load(Ordering::Relaxed) && !c.stop.load(Ordering::Relaxed) {
             if it.interrupt.load(Ordering::Relaxed) {
                 return err_id("RustLab:interrupt", "Operation terminated by user");
+            }
+            if !c.wanted.lock().unwrap().is_empty() {
+                commands::refresh(it, &self.model, o)?;
             }
             if c.steps.load(Ordering::Relaxed) > 0 {
                 c.steps.fetch_sub(1, Ordering::Relaxed);

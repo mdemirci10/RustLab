@@ -710,6 +710,8 @@ pub struct Control {
     pub live: std::sync::atomic::AtomicBool,
     /// Latest values of Display blocks, and active states of charts, by block path.
     pub values: std::sync::Mutex<(BTreeMap<String, Vec<f64>>, BTreeMap<String, Vec<String>>)>,
+    /// Scopes to open although the simulation is still running.
+    pub wanted: std::sync::Mutex<Vec<String>>,
     /// Signals of the models built last, by block path.
     pub ports: std::sync::Mutex<BTreeMap<String, Vec<PortInfo>>>,
 }

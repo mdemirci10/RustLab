@@ -511,13 +511,11 @@ fn picture(p: &Painter, r: Rect, b: &Block, k: f32, line: Color32, paper: Color3
             d.ports(b, &["f"], &["z"]);
         }
         "Assignment" => {
-            d.text("Y(E)=U");
-            d.ports(b, &["Y₀", "U"], &[]);
+            d.ports(b, &["Y₀", "U"], &["Y(E)=U"]);
         }
         "Find" => d.two("find", "u≠0"),
         "MinMaxRunningResettable" => {
-            d.text(&format!("{}(u,y)", g("Function")));
-            d.ports(b, &["u", "R"], &["y"]);
+            d.ports(b, &["u", "R"], &[&format!("{}(u,y)", g("Function"))]);
         }
         "PermuteDimensions" => d.two("permute", g("Order")),
         "Reshape" => d.text("U(:)"),
@@ -613,9 +611,8 @@ fn picture(p: &Painter, r: Rect, b: &Block, k: f32, line: Color32, paper: Color3
             d.seg((0.45, 0.5), (1.0, 0.5));
         }
         "BusAssignment" => {
-            d.text("Bus :=");
             let v = named(g("AssignedSignals"));
-            d.ports(b, &std::iter::once("Bus").chain(v.iter().map(|s| s.rsplit('.').next().unwrap_or(s))).collect::<Vec<_>>(), &["Bus"]);
+            d.ports(b, &std::iter::once("Bus").chain(v.iter().map(|s| s.rsplit('.').next().unwrap_or(s))).collect::<Vec<_>>(), &[":="]);
         }
         "DataStoreRead" | "DataStoreWrite" => d.text(g("DataStoreName")),
         "CompareToConstant" => d.text(&format!("{} {}", g("relop"), g("const"))),

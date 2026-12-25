@@ -351,7 +351,10 @@ fn to_file(it: &mut Interp, name: &str, f: &Stored, t: &[f64]) -> R<()> {
 /// Show what has been computed so far, while a simulation runs.
 pub(super) fn refresh(it: &mut Interp, model: &str, o: &engine::Outcome) -> R<()> {
     let own = format!("{model}/");
-    let shown: Vec<String> = it.sim.scopes.iter().filter(|(p, n)| p.starts_with(&own) && it.gfx.figs.contains_key(n)).map(|x| x.0.clone()).chain(o.open.iter().filter(|p| !it.sim.scopes.contains_key(*p)).cloned()).collect();
+    let wanted = std::mem::take(&mut *it.sim.control.wanted.lock().unwrap());
+    let mut shown: Vec<String> = it.sim.scopes.iter().filter(|(p, n)| p.starts_with(&own) && it.gfx.figs.contains_key(n)).map(|x| x.0.clone()).chain(o.open.iter().filter(|p| !it.sim.scopes.contains_key(*p)).cloned()).collect();
+    let more: Vec<String> = wanted.into_iter().filter(|p| !shown.contains(p)).collect();
+    shown.extend(more);
     let t = Arc::new(o.t.clone());
     for p in shown {
         if let Some((_, q)) = o.scopes.iter().find(|s| s.0 == p) {
@@ -368,9 +371,8 @@ pub fn open_scope(it: &mut Interp, path: &str) -> R<()> {
     let path = &plain_name(path);
     let (m, at) = locate(it, path)?;
     let xy = at.split_last().and_then(|(id, up)| it.sim.models[&m].system(up)?.blocks.get(id)).is_some_and(|b| b.kind == "XYGraph");
-    let Some((t, tr)) = it.sim.traces.get(path).cloned() else {
-        return err_id("Simulink:Commands:NoScopeData", format!("Run the model first: '{path}' has no signals to show."));
-    };
+    // Before the first run the window is empty; the run then fills it.
+    let trace = it.sim.traces.get(path).cloned();
     let before = it.gfx.current;
     let old = it.sim.scopes.get(path).copied().filter(|n| it.gfx.figs.contains_key(n));
     match old {
@@ -385,6 +387,10 @@ pub fn open_scope(it: &mut Interp, path: &str) -> R<()> {
     let n = it.gfx.current;
     it.gfx.fig().name = parts(path).pop().unwrap_or_default();
     it.sim.scopes.insert(path.into(), n);
+    let Some((t, tr)) = trace else {
+        it.call("axes", vec![], 0)?;
+        return Ok(());
+    };
     let w: usize = tr.ports.iter().map(|p| p.0).sum();
     let all = columns(&tr.data, w);
     let rows = t.len();

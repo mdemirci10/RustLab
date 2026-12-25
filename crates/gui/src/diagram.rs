@@ -511,8 +511,11 @@ impl Diagram {
             "SubSystem" if b.mask.as_ref().is_none_or(|m| m.params.is_empty()) => self.look_inside(id),
             "Chart" => self.look_inside(id),
             "Scope" | "XYGraph" => {
+                let p = block_path(&self.path(), b);
                 if !busy {
-                    self.acts.push(Act::Scope(block_path(&self.path(), b)));
+                    self.acts.push(Act::Scope(p));
+                } else if self.running {
+                    self.control.wanted.lock().unwrap().push(p);
                 }
             }
             "ModelReference" if !b.get("ModelName").is_empty() => {
@@ -928,6 +931,11 @@ impl Diagram {
             Some((true, i)) => p2(b.out_at(i)),
             Some((false, i)) => p2(b.in_at(i)),
         })
+    }
+    #[cfg(test)]
+    pub fn look_at(&mut self, c: Pos2, zoom: f32) {
+        self.zoom = zoom;
+        self.origin = c.to_vec2() - self.canvas.size() / 2.0 / zoom;
     }
     #[cfg(test)]
     pub fn chart_spot(&self, state: &str) -> Rect {
