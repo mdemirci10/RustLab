@@ -1,0 +1,22 @@
+//! Runs every script in tests/scripts; the scripts check themselves with assert.
+mod common;
+use std::path::Path;
+
+fn script(name: &str) {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts").join(name);
+    let name = name.to_string();
+    // Recursion tests need the same large stack the programs use.
+    std::thread::Builder::new()
+        .stack_size(512 << 20)
+        .spawn(move || {
+            let mut s = common::Session::new();
+            if let Err(e) = s.it.run_script(&p) {
+                panic!("{name}: {}", e.report());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+macro_rules! scripts { ($($n:ident),+) => { $( #[test] fn $n() { script(concat!("t_", stringify!($n), ".m")); } )+ }; }
+scripts!(language, matrices, text, containers, numeric, errors, files);
