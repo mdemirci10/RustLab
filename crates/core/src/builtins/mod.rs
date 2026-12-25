@@ -5,15 +5,21 @@ use std::collections::HashMap;
 
 mod array;
 mod data;
+mod dates;
 mod extra;
 mod graphics;
+mod hdf5;
+mod images;
 pub mod io;
 mod lang;
 mod matfile;
 mod math;
+mod mex;
 mod numeric;
 mod sets;
 mod strings;
+mod symbolic;
+mod ui;
 
 pub use io::Files;
 pub use lang::exception;
@@ -59,6 +65,11 @@ pub fn table() -> Table {
     extra::register(&mut t);
     io::register(&mut t);
     graphics::register(&mut t);
+    dates::register(&mut t);
+    images::register(&mut t);
+    symbolic::register(&mut t);
+    mex::register(&mut t);
+    ui::register(&mut t);
     crate::sim::commands::register(&mut t);
     t
 }

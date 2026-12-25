@@ -338,6 +338,11 @@ const LIB: &[(&str, &str)] = &[
     ("event.listener", include_str!("builtins/classes/listener.m")),
 ];
 
+/// Names of the classes provided by the program.
+pub fn lib_names() -> impl Iterator<Item = &'static str> {
+    LIB.iter().map(|x| x.0)
+}
+
 impl Interp {
     /// The class of the given name, loading its file when needed.
     pub fn class(&mut self, n: &str) -> R<Option<Rc<ClassDef>>> {

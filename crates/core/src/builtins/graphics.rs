@@ -955,6 +955,9 @@ pub fn register(t: &mut Table) {
             return err("Not enough input arguments.");
         }
         let (x, y, z, _) = grids(&a)?;
+        if z.re.len() > 1 << 25 {
+            return err("The matrix has too many points for contour lines.");
+        }
         let l = match lv {
             Some(v) if v.numel() == 1 => { let k = v.index_size()?; let (lo, hi) = (z.re.iter().copied().fold(f64::INFINITY, f64::min), z.re.iter().copied().fold(f64::NEG_INFINITY, f64::max)); (1..=k).map(|i| lo + (hi - lo) * i as f64 / (k + 1) as f64).collect() }
             Some(v) => num(&v)?.re.clone(),

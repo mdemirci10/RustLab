@@ -1,0 +1,27 @@
+% Sparse matrices.
+S = sparse([1 2 3 1], [1 2 3 3], [4 5 6 7]);
+F = [4 0 7; 0 5 0; 0 0 6];
+assert(issparse(S) && isequal(full(S), F) && isequal(S, F) && nnz(S) == 4 && strcmp(class(S), 'double'));
+assert(isequal(size(S), [3 3]) && numel(S) == 9 && isequal(full(S'), F') && isequal(full(S * S), F * F));
+assert(norm(S \ [1;2;3] - F \ [1;2;3]) < 1e-12 && isequal(S * [1;2;3], F * [1;2;3]) && isequal([1 2 3] * S, [1 2 3] * F));
+assert(issparse(S * 2) && issparse(S .* S) && issparse(S + S) && ~issparse(S + 1) && issparse(S > 5));
+assert(isequal(full(S - 2 * S), -F) && isequal(full(S .^ 2), F .^ 2) && isequal(full(S & F), F ~= 0) && isequal(S / 2, F / 2));
+T = S; T(2, 3) = 9; T(1, 1) = 0; G = F; G(2, 3) = 9; G(1, 1) = 0; assert(isequal(T, G) && nnz(T) == 4);
+T(5, 5) = 1; assert(isequal(size(T), [5 5]) && T(5, 5) == 1); T(:, 2) = []; assert(isequal(size(T), [5 4]));
+assert(isequal(full(S(:, 3)), F(:, 3)) && isequal(full(S([3 1], :)), F([3 1], :)) && isequal(full(S(:)), F(:)) && isequal(full(S(F > 5)), F(F > 5)));
+[i, j, v] = find(S); assert(isequal([i j v], [1 1 4; 2 2 5; 1 3 7; 3 3 6]));
+assert(isequal(full(sum(S)), sum(F)) && isequal(full(sum(S, 2)), sum(F, 2)) && isequal(full(diag(S)), diag(F)) && trace(S) == 15);
+assert(isequal(full([S; S]), [F; F]) && isequal(full([S S]), [F F]) && isequal(full(kron(S, S)), kron(F, F)));
+assert(isequal(full(speye(3)), eye(3)) && isequal(full(sparse(2, 3)), zeros(2, 3)) && isequal(full(tril(S)), tril(F)) && isequal(nonzeros(S), [4;5;7;6]));
+assert(isequal(full(abs(-S)), F) && norm(S, 1) == norm(F, 1) && abs(det(S) - det(F)) < 1e-9 && isequal(max(S), max(F)));
+n = 20; e = ones(n^2, 1);
+A = spdiags([-e -e 4*e -e -e], [-n -1 0 1 n], n^2, n^2);
+b = A * e; assert(norm(A \ b - e) < 1e-10 && isequal(size(spdiags(A), 2), 5));
+[x, flag] = pcg(A, b, 1e-10, 200); assert(flag == 0 && norm(x - e) < 1e-7);
+[x, flag] = gmres(A, b, [], 1e-10, 100); assert(flag == 0 && norm(x - e) < 1e-6);
+[x, flag] = bicgstab(A, b, 1e-10, 200); assert(flag == 0 && norm(x - e) < 1e-6);
+P = sparse([0 1; 1 0]); assert(isequal(P \ [1; 2], [2; 1]));
+Z = sparse([1 2], [1 2], [1+2i 3]); assert(isequal(full(Z'), [1-2i 0; 0 3]) && ~isreal(Z));
+assert(isequal(sort(eigs(A, 3)), sort(eigs(full(A), 3))));
+c = cellfun(@issparse, {S, F}); assert(isequal(c, [true false]));
+assert(contains(evalc('S'), '(1,3)       7'));

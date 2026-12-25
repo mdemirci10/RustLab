@@ -150,8 +150,7 @@ pub struct Interp {
     pub frames: Vec<Frame>,
     pub globals: Scope,
     builtins: HashMap<&'static str, Builtin>,
-    /// Library functions written in the language itself.
-    lib: Rc<FileCtx>,
+    lib: Library,
     base_ctx: Rc<FileCtx>,
     /// Directories searched for .m files after the current directory.
     pub path: Vec<PathBuf>,
@@ -188,7 +187,7 @@ impl Interp {
             frames: vec![Frame::default()],
             globals: Default::default(),
             builtins: builtins::table(),
-            lib: library(),
+            lib: Library::new(),
             base_ctx: Default::default(),
             path: vec![],
             dir_cache: HashMap::new(),
@@ -238,15 +237,13 @@ impl Interp {
     }
     pub fn builtin_names(&self) -> Vec<&'static str> {
         let mut v: Vec<_> = self.builtins.keys().copied().collect();
-        v.extend(LIB.lines().filter_map(|l| l.strip_prefix("function ")).map(|l| {
-            let l = l.split_once(" = ").map_or(l, |x| x.1);
-            &l[..l.find(['(', ',']).unwrap_or(l.len())]
-        }));
+        v.extend(self.lib.names());
+        v.extend(crate::classes::lib_names().filter(|n| !n.contains('.')));
         v.sort_unstable();
         v
     }
     pub fn is_builtin(&self, n: &str) -> bool {
-        self.builtins.contains_key(n) || self.lib.funcs.borrow().contains_key(n)
+        self.builtins.contains_key(n) || self.lib.index.contains_key(n)
     }
 
     /// Refresh the index of .m files reachable by name.
@@ -1072,6 +1069,8 @@ impl Interp {
                 }
                 Ok(t.re[0] != 0.0)
             }
+            Value::Sparse(s) if s.m * s.n == 1 => Ok(!s.re.is_empty()),
+            Value::Obj(o) if o.number().is_some_and(|t| t.is_scalar()) => v.is_true(),
             _ => err_id("MATLAB:nonLogicalConditional", "Operands to the logical AND (&&) and OR (||) operators must be convertible to logical scalar values. Use the ANY or ALL functions to reduce operands to logical scalar values."),
         }
     }
@@ -1396,8 +1395,7 @@ impl Interp {
             r.truncate(nargout.max(1));
             return Ok(r);
         }
-        let f = self.lib.funcs.borrow().get(n).cloned();
-        if let Some(f) = f {
+        if let Some(f) = self.lib.get(n) {
             return self.call_user(&f, args, nargout);
         }
         if let Some((c, m)) = n.rsplit_once('.') {
@@ -1600,14 +1598,58 @@ impl Interp {
 pub const NARGIN: &str = "#nargin";
 pub const NARGOUT: &str = "#nargout";
 
-const LIB: &str = include_str!("builtins/lib.m");
-fn library() -> Rc<FileCtx> {
-    let ctx = Rc::new(FileCtx::default());
-    let (funcs, _) = split_program(parse(LIB).expect("the library must parse"), &ctx);
-    for f in funcs {
-        ctx.funcs.borrow_mut().insert(f.def.name.clone(), f);
+/// Library functions written in the language itself.
+const LIBS: &[&str] = &[
+    include_str!("builtins/lib/base.m"),
+    include_str!("builtins/lib/data.m"),
+    include_str!("builtins/lib/sparse.m"),
+    include_str!("builtins/lib/control.m"),
+    include_str!("builtins/lib/signal.m"),
+    include_str!("builtins/lib/image.m"),
+    include_str!("builtins/lib/stats.m"),
+    include_str!("builtins/lib/optim.m"),
+];
+/// Functions of every library file. The files are parsed when first used.
+pub struct Library {
+    index: HashMap<&'static str, usize>,
+    files: Vec<Option<Rc<FileCtx>>>,
+}
+impl Library {
+    fn new() -> Self {
+        let mut index = HashMap::new();
+        for (k, src) in LIBS.iter().enumerate() {
+            for l in src.lines().filter_map(|l| l.strip_prefix("function ")) {
+                let head = l.split(['%', ';']).next().unwrap();
+                // `[a, b] = name(...)`, `a = name(...)` or `name(...)`
+                let head = match head.split_once('=') {
+                    Some((a, b)) if !a.contains('(') => b,
+                    _ => head,
+                };
+                let n = head.trim();
+                index.insert(&n[..n.find(['(', ',', ' ']).unwrap_or(n.len())], k);
+            }
+        }
+        Library { index, files: vec![None; LIBS.len()] }
     }
-    ctx
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        // A trailing underscore marks helpers.
+        self.index.keys().copied().filter(|n| !n.ends_with('_'))
+    }
+    fn get(&mut self, n: &str) -> Option<Rc<UserFunc>> {
+        #[cfg(test)]
+        LIBS.iter().for_each(|s| drop(parse(s).expect("the library must parse")));
+        let k = *self.index.get(n)?;
+        let ctx = self.files[k].get_or_insert_with(|| {
+            let ctx = Rc::new(FileCtx::default());
+            let (funcs, _) = split_program(parse(LIBS[k]).unwrap_or_else(|e| panic!("library file {k}: {}", e.msg)), &ctx);
+            for f in funcs {
+                ctx.funcs.borrow_mut().insert(f.def.name.clone(), f);
+            }
+            ctx
+        });
+        let f = ctx.funcs.borrow().get(n).cloned();
+        f
+    }
 }
 /// The first function defined in `src`, able to call the others there.
 pub fn function_from(src: &str) -> R<Value> {
