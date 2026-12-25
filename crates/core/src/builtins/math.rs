@@ -330,6 +330,7 @@ pub fn register(t: &mut Table) {
     });
     def!(t, "complex", 1, 2, |it, a, n| {
         let x = num(&a[0])?;
+        if a.len() == 1 && x.im.is_some() { return one(x.clone()) }
         let z = 0.0.into();
         let y = num(a.get(1).unwrap_or(&z))?;
         let (d, v) = ops::broadcast(&x.dims, &y.dims, |i, j| (x.re[i], y.re[j]))?;

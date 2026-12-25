@@ -159,13 +159,6 @@ function y = detrend(x, n)
     y = c - a * (a \ c);
     if isrow(x), y = y.'; end
 end
-function y = medfilt1(x, n)
-    if nargin < 2, n = 3; end
-    b = floor(n / 2); f = n - 1 - b;
-    p = [zeros(1, b), x(:).', zeros(1, f)];
-    y = x;
-    for k = 1:numel(x), y(k) = median(p(k:k+n-1)); end
-end
 function s = skewness(x)
     if isvector(x), x = x(:); end
     d = x - mean(x);
@@ -200,13 +193,6 @@ function x = norminv(p, m, s)
     if nargin < 3, s = 1; end
     x = m + s * sqrt(2) * erfinv(2 * p - 1);
 end
-function [p, l] = findpeaks(x)
-    v = x(:);
-    l = find(v(2:end-1) > v(1:end-2) & v(2:end-1) >= v(3:end)) + 1;
-    p = v(l);
-    if isrow(x), p = p.'; l = l.'; end
-end
-
 % --- signals ---
 function y = sinc(x)
     y = ones(size(x));
@@ -225,59 +211,12 @@ function y = sawtooth(t, w)
     y(k) = 2 * u(k) / w - 1;
     y(~k) = 1 - 2 * (u(~k) - w) / max(1 - w, eps);
 end
-function w = hamming(n), w = 0.54 - 0.46 * cos(2 * pi * (0:n-1)' / (n - 1)); end
-function w = hann(n), w = 0.5 - 0.5 * cos(2 * pi * (0:n-1)' / (n - 1)); end
-function w = hanning(n), w = 0.5 - 0.5 * cos(2 * pi * (1:n)' / (n + 1)); end
-function w = blackman(n)
-    t = 2 * pi * (0:n-1)' / (n - 1);
-    w = 0.42 - 0.5 * cos(t) + 0.08 * cos(2 * t);
-end
-function [c, lags] = xcorr(x, y)
-    if nargin < 2, y = x; end
-    n = max(numel(x), numel(y));
-    a = zeros(n, 1); b = a;
-    a(1:numel(x)) = x; b(1:numel(y)) = y;
-    c = conv(a, conj(flipud(b)));
-    lags = -(n - 1):(n - 1);
-    if isrow(x), c = c.'; end
-end
 function y = filter2(h, x, shape)
     if nargin < 3, shape = 'same'; end
     y = conv2(x, rot90(h, 2), shape);
 end
 
 % --- solvers ---
-function [x, f, flag] = fsolve(fun, x0, varargin)
-    % Newton's method with a numerical Jacobian and step halving.
-    x = x0;
-    f = fun(x);
-    flag = 0;
-    for it = 1:200
-        r = norm(f(:));
-        if r < 1e-10, flag = 1; break; end
-        n = numel(x);
-        J = zeros(numel(f), n);
-        for k = 1:n
-            h = sqrt(eps) * max(1, abs(x(k)));
-            y = x; y(k) = y(k) + h;
-            g = fun(y);
-            J(:, k) = (g(:) - f(:)) / h;
-        end
-        if rank(J) < min(size(J)), d = -pinv(J) * f(:); else, d = -J \ f(:); end
-        s = 1;
-        while true
-            y = x; y(:) = x(:) + s * d;
-            g = fun(y);
-            if norm(g(:)) < r || s < 1e-8, break; end
-            s = s / 2;
-        end
-        done = norm(s * d) <= 1e-12 * max(1, norm(x(:)));
-        x = y; f = g;
-        if done, flag = double(norm(f(:)) < 1e-6); break; end
-    end
-    if flag == 0, warning('MATLAB:fsolve:noConvergence', 'fsolve did not converge.'); end
-end
-function varargout = fminunc(varargin), [varargout{1:max(nargout, 1)}] = fminsearch(varargin{:}); end
 function varargout = ode23(varargin), [varargout{1:max(nargout, 1)}] = ode45(varargin{:}); end
 function v = triplequad(f, a, b, c, d, e, g)
     v = integral(@(z) arrayfun(@(w) integral2(@(x, y) f(x, y, w), a, b, c, d), z), e, g);
@@ -341,7 +280,7 @@ function comet(varargin), plot(varargin{:}); end
 function fsurf(f, r, varargin), if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r); surf(x, y, f(x, y)); end
 function fmesh(f, r, varargin), if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r); mesh(x, y, f(x, y)); end
 function fcontour(f, r, varargin), if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r); contour(x, y, f(x, y)); end
-function fimplicit(f, r, varargin), if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r, 150); contour(x, y, f(x, y), [0 0], 'b'); end
+function fimplicit(f, r, varargin), if isnumeric(f), error('MATLAB:fimplicit:InvalidExpression', 'The first argument must be a function handle.'); end, if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r, 150); contour(x, y, f(x, y), [0 0], 'b'); end
 function [x, y] = fgrid(r, n)
     if nargin < 2, n = 40; end
     if numel(r) == 2, r = [r r]; end
