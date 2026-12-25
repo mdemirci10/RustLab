@@ -26,6 +26,23 @@ pub trait Host {
     /// Called when figures should be redrawn.
     fn figures(&mut self, _g: &Graphics) {}
     fn edit(&mut self, _path: &Path) {}
+    /// An error in a callback, which stops nothing else.
+    fn error(&mut self, s: &str) {
+        self.write(&format!("{s}\n"));
+    }
+    /// Whether there are windows the user can work with.
+    fn has_ui(&self) -> bool {
+        false
+    }
+    /// Wait up to the given time for something the user does in a window.
+    fn ui_event(&mut self, _wait: std::time::Duration) -> Option<crate::controls::UiEvent> {
+        None
+    }
+    /// Let the user choose files; None when they cancel.
+    fn ask_file(&mut self, _ask: &crate::controls::FileAsk) -> Option<Vec<PathBuf>> {
+        None
+    }
+    fn open_url(&mut self, _url: &str) {}
     /// Called when block diagrams changed.
     fn models(&mut self, _s: &crate::sim::Space) {}
 }
@@ -171,6 +188,7 @@ pub struct Interp {
     pub fmt: Format,
     pub interrupt: Arc<AtomicBool>,
     pub gfx: Graphics,
+    pub ui: builtins::ui::State,
     pub rng: builtins::Rng,
     pub tic: std::time::Instant,
     pub files: builtins::Files,
@@ -206,6 +224,7 @@ impl Interp {
             fmt: Format::default(),
             interrupt: Default::default(),
             gfx: Default::default(),
+            ui: Default::default(),
             rng: builtins::Rng::new(0),
             tic: std::time::Instant::now(),
             files: Default::default(),
@@ -1053,6 +1072,13 @@ impl Interp {
                         return Ok(Value::Func(Rc::new(FuncValue::Anon { params: vec!["varargin".into()], body, captured: vec![(o, v)], ctx, env: None })));
                     }
                 }
+                if self.restricted(n) {
+                    // Whoever gets the handle may call the method.
+                    let all = Expr::Brace(Box::new(Expr::Ident("varargin".into())), vec![Expr::Colon]);
+                    let body = Rc::new(Expr::Index(Box::new(Expr::Ident((&**n).into())), vec![all]));
+                    let ctx = self.frame().ctx.clone();
+                    return Ok(Value::Func(Rc::new(FuncValue::Anon { params: vec!["varargin".into()], body, captured: vec![], ctx, env: None })));
+                }
                 Ok(self.handle(n))
             }
             _ => self.eval_first(e),
@@ -1414,6 +1440,10 @@ impl Interp {
                     }
                 }
             }
+            let graphic = args.iter().any(|a| matches!(a, Value::Obj(_))) && builtins::ui::takes_handles(n);
+            if graphic {
+                builtins::ui::unwrap_args(&mut args);
+            }
             // A bug in one function must not take the session and its data down.
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b(self, args, nargout)));
             let mut r = r.unwrap_or_else(|p| {
@@ -1421,6 +1451,10 @@ impl Interp {
                 err_id("RustLab:internal", format!("Internal error in '{n}': {m}"))
             })?;
             r.truncate(nargout.max(1));
+            if nargout > 0 && Interp::makes_handles(n) && !r.is_empty() {
+                let k = (n.starts_with("contour") as usize).min(r.len() - 1);
+                r[k] = self.wrap_handles(std::mem::replace(&mut r[k], Value::empty()))?;
+            }
             return Ok(r);
         }
         if let Some(f) = self.lib.get(n) {
@@ -1641,6 +1675,7 @@ const LIBS: &[&str] = &[
     include_str!("builtins/lib/image.m"),
     include_str!("builtins/lib/stats.m"),
     include_str!("builtins/lib/optim.m"),
+    include_str!("builtins/lib/dialogs.m"),
 ];
 /// Functions of every library file. The files are parsed when first used.
 pub struct Library {

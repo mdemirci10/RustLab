@@ -2,6 +2,7 @@
 pub mod ast;
 pub mod builtins;
 pub mod classes;
+pub mod controls;
 pub mod format;
 pub mod index;
 pub mod interp;

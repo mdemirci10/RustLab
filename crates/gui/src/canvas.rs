@@ -1,5 +1,7 @@
 //! Draws the plot engine's primitives with egui.
 use eframe::egui::{self, epaint, pos2, Color32, FontFamily, FontId, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle, Vec2};
+use crate::controls::{Local, View};
+use rustlab_core::controls::{Action, UiEvent};
 use rustlab_core::plot::{Dash, Figure, Prim, Rgb};
 
 /// One open figure window.
@@ -11,6 +13,14 @@ pub struct FigView {
     drag: Option<usize>,
     /// Outcome of the last export, shown in the toolbar.
     note: String,
+    local: Local,
+    /// Window size asked for by the program.
+    pub want: (f64, f64),
+    /// Drawing area last seen, and the one the program was told about.
+    seen: Option<Vec2>,
+    told: (f64, f64),
+    /// The user closed the window; hide it until the program has done so.
+    pub closed: bool,
 }
 fn rgb(c: Rgb) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
@@ -18,16 +28,36 @@ fn rgb(c: Rgb) -> Color32 {
 
 impl FigView {
     pub fn new(fig: Figure) -> Self {
-        FigView { fig, prims: vec![], size: Vec2::ZERO, textures: vec![], drag: None, note: String::new() }
+        let (want, told) = (fig.size, fig.size);
+        FigView { fig, prims: vec![], size: Vec2::ZERO, textures: vec![], drag: None, note: String::new(), local: Local::default(), want, seen: None, told, closed: false }
     }
     pub fn set(&mut self, fig: Figure) {
+        if fig.size != self.told {
+            (self.want, self.told, self.seen) = (fig.size, fig.size, None);
+        }
         self.fig = fig;
         self.size = Vec2::ZERO;
+        self.local.renew();
     }
     pub fn title(&self) -> String {
-        if self.fig.name.is_empty() { format!("Figure {}", self.fig.num) } else { format!("Figure {}: {}", self.fig.num, self.fig.name) }
+        if self.fig.plain && !self.fig.name.is_empty() { self.fig.name.clone() } else if self.fig.name.is_empty() { format!("Figure {}", self.fig.num) } else { format!("Figure {}: {}", self.fig.num, self.fig.name) }
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    /// Size of the window around the drawing area.
+    pub fn window(&self) -> Vec2 {
+        let menu = self.fig.controls.iter().any(|c| c.style == rustlab_core::controls::Style::Menu) as u8 as f32 * 24.0;
+        let s = egui::vec2(self.want.0 as f32, self.want.1 as f32 + menu);
+        if self.fig.bare { s } else { s + egui::vec2(16.0, 42.0) }
+    }
+    /// Show the figure; returns what the user did with its controls.
+    pub fn ui(&mut self, ui: &mut egui::Ui, fixed: bool) -> Vec<UiEvent> {
+        // Figures are light whatever the theme of the program.
+        if !self.fig.controls.is_empty() {
+            *ui.visuals_mut() = egui::Visuals::light();
+        }
+        let mut view = View { fig: &self.fig, local: &mut self.local, out: vec![] };
+        view.menus(ui);
+        let mut out = view.out;
+        if !self.fig.bare {
         ui.horizontal(|ui| {
             for ext in ["png", "svg"] {
                 if ui.button(format!("Save as {}…", ext.to_uppercase())).clicked() {
@@ -41,7 +71,16 @@ impl FigView {
             }
             ui.weak(if !self.note.is_empty() { self.note.as_str() } else if self.fig.axes.iter().any(|a| a.is3d) { "Drag to rotate" } else { "" });
         });
-        let (r, resp) = ui.allocate_exact_size(ui.available_size().max(Vec2::splat(80.0)), egui::Sense::click_and_drag());
+        }
+        let room = if fixed { egui::vec2(self.want.0 as f32, self.want.1 as f32) } else { ui.available_size().max(Vec2::splat(40.0)) };
+        let (r, resp) = ui.allocate_exact_size(room, egui::Sense::click_and_drag());
+        if self.seen.is_some_and(|s| (s - r.size()).length() > 0.5) && !ui.input(|i| i.pointer.any_down()) {
+            self.told = (r.width() as f64, r.height() as f64);
+            out.push(UiEvent { fig: self.fig.num, id: 0, what: Action::Resize(self.told.0, self.told.1) });
+            self.seen = Some(r.size());
+        } else if self.seen.is_none() {
+            self.seen = Some(r.size());
+        }
         let at = |p: Pos2| ((p.x - r.min.x) / r.width(), (p.y - r.min.y) / r.height());
         if resp.drag_started() {
             self.drag = resp.interact_pointer_pos().map(at).and_then(|(x, y)| {
@@ -76,7 +115,32 @@ impl FigView {
                 })
                 .collect();
         }
-        paint(&ui.painter_at(r), r.min, &self.prims, &self.textures);
+        let p = ui.painter_at(r);
+        if self.fig.controls.is_empty() {
+            paint(&p, r.min, &self.prims, &self.textures);
+        } else {
+            let at = self.fig.layout(r.width() as f64, r.height() as f64);
+            paint(&p, r.min, &self.prims[..1], &[]);
+            let mut view = View { fig: &self.fig, local: &mut self.local, out: vec![] };
+            view.backs(ui, r.min, &at);
+            paint(&p, r.min, &self.prims[1..], &self.textures);
+            let clip = ui.clip_rect();
+            ui.set_clip_rect(r.intersect(clip));
+            view.controls(ui, r.min, &at);
+            ui.set_clip_rect(clip);
+            // Text typed before a button was pressed comes first.
+            view.out.sort_by_key(|e| !matches!(e.what, Action::Text(_) | Action::Number(_) | Action::Cell(..)));
+            out.extend(view.out);
+        }
+        let mut view = View { fig: &self.fig, local: &mut self.local, out };
+        if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+            let (x, y) = at(p);
+            view.send(0, Action::Press(x as f64, y as f64));
+        }
+        if !fixed {
+            view.keys(ui);
+        }
+        view.out
     }
 }
 

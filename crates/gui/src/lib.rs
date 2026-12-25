@@ -1,6 +1,7 @@
 //! RustLab desktop environment: editor, command window, workspace, files and figures.
 mod blocks;
 mod canvas;
+mod controls;
 mod diagram;
 mod engine;
 mod highlight;
@@ -16,6 +17,7 @@ use icons::Icon;
 use eframe::egui::{self, text::CCursor, Color32, FontId, Key, KeyboardShortcut, Modifiers, RichText, TextStyle};
 use engine::{Engine, Event, Var};
 use std::collections::{BTreeMap, BTreeSet};
+use rustlab_core::controls::{Action, FileAsk, FileKind, UiEvent};
 use rustlab_core::sim::{commands, mdl, Model};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,6 +68,8 @@ pub struct App {
     pending: String,
     prompt: Option<String>,
     busy: bool,
+    /// A callback of a figure window is running.
+    callback: bool,
     focus_input: bool,
     caret_end: bool,
     completions: Vec<String>,
@@ -134,6 +138,7 @@ impl App {
             pending: String::new(),
             prompt: None,
             busy: true,
+            callback: false,
             focus_input: true,
             caret_end: false,
             completions: vec![],
@@ -252,6 +257,16 @@ impl App {
                             }
                         }
                     }
+                }
+                Event::Choose(a) => {
+                    let p = choose(&a, &self.cwd);
+                    self.engine.chosen(p);
+                }
+                Event::Url(u) => ctx.open_url(egui::OpenUrl::new_tab(u)),
+                Event::Callback => self.callback = true,
+                Event::Ready { vars, names } => {
+                    self.callback = false;
+                    (self.vars, self.names) = (vars, names);
                 }
                 Event::Edit(p) => {
                     if p.as_os_str().is_empty() {
@@ -981,26 +996,44 @@ impl App {
         }
     }
     fn figures(&mut self, ctx: &egui::Context) {
-        let mut closed = vec![];
-        for (n, f) in &mut self.figs {
-            let b = egui::ViewportBuilder::default().with_title(f.title()).with_inner_size([640.0, 520.0]);
+        let mut out = vec![];
+        for (n, f) in self.figs.iter_mut().filter(|f| f.1.fig.visible && !f.1.closed) {
+            let b = egui::ViewportBuilder::default().with_title(f.title()).with_inner_size(f.window());
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("figure", n)), b, |ui, class| {
                 if class == egui::ViewportClass::EmbeddedWindow {
                     // No native windows here: egui already wrapped us in one.
-                    ui.set_min_size(egui::vec2(480.0, 380.0));
-                    f.ui(ui);
+                    out.extend(f.ui(ui, true));
                 } else {
-                    egui::CentralPanel::default().show(ui, |ui| f.ui(ui));
+                    let p = egui::CentralPanel::default();
+                    let p = if f.fig.bare { p.frame(egui::Frame::NONE) } else { p };
+                    p.show(ui, |ui| out.extend(f.ui(ui, false)));
                 }
                 if ui.input(|i| i.viewport().close_requested()) {
-                    closed.push(*n);
+                    if f.fig.keep {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    } else {
+                        f.closed = true;
+                    }
+                    out.push(UiEvent { fig: *n, id: 0, what: Action::Close });
                 }
             });
         }
-        for n in closed {
-            self.figs.remove(&n);
-            self.engine.close(n);
-        }
+        out.into_iter().for_each(|e| self.engine.ui(e));
+    }
+}
+/// Ask the user for files.
+fn choose(a: &FileAsk, cwd: &Path) -> Option<Vec<PathBuf>> {
+    let mut d = rfd::FileDialog::new().set_title(&a.title);
+    let start = cwd.join(&a.start);
+    d = if start.is_dir() { d.set_directory(start) } else { d.set_directory(start.parent().filter(|p| p.is_dir()).unwrap_or(cwd)).set_file_name(a.start.file_name().unwrap_or_default().to_string_lossy()) };
+    for (n, e) in &a.filters {
+        d = d.add_filter(n, e);
+    }
+    match a.kind {
+        FileKind::Open => d.pick_file().map(|p| vec![p]),
+        FileKind::OpenMany => d.pick_files(),
+        FileKind::Save => d.save_file().map(|p| vec![p]),
+        FileKind::Folder => d.pick_folder().map(|p| vec![p]),
     }
 }
 
@@ -1031,7 +1064,7 @@ impl eframe::App for App {
             }
         }
         // On Windows and Linux Ctrl+C reaches us as a copy event.
-        if self.busy && (hit(&STOP) || (!cfg!(target_os = "macos") && (self.selection.is_empty() || !self.editing) && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))))) {
+        if (self.busy || self.callback) && (hit(&STOP) || (!cfg!(target_os = "macos") && (self.selection.is_empty() || !self.editing) && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))))) {
             self.stop();
         }
         egui::Panel::top("top").frame(egui::Frame::NONE).show(ui, |ui| {

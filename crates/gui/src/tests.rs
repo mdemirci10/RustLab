@@ -473,3 +473,63 @@ fn models_from_the_toolstrip() {
     h.run_steps(2);
     assert!(h.state().models.is_empty());
 }
+
+#[test]
+fn windows_with_controls() {
+    let mut h = start();
+    h.state_mut().docs[0].text = "f = uifigure('Name', 'App', 'Position', [1 1 420 300]);
+b = uibutton(f, 'Text', 'Press me', 'Position', [20 250 100 25]); b.ButtonPushedFcn = @(s, e) assignin('base', 'pressed', 1);
+c = uicheckbox(f, 'Text', 'Agree', 'Position', [20 220 100 22]);
+e = uieditfield(f, 'Position', [20 190 100 22], 'ValueChangedFcn', @(s, e) assignin('base', 'typed', e.Value));
+t = uitabgroup(f, 'Position', [150 20 250 250]); t1 = uitab(t, 'Title', 'First'); t2 = uitab(t, 'Title', 'Second');
+uibutton(t1, 'Text', 'On first'); uibutton(t2, 'Text', 'On second', 'ButtonPushedFcn', @(s, e) error('Wrong thing'));".into();
+    h.run_steps(2);
+    h.key_press(Key::F5);
+    h.run_steps(2);
+    idle(&mut h);
+    h.run_steps(5);
+    shot(&mut h, "controls");
+    let has = |a: &App, n: &str, v: &str| a.vars.iter().any(|x| x.name == n && x.value == v);
+    click(&mut h, "Press me");
+    wait(&mut h, "callback", |a| has(a, "pressed", "1"));
+    click(&mut h, "Agree");
+    wait(&mut h, "check box", |a| a.figs[&1].fig.controls[1].value == 1.0);
+    // Text reaches the program once the field is left.
+    let e = h.get_all_by_role(egui::Role::TextInput).find(|n| n.rect().width() < 110.0).expect("no text field");
+    e.click();
+    h.run_steps(3);
+    h.event(egui::Event::Text("hello".into()));
+    h.run_steps(2);
+    click(&mut h, "Agree");
+    wait(&mut h, "text", |a| has(a, "typed", "'hello'"));
+    assert!(h.query_by_label("On second").is_none());
+    click(&mut h, "Second");
+    wait(&mut h, "tab", |a| a.figs[&1].fig.controls[3].picked == [1]);
+    h.run_steps(3);
+    // An error in a callback is reported and stops nothing.
+    click(&mut h, "On second");
+    wait(&mut h, "error", |a| a.lines.iter().any(|l| l.0 == Kind::Error && l.1.contains("Wrong thing")));
+    // A program waiting for an answer goes on when it is given.
+    h.state_mut().focus_input = true;
+    enter(&mut h, "close all; a = questdlg('Go on?', 'Question', 'Sure', 'Never', 'Sure')");
+    wait(&mut h, "dialog", |a| a.figs.values().any(|f| f.fig.name == "Question"));
+    h.run_steps(5);
+    shot(&mut h, "dialog");
+    assert!(h.state().busy);
+    click(&mut h, "Never");
+    idle(&mut h);
+    assert!(text(&h).contains("'Never'"), "{}", text(&h));
+    wait(&mut h, "closed", |a| a.figs.is_empty());
+    // The example program.
+    h.state_mut().docs[0].text = include_str!("../../../examples/interface.m").to_string() + "\ninterface\n";
+    let text = h.state().docs[0].text.clone();
+    let (head, body) = text.split_at(text.find("function").unwrap());
+    h.state_mut().docs[0].text = format!("{head}interface\n{}", body.replace("\ninterface\n", "\n"));
+    h.run_steps(2);
+    h.key_press(Key::F5);
+    h.run_steps(2);
+    idle(&mut h);
+    wait(&mut h, "example", |a| a.figs.len() == 1);
+    h.run_steps(5);
+    shot(&mut h, "interface");
+}

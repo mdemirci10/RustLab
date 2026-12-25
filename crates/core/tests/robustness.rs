@@ -31,7 +31,7 @@ fn damaged_source_never_panics() {
 #[test]
 fn odd_arguments_never_panic() {
     // Every function with every odd combination; only the outcome "no panic" matters.
-    let skip = ["input", "keyboard", "pause", "exit", "quit", "system", "shell", "unix", "dos", "delete", "rmdir", "mkdir", "cd", "chdir", "copyfile", "movefile", "save", "saveas", "print", "exportgraphics", "diary", "fopen", "writematrix", "csvwrite", "dlmwrite", "edit", "open", "run", "source", "addpath", "rmpath"];
+    let skip = ["input", "keyboard", "pause", "exit", "quit", "system", "shell", "unix", "dos", "delete", "rmdir", "mkdir", "cd", "chdir", "copyfile", "movefile", "save", "saveas", "print", "exportgraphics", "diary", "fopen", "writematrix", "csvwrite", "dlmwrite", "edit", "open", "run", "source", "addpath", "rmpath", "uiwait", "waitfor"];
     let values = ["[]", "0", "-1", "2.5", "NaN", "Inf", "[1 2 3]", "[1 2;3 4]", "zeros(0,3)", "ones(2,2,2)", "'abc'", "''", "\"s\"", "{}", "{1,'a'}", "struct('a',1)", "@(x) x", "true", "int8(5)", "1+2i", "containers.Map()"];
     let names: Vec<&str> = common::Session::new().it.builtin_names().into_iter().filter(|n| !skip.contains(n)).collect();
     // Functions that write files get names like 'abc'; keep those out of the source tree.
@@ -88,6 +88,7 @@ fn odd_arguments_never_panic() {
     });
     std::env::set_current_dir(std::env::temp_dir()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::panic::take_hook();
     let bad = bad.into_inner().unwrap();
     assert!(bad.is_empty(), "{} calls panicked:\n{}", bad.len(), bad.join("\n"));
 }

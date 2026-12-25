@@ -418,6 +418,12 @@ pub fn register(t: &mut Table) {
         if n > 0 { one(true) } else { Ok(vec![]) }
     });
     def!(t, "delete", 1, 99, |it, a, n| {
+        if a[0].is_numeric() {
+            for x in num(&a[0])?.re.clone() {
+                it.delete_graphics(x as u32);
+            }
+            return Ok(vec![]);
+        }
         for v in &a {
             let p = v.str()?;
             if p.contains('*') {

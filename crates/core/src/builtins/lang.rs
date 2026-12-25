@@ -473,7 +473,7 @@ pub fn register(t: &mut Table) {
         it.quit = true;
         err_id("RustLab:quit", "")
     });
-    def!(t, "more" | "beep" | "diary" | "echo" | "pkg" | "commandwindow", 0, 9, |it, a, n| Ok(vec![]));
+    def!(t, "more" | "diary" | "echo" | "pkg" | "commandwindow", 0, 9, |it, a, n| Ok(vec![]));
 
     // --- environment ---
     def!(t, "tic", 0, 0, |it, a, n| {
@@ -496,11 +496,8 @@ pub fn register(t: &mut Table) {
         it.flush_figures();
         match a.first() {
             Some(v) if !v.is_char() => {
-                let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(v.scalar()?.clamp(0.0, 1e6));
-                while std::time::Instant::now() < end && !it.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
-                    let left = end.saturating_duration_since(std::time::Instant::now());
-                    std::thread::sleep(left.min(std::time::Duration::from_millis(20)));
-                }
+                let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(v.scalar()?.max(0.0).min(1e6));
+                it.serve_ui(Some(end), |_| false)?;
             }
             Some(_) => {}
             None => {

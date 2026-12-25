@@ -19,7 +19,7 @@ mod numeric;
 mod sets;
 mod strings;
 mod symbolic;
-mod ui;
+pub mod ui;
 
 pub use io::Files;
 pub use lang::exception;

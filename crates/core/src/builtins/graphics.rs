@@ -19,7 +19,7 @@ fn color_name(s: &str) -> Option<Rgb> {
         _ => return None,
     })
 }
-fn color(v: &Value) -> R<Rgb> {
+pub fn color(v: &Value) -> R<Rgb> {
     if let Some(s) = v.str_opt() {
         return color_name(&s).ok_or_else(|| MError::new("", format!("Invalid color '{s}'.")));
     }
@@ -149,6 +149,15 @@ fn handles(h: Vec<u32>, n: usize) -> R<Vec<Value>> {
 }
 /// Leading axes handle argument: make those axes current.
 fn axes_arg(it: &mut Interp, a: &mut Vec<Value>) {
+    if let Some(k) = (1..a.len()).rev().find(|k| a[k - 1].str_opt().is_some_and(|s| s.eq_ignore_ascii_case("parent")) && !a[*k].is_text()) {
+        let h = Interp::handle_ids(&a[k]).unwrap_or_else(|| a[k].clone());
+        a.drain(k - 1..=k);
+        a.insert(0, h);
+        a.push(Value::empty());
+        axes_arg(it, a);
+        a.pop();
+        return;
+    }
     if a.len() < 2 || a[0].numel() != 1 || !a[0].is_numeric() {
         return;
     }
@@ -426,16 +435,14 @@ fn bars(it: &mut Interp, mut a: Vec<Value>, n: usize, horiz: bool) -> R<Vec<Valu
     handles(h, n)
 }
 
-fn set_prop(it: &mut Interp, h: f64, k: &str, v: &Value) -> R<()> {
+pub fn set_prop(it: &mut Interp, h: f64, k: &str, v: &Value) -> R<()> {
     let key = k.to_lowercase();
     let id = h as u32;
     if h <= 1000.0 {
-        let f = it.gfx.figure(Some(id.max(1)));
-        match key.as_str() {
-            "name" => f.name = v.str()?,
-            _ => {}
-        }
-        return Ok(());
+        return super::ui::set_figure(it, id, k, v);
+    }
+    if it.gfx.figs.values().any(|f| f.control(id).is_some()) {
+        return super::ui::set_control(it, id, k, v);
     }
     if let Some(i) = it.gfx.item(id) {
         let mut name = i.name.clone();
@@ -494,12 +501,30 @@ fn set_prop(it: &mut Interp, h: f64, k: &str, v: &Value) -> R<()> {
         if key == "displayname" {
             name = v.str()?;
         } else if !ok {
+            if super::ui::set_other(it, id, &key, v) {
+                return Ok(());
+            }
             return err(format!("Unrecognized or unsupported graphics property '{k}'."));
         }
         i.name = name;
         return Ok(());
     }
+    if matches!(key.as_str(), "position" | "innerposition" | "outerposition" | "units" | "parent" | "layout") {
+        if let Some(n) = it.figure_of(id) {
+            let ax = it.gfx.axes_by_id(id).unwrap();
+            let mut p = ax.place.clone().unwrap_or(crate::controls::Place { parent: n, pos: [ax.pos[0], 1.0 - ax.pos[1] - ax.pos[3], ax.pos[2], ax.pos[3]], norm: true, row: None, col: None });
+            super::ui::place_prop(it, id, &mut p, &key, v)?;
+            let ax = it.gfx.axes_by_id(id).unwrap();
+            // Axes among the controls of an app keep room for their labels.
+            if key.starts_with("position") || key.starts_with("inner") {
+                ax.inner = ax.place.is_none() || ax.inner;
+            }
+            ax.place = Some(p);
+            return Ok(());
+        }
+    }
     let Some(ax) = it.gfx.axes_by_id(id) else { return err_id("MATLAB:class:InvalidHandle", "Invalid or deleted object.") };
+    let text = |v: &Value| -> R<String> { let v = if let Value::Struct(s) = v { s.get("String").cloned().unwrap_or_else(Value::empty) } else { v.clone() }; Ok(v.str_list()?.join(" ")) };
     let on = || -> R<bool> { Ok(match v.str_opt() { Some(s) => s == "on", None => v.is_true()? }) };
     let ix = match key.chars().next() { Some('x') => 0, Some('y') => 1, _ => 2 };
     match key.as_str() {
@@ -514,11 +539,16 @@ fn set_prop(it: &mut Interp, h: f64, k: &str, v: &Value) -> R<()> {
         "view" => ax.view = pair(v)?,
         "clim" => ax.clim = Some(pair(v)?),
         "nextplot" => ax.hold = v.str()? == "add",
+        "title" => ax.title = text(v)?,
+        "xlabel" | "ylabel" | "zlabel" => ax.labels[ix] = text(v)?,
+        "visible" => ax.off = !on()?,
+        "colorbar" => ax.colorbar = on()?,
+        _ if super::ui::set_other(it, id, &key, v) => {}
         _ => return err(format!("Unrecognized or unsupported graphics property '{k}'.")),
     }
     Ok(())
 }
-fn get_prop(it: &mut Interp, h: f64, k: &str) -> R<Value> {
+pub fn get_prop(it: &mut Interp, h: f64, k: &str) -> R<Value> {
     let key = k.to_lowercase();
     let id = h as u32;
     let rgb = |c: &Rgb| Value::from(Tensor::row(c.iter().map(|x| *x as f64 / 255.0).collect()));
@@ -528,9 +558,32 @@ fn get_prop(it: &mut Interp, h: f64, k: &str) -> R<Value> {
                 "xdata" => return Ok(Tensor::row(l.x.clone()).into()),
                 "ydata" => return Ok(Tensor::row(l.y.clone()).into()),
                 "color" => return Ok(rgb(&l.color)),
-                "linewidth" => return Ok((l.width / 1.33).into()),
+                "linewidth" => return Ok(if l.width == 1.5 { 0.5 } else { l.width / 1.33 }.into()),
+                "zdata" => return Ok(l.z.clone().map_or_else(Value::empty, |z| Tensor::row(z).into())),
+                "markersize" => return Ok(l.msize.into()),
+                "marker" => return Ok(Value::from(&*l.marker.map_or("none".to_string(), |m| m.to_string()))),
+                "linestyle" => return Ok(Value::from(match l.dash { Dash::Solid => "-", Dash::Dashed => "--", Dash::Dotted => ":", Dash::DashDot => "-.", Dash::None => "none" })),
                 _ => {}
             }
+        }
+        if let Kind::Text { s, color, size, x, y, z } = &i.kind {
+            match key.as_str() {
+                "string" => return Ok(Value::from(&**s)),
+                "color" => return Ok(rgb(color)),
+                "fontsize" => return Ok((*size).into()),
+                "position" => return Ok(Tensor::row(vec![*x, *y, *z]).into()),
+                _ => {}
+            }
+        }
+        if let Kind::Patch { color, alpha, .. } = &i.kind {
+            match key.as_str() {
+                "facecolor" => return Ok(rgb(color)),
+                "facealpha" => return Ok((*alpha).into()),
+                _ => {}
+            }
+        }
+        if key == "displayname" {
+            return Ok(Value::from(&*i.name));
         }
     }
     if let Some(a) = it.gfx.axes_by_id(id) {
@@ -541,6 +594,39 @@ fn get_prop(it: &mut Interp, h: f64, k: &str) -> R<Value> {
             "zlim" => return Ok(Tensor::row(vec![l[2].0, l[2].1]).into()),
             _ => {}
         }
+        let onoff = |b: bool| Ok(Value::from(if b { "on" } else { "off" }));
+        let label = |s: &str| Ok(StructArr::from_pairs(vec![("String", Value::from(s))]).into());
+        let ix = match key.chars().next() { Some('x') => 0, Some('y') => 1, _ => 2 };
+        match key.as_str() {
+            "title" => return label(&a.title),
+            "xlabel" | "ylabel" | "zlabel" => return label(&a.labels[ix]),
+            "xgrid" | "ygrid" | "zgrid" => return onoff(a.grid),
+            "box" => return onoff(a.boxed),
+            "visible" => return onoff(!a.off),
+            "xscale" | "yscale" | "zscale" => return Ok(Value::from(if a.log[ix] { "log" } else { "linear" })),
+            "xtick" | "ytick" | "ztick" => return Ok(a.ticks[ix].clone().map_or_else(Value::empty, |t| Tensor::row(t).into())),
+            "ydir" => return Ok(Value::from(if a.ydir_rev { "reverse" } else { "normal" })),
+            "fontsize" => return Ok(a.font.into()),
+            "nextplot" => return Ok(Value::from(if a.hold { "add" } else { "replace" })),
+            "view" => return Ok(Tensor::row(vec![a.view.0, a.view.1]).into()),
+            "clim" => if let Some(c) = a.clim { return Ok(Tensor::row(vec![c.0, c.1]).into()) },
+            "type" => return Ok(Value::from("axes")),
+            "children" => {
+                let l: Vec<f64> = a.items.iter().rev().map(|i| i.id as f64).collect();
+                return it.wrap_handles(Tensor::col(l).into());
+            }
+            "position" | "innerposition" | "outerposition" | "units" | "layout" => {
+                let p = a.place.clone().unwrap_or(crate::controls::Place { parent: 0, pos: [a.pos[0], 1.0 - a.pos[1] - a.pos[3], a.pos[2], a.pos[3]], norm: true, row: None, col: None });
+                return Ok(super::ui::place_get(it, id, &p, &key)?.unwrap());
+            }
+            _ => {}
+        }
+    }
+    if !it.exists(id) {
+        return err_id("MATLAB:class:InvalidHandle", "Invalid or deleted object.");
+    }
+    if let Some(v) = super::ui::get_other(it, id, &key)? {
+        return Ok(v);
     }
     err(format!("Unrecognized or unsupported graphics property '{k}'."))
 }
@@ -679,7 +765,7 @@ pub fn register(t: &mut Table) {
     def!(t, "scatter3", 3, 99, |it, a, n| scatter(it, a, n, true));
     def!(t, "bar", 1, 99, |it, a, n| bars(it, a, n, false));
     def!(t, "barh", 1, 99, |it, a, n| bars(it, a, n, true));
-    def!(t, "histogram" | "hist", 1, 99, |it, a, n| {
+    def!(t, "histogram", 1, 99, |it, a, n| {
         axes_arg(it, &mut a);
         let p = split_props(&mut a);
         let v = num(&a[0])?.re.clone();
@@ -720,6 +806,30 @@ pub fn register(t: &mut Table) {
         let polys = c.iter().enumerate().map(|(i, h)| rect(e[i], e[i + 1], 0.0, *h)).collect();
         let h = it.gfx.add(&name, Kind::Patch { polys, color: col, edge: Some([0, 0, 0]), alpha });
         handles(vec![h], n)
+    });
+    def!(t, "hist", 1, 99, |it, a, n| {
+        let v = num(&a[0])?.re.clone();
+        if n == 0 {
+            if a.len() == 1 {
+                a.push(10.0.into());
+            }
+            return it.call("histogram", a, 0);
+        }
+        // Counts and the centers of the bins.
+        let (lo, hi) = v.iter().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |m, x| (m.0.min(*x), m.1.max(*x)));
+        let x: Vec<f64> = match a.get(1) {
+            Some(c) if c.numel() > 1 => num(c)?.re.clone(),
+            c => {
+                let k = c.map(|c| c.index_size()).transpose()?.unwrap_or(10).max(1);
+                let (lo, hi) = if lo < hi { (lo, hi) } else { (lo - 0.5, lo + 0.5) };
+                (0..k).map(|i| lo + (hi - lo) * (i as f64 + 0.5) / k as f64).collect()
+            }
+        };
+        let mut c = vec![0.0; x.len()];
+        for v in v.iter().filter(|v| !v.is_nan()) {
+            c[x.windows(2).take_while(|w| *v > (w[0] + w[1]) / 2.0).count()] += 1.0;
+        }
+        Ok(vec![Tensor::row(c).into(), Tensor::row(x).into()])
     });
     def!(t, "stairs", 1, 9, |it, a, n| {
         let k = if a.len() > 1 && !a[1].is_text() { 2 } else { 1 };
@@ -1294,27 +1404,40 @@ pub fn register(t: &mut Table) {
         if k == Some(0) {
             return err("Figure number must be a positive integer.");
         }
-        let f = it.gfx.figure(k);
+        let id = it.gfx.figure(k).num;
         for p in a.chunks(2) {
-            if p.len() == 2 && p[0].str()?.eq_ignore_ascii_case("name") {
-                f.name = p[1].str()?;
-            }
+            let [k, v] = p else { return err("Specify pairs of property names and values.") };
+            super::ui::set_figure(it, id, &k.str()?, v)?;
         }
-        let k = f.num as f64;
+        let k = id as f64;
         if n > 0 { one(k) } else { Ok(vec![]) }
     });
     def!(t, "gcf", 0, 0, |it, a, n| one(it.gfx.fig().num as f64));
     def!(t, "gca", 0, 0, |it, a, n| one(it.gfx.ax().id as f64));
-    def!(t, "axes", 0, 9, |it, a, n| {
-        if a.len() == 1 {
+    def!(t, "axes", 0, 99, |it, a, n| {
+        if a.len() == 1 && it.gfx.axes_by_id(a[0].scalar()? as u32).is_some() {
             a.push(Value::empty());
             axes_arg(it, &mut a);
             return Ok(vec![]);
         }
+        if a.len() % 2 == 1 {
+            a.insert(0, "Parent".into());
+        }
         let id = it.gfx.id();
+        let to = (0..a.len()).step_by(2).find(|k| a[*k].str_opt().is_some_and(|s| s.eq_ignore_ascii_case("parent"))).map(|k| { let v = &a[k + 1]; Interp::handle_ids(v).unwrap_or_else(|| v.clone()).scalar() }).transpose()?;
+        if let Some(n) = to.and_then(|p| it.figure_of(p as u32)) {
+            it.gfx.current = n;
+        }
         let f = it.gfx.fig();
         f.axes.push(Axes::new(id, [0.0, 0.0, 1.0, 1.0]));
         f.cur = f.axes.len() - 1;
+        a.chunks_mut(2).filter(|p| p[0].str_opt().is_some_and(|s| s.eq_ignore_ascii_case("units"))).for_each(|p| p[0] = "0units".into());
+        let mut p: Vec<(String, Value)> = a.chunks(2).map(|p| Ok((p[0].str()?, p[1].clone()))).collect::<R<_>>()?;
+        // The parent and the units give the position its meaning.
+        p.sort_by_key(|p| match p.0.to_lowercase().as_str() { "parent" => 0, "0units" => 1, _ => 2 });
+        for (k, v) in p {
+            set_prop(it, id as f64, k.trim_start_matches('0'), &v)?;
+        }
         one(id as f64)
     });
     def!(t, "subplot", 1, 9, |it, a, n| {
@@ -1351,6 +1474,7 @@ pub fn register(t: &mut Table) {
         let f = it.gfx.fig();
         f.axes.clear();
         f.sgtitle.clear();
+        f.controls.clear();
         Ok(vec![])
     });
     def!(t, "cla", 0, 1, |it, a, n| {
@@ -1360,33 +1484,38 @@ pub fn register(t: &mut Table) {
         Ok(vec![])
     });
     def!(t, "close" | "closereq", 0, 1, |it, a, n| {
-        it.gfx.dirty = true;
-        match a.first() {
-            None => {
-                let k = it.gfx.current;
-                it.gfx.figs.remove(&k);
-            }
+        let k = match a.first() {
+            None => vec![it.gfx.current],
             Some(v) if v.is_text() => {
                 if v.str()? == "all" {
-                    it.gfx.figs.clear();
+                    it.gfx.figs.keys().copied().collect()
                 } else {
-                    let k: u32 = v.str()?.parse().map_err(|_| MError::new("", "Specified window does not exist."))?;
-                    it.gfx.figs.remove(&k);
+                    vec![v.str()?.parse().map_err(|_| MError::new("", "Specified window does not exist."))?]
                 }
             }
-            Some(v) => {
-                it.gfx.figs.remove(&(v.scalar()? as u32));
-            }
+            Some(v) => num(v)?.re.iter().map(|x| *x as u32).collect(),
+        };
+        for k in k {
+            it.close_figure(k);
         }
-        it.gfx.current = it.gfx.figs.keys().last().copied().unwrap_or(0);
         Ok(vec![])
     });
-    def!(t, "drawnow" | "refresh", 0, 1, |it, a, n| {
+    def!(t, "drawnow" | "refresh", 0, 2, |it, a, n| {
         it.flush_figures();
+        it.poll_ui();
         Ok(vec![])
     });
     def!(t, "set", 1, 99, |it, a, n| {
         let h = num(&a[0])?.re.clone();
+        if let (2, Some(Value::Struct(s))) = (a.len(), a.get(1)) {
+            let l: Vec<(String, Value)> = s.keys.iter().map(|k| (k.to_string(), s.get(k).cloned().unwrap_or_else(Value::empty))).collect();
+            for x in h {
+                for (k, v) in &l {
+                    set_prop(it, x, k, v)?;
+                }
+            }
+            return Ok(vec![]);
+        }
         if a.len() % 2 == 0 {
             return err("Invalid parameter/value pair arguments.");
         }
@@ -1397,10 +1526,22 @@ pub fn register(t: &mut Table) {
         }
         Ok(vec![])
     });
-    def!(t, "get", 2, 2, |it, a, n| one(get_prop(it, a[0].scalar()?, &a[1].str()?)?));
-    def!(t, "ishandle" | "isgraphics", 1, 1, |it, a, n| {
-        let h = a[0].scalar()?;
-        one(it.gfx.figs.contains_key(&(h as u32)) || it.gfx.item(h as u32).is_some() || it.gfx.axes_by_id(h as u32).is_some())
+    def!(t, "get", 1, 2, |it, a, n| {
+        let h = num(&a[0])?.clone();
+        if a.len() == 1 {
+            return Ok(vec![super::ui::all_props(it, a[0].scalar()? as u32)?]);
+        }
+        let get = |it: &mut Interp, h: f64, k: &str| if h == 0.0 { super::ui::root(it, k) } else { get_prop(it, h, k) };
+        if let Value::Cell(c) = &a[1] {
+            let l = c.data.iter().map(|k| get(it, a[0].scalar()?, &k.str()?)).collect::<R<Vec<_>>>()?;
+            return one(Value::cell_row(l));
+        }
+        let k = a[1].str()?;
+        if h.re.len() == 1 {
+            return one(get(it, h.re[0], &k)?);
+        }
+        let l = h.re.iter().map(|x| get(it, *x, &k)).collect::<R<Vec<_>>>()?;
+        one(Arr::col(l))
     });
     def!(t, "saveas" | "print" | "exportgraphics", 1, 9, |it, a, n| {
         let k = a.first().filter(|v| !v.is_text()).map(|v| v.scalar()).transpose()?.filter(|k| *k <= 1000.0).map(|k| k as u32).unwrap_or(it.gfx.current);

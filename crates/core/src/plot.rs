@@ -78,6 +78,10 @@ pub struct Axes {
     pub view: (f64, f64),
     pub color_idx: usize,
     pub font: f64,
+    /// Set for axes placed among controls, or at a given position.
+    pub place: Option<crate::controls::Place>,
+    /// The position is that of the box, without the labels around it.
+    pub inner: bool,
 }
 impl Axes {
     pub fn new(id: u32, pos: [f64; 4]) -> Self {
@@ -106,13 +110,14 @@ impl Axes {
             view: (-37.5, 30.0),
             color_idx: 0,
             font: 11.0,
+            place: None,
+            inner: false,
         }
     }
     /// Reset for a new high-level plot unless `hold` is on.
     pub fn prepare(&mut self) {
         if !self.hold {
-            let n = Axes::new(self.id, self.pos);
-            *self = n;
+            *self = Axes { place: self.place.take(), inner: self.inner, ..Axes::new(self.id, self.pos) };
         }
     }
     pub fn next_color(&mut self) -> Rgb {
@@ -132,6 +137,37 @@ pub struct Figure {
     pub sgtitle: String,
     /// Rows, columns and the last tile used by `tiledlayout`.
     pub tiles: Option<(usize, usize, usize)>,
+    pub controls: Vec<crate::controls::Control>,
+    pub color: Rgb,
+    /// Size of the drawing area and place on the screen in pixels.
+    pub size: (f64, f64),
+    pub at: (f64, f64),
+    pub visible: bool,
+    /// No toolbar above the drawing area.
+    pub bare: bool,
+    /// The title does not show the number.
+    pub plain: bool,
+    /// Made by `uifigure`.
+    pub uifigure: bool,
+    /// The program decides what closing the window does.
+    pub keep: bool,
+}
+impl Figure {
+    pub fn new(num: u32) -> Self {
+        Figure { num, name: String::new(), axes: vec![], cur: 0, colormap: "parula".into(), custom_map: None, sgtitle: String::new(), tiles: None, controls: vec![], color: [255; 3], size: (640.0, 480.0), at: (100.0, 100.0), visible: true, bare: false, plain: false, uifigure: false, keep: false }
+    }
+    pub fn modern(&mut self) {
+        (self.uifigure, self.bare, self.plain) = (true, true, true);
+        self.color = [240, 240, 240];
+    }
+    /// Rectangle of axes in a window of the given size, or None while hidden.
+    pub fn axes_rect(&self, a: &Axes, w: f64, h: f64) -> Option<[f64; 4]> {
+        if a.place.is_some() {
+            return self.layout(w, h).get(&a.id).copied();
+        }
+        let top = if self.sgtitle.is_empty() { 0.0 } else { 28.0 };
+        Some([a.pos[0] * w, top + a.pos[1] * (h - top), a.pos[2] * w, a.pos[3] * (h - top)])
+    }
 }
 #[derive(Clone, Default)]
 pub struct Graphics {
@@ -152,7 +188,7 @@ impl Graphics {
         let n = n.unwrap_or_else(|| (1..).find(|k| !self.figs.contains_key(k)).unwrap());
         self.current = n;
         self.dirty = true;
-        self.figs.entry(n).or_insert_with(|| Figure { num: n, name: String::new(), axes: vec![], cur: 0, colormap: "parula".into(), custom_map: None, sgtitle: String::new(), tiles: None })
+        self.figs.entry(n).or_insert_with(|| Figure::new(n))
     }
     pub fn fig(&mut self) -> &mut Figure {
         let n = if self.figs.contains_key(&self.current) { self.current } else { 1 };
@@ -529,13 +565,13 @@ fn tick_labels(a: &Axes, k: usize, t: &[f64]) -> Vec<String> {
 
 impl Figure {
     pub fn render(&self, w: f64, h: f64) -> Vec<Prim> {
-        let mut o = vec![Prim::Poly { pts: vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)], fill: Some(([255, 255, 255], 1.0)), stroke: None }];
+        let mut o = vec![Prim::Poly { pts: vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)], fill: Some((self.color, 1.0)), stroke: None }];
         let top = if self.sgtitle.is_empty() { 0.0 } else { 28.0 };
         if top > 0.0 {
             o.push(Prim::Text { x: w / 2.0, y: 8.0, s: tex(&self.sgtitle), size: 15.0, color: INK, h: 0, v: -1, vertical: false, bold: true });
         }
         for a in &self.axes {
-            let r = [a.pos[0] * w, top + a.pos[1] * (h - top), a.pos[2] * w, a.pos[3] * (h - top)];
+            let Some(r) = self.axes_rect(a, w, h) else { continue };
             if a.is3d { self.draw3(a, r, &mut o) } else { self.draw2(a, r, &mut o) }
         }
         o
@@ -569,13 +605,13 @@ impl Figure {
     fn draw2(&self, a: &Axes, r: [f64; 4], o: &mut Vec<Prim>) {
         let fs = a.font;
         let b = bounds(a);
-        let (mt, mb) = (if a.title.is_empty() { 14.0 } else { fs + 21.0 }, fs * 1.6 + if a.labels[0].is_empty() { 10.0 } else { fs * 1.6 + 10.0 });
+        let (mt, mb) = if a.inner { (0.0, 0.0) } else { (if a.title.is_empty() { 14.0 } else { fs + 21.0 }, fs * 1.6 + if a.labels[0].is_empty() { 10.0 } else { fs * 1.6 + 10.0 }) };
         let ph = (r[3] - mt - mb).max(10.0);
         let (mut yl, yt) = axis_of(a, 1, b[1], (ph / 38.0).clamp(2.0, 10.0));
         let ylab = tick_labels(a, 1, &yt);
         let tw = ylab.iter().map(|s| s.chars().count()).max().unwrap_or(1) as f64 * fs * 0.6;
-        let ml = tw + 14.0 + if a.labels[1].is_empty() { 8.0 } else { fs * 1.6 + 6.0 };
-        let mr = if a.colorbar { 70.0 } else { 20.0 };
+        let ml = if a.inner { 0.0 } else { tw + 14.0 + if a.labels[1].is_empty() { 8.0 } else { fs * 1.6 + 6.0 } };
+        let mr = if a.colorbar { 70.0 } else if a.inner { 0.0 } else { 20.0 };
         let pw = (r[2] - ml - mr).max(10.0);
         let (mut xl, xt) = axis_of(a, 0, b[0], (pw / 40.0).clamp(2.0, 10.0));
         let (mut px, mut py, mut pw, mut ph) = (r[0] + ml, r[1] + mt, pw, ph);
@@ -608,6 +644,9 @@ impl Figure {
         } else {
             (xt, yt, ylab)
         };
+        if self.color != [255; 3] && !a.off {
+            o.push(Prim::Poly { pts: vec![(px, py), (px + pw, py), (px + pw, py + ph), (px, py + ph)], fill: Some(([255; 3], 1.0)), stroke: None });
+        }
         let raw = |u: f64, v: f64| {
             let fy = (v - yl.0) / (yl.1 - yl.0);
             (px + (u - xl.0) / (xl.1 - xl.0) * pw, if a.ydir_rev { py + fy * ph } else { py + ph - fy * ph })
@@ -841,7 +880,7 @@ impl Figure {
         let f = |g: fn(f64, f64) -> f64, s: f64, k: usize| cs.iter().map(|c| if k == 0 { c.0 } else { c.1 }).fold(s, g);
         let (x0, x1, y0, y1) = (f(f64::min, 9e9, 0), f(f64::max, -9e9, 0), f(f64::min, 9e9, 1), f(f64::max, -9e9, 1));
         let mr = if a.colorbar { 75.0 } else { 0.0 };
-        let (bx, by, bw, bh) = (r[0] + 55.0, r[1] + 34.0, (r[2] - 90.0 - mr).max(10.0), (r[3] - 34.0 - 55.0).max(10.0));
+        let (bx, by, bw, bh) = if a.inner { (r[0], r[1], (r[2] - mr).max(10.0), r[3].max(10.0)) } else { (r[0] + 55.0, r[1] + 34.0, (r[2] - 90.0 - mr).max(10.0), (r[3] - 34.0 - 55.0).max(10.0)) };
         let s = (bw / (x1 - x0)).min(bh / (y1 - y0));
         let (ox, oy) = (bx + (bw - s * (x1 - x0)) / 2.0, by + (bh - s * (y1 - y0)) / 2.0);
         let scr = |q: (f64, f64, f64)| (ox + (q.0 - x0) * s, oy + (y1 - q.1) * s);

@@ -63,7 +63,7 @@ pub struct ClassDef {
     /// Properties whose elements are the elements of the object itself.
     pub parallel: Vec<usize>,
     /// Property holding the variables of a table.
-    columns: Option<usize>,
+    pub columns: Option<usize>,
     base: Option<Class>,
     enum_slot: Option<usize>,
     pub overloads: bool,
@@ -71,6 +71,10 @@ pub struct ClassDef {
 }
 impl ClassDef {
     pub fn is_a(&self, n: &str) -> bool {
+        // One class stands for all kinds of graphics objects.
+        if n.starts_with("matlab.ui.") || n.starts_with("matlab.graphics.") {
+            return &*self.name == "matlab.graphics.Graphics";
+        }
         self.ancestors.iter().any(|a| &**a == n)
     }
     pub fn slot(&self, n: &str) -> Option<usize> {
@@ -108,6 +112,10 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         if !self.valid.get() || !self.cls.methods.contains_key("delete") {
+            return;
+        }
+        // The thread is ending: nothing can run any more.
+        if DROPPED.try_with(|_| ()).is_err() {
             return;
         }
         let h = Handle {
@@ -349,6 +357,9 @@ const LIB: &[(&str, &str)] = &[
     ("tabular_", include_str!("builtins/classes/tabular_.m")),
     ("table", include_str!("builtins/classes/table.m")),
     ("timetable", include_str!("builtins/classes/timetable.m")),
+    ("matlab.graphics.Graphics", include_str!("builtins/classes/Graphics.m")),
+    ("matlab.apps.AppBase", include_str!("builtins/classes/AppBase.m")),
+    ("timer", include_str!("builtins/classes/timer.m")),
 ];
 
 /// Names of the classes provided by the program.
@@ -359,6 +370,7 @@ pub fn lib_names() -> impl Iterator<Item = &'static str> {
 impl Interp {
     /// The class of the given name, loading its file when needed.
     pub fn class(&mut self, n: &str) -> R<Option<Rc<ClassDef>>> {
+        let n = if n.starts_with("matlab.ui.") { "matlab.graphics.Graphics" } else { n };
         if let Some(p) = self.dir_cache.get(n).cloned() {
             return self.load_class(&p);
         }
@@ -571,6 +583,10 @@ impl Interp {
     fn within(&self, c: &ClassDef) -> bool {
         self.inside().is_some_and(|i| c.is_a(&i.name))
     }
+    /// A method that only the class whose code is running may call.
+    pub(crate) fn restricted(&self, n: &str) -> bool {
+        self.inside().is_some_and(|c| c.methods.get(n).is_some_and(|m| m.access != Access::Public))
+    }
     fn allowed(&self, a: &Access, owner: &str) -> bool {
         if *a == Access::Public {
             return true;
@@ -624,7 +640,7 @@ impl Interp {
             _ => Tensor::zeros(&dims).into(),
         })
     }
-    fn blank(&mut self, c: &Rc<ClassDef>) -> R<ObjArr> {
+    pub(crate) fn blank(&mut self, c: &Rc<ClassDef>) -> R<ObjArr> {
         let mut v = Vec::with_capacity(c.props.len());
         for p in &c.props {
             v.push(if p.constant || p.dependent { Value::empty() } else { self.default_of(p)? });
