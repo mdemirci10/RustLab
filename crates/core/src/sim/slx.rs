@@ -391,6 +391,15 @@ pub fn write(m: &Model) -> Vec<u8> {
         rels.push(relation(&name, &format!("{REL}system"), &format!("systems/{name}.xml")));
         p.put(&format!("simulink/systems/{name}.xml"), kind, &e);
     }
+    // A chart of ours has no counterpart in the machine: to others it is a plain subsystem.
+    let mut root = root;
+    fn plain_charts(e: &mut Elem, own: &[(String, Block)]) {
+        if e.attr("SID").is_some_and(|s| own.iter().any(|o| o.0 == s)) {
+            e.kids.retain(|k| !matches!(k.attr("Name"), Some("SFBlockType" | "ErrorFcn")));
+        }
+        e.kids.iter_mut().for_each(|k| plain_charts(k, own));
+    }
+    plain_charts(&mut root, &own);
     split(root, "system_root".into(), &mut p, &mut rels, system, &blocks, &mut charts, &mut w);
 
     let mut body = Elem::new(if m.library { "Library" } else { "Model" });
@@ -421,7 +430,7 @@ pub fn write(m: &Model) -> Vec<u8> {
     let mut solver = section("Simulink.SolverCC", "", &["StartTime", "StopTime", "AbsTol", "FixedStep", "InitialStep", "MaxStep", "MaxOrder", "ExtrapolationOrder", "RelTol", "Solver"]);
     solver.put("SolverType", if fixed { "Fixed-step" } else { "Variable-step" });
     solver.put("ZeroCrossControl", if value("ZeroCrossControl") == "off" { "DisableAll" } else { "UseLocalSettings" });
-    let sections = vec![solver, section("Simulink.DataIOCC", "", &["SaveFormat", "SaveState", "SignalLogging", "SignalLoggingName"]), section("Simulink.DebuggingCC", "", &["AlgebraicLoopMsg", "UnconnectedInputMsg"])];
+    let sections = vec![solver, section("Simulink.DataIOCC", "", &["LoadExternalInput", "ExternalInput", "LoadInitialState", "InitialState", "SaveFormat", "SaveState", "SignalLogging", "SignalLoggingName"]), section("Simulink.DebuggingCC", "", &["AlgebraicLoopMsg", "UnconnectedInputMsg"])];
     let mut list = Elem::new("Array").with("PropName", "Components").with("Type", "Handle").with("Dimension", &format!("1*{}", sections.len()));
     list.kids = sections;
     let mut set = Elem::new("Object").with("Version", "1.13.0").with("ClassName", "Simulink.ConfigSet");
@@ -503,5 +512,147 @@ mod tests {
         assert_eq!(target("simulink/blockdiagram.xml", "../x/a.xml"), "x/a.xml");
         assert_eq!(rels_of("simulink/blockdiagram.xml"), DIAGRAM_RELS);
         assert_eq!(rels_of(""), ROOT_RELS);
+    }
+    /// A file as Simulink wrote it before R2020: one part holds the whole model.
+    const OLD: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<ModelInformation Version="1.0">
+  <Model>
+    <P Name="Version">8.0</P>
+    <Array PropName="ConfigurationSets" Type="Handle" Dimension="1*1">
+      <Object ObjectID="1" ClassName="Simulink.ConfigSet"><Array PropName="Components" Type="Handle" Dimension="1*1">
+        <Object ObjectID="2" ClassName="Simulink.SolverCC"><P Name="StopTime">4.0</P><P Name="Solver">ode15s</P><P Name="ZeroCrossControl">DisableAll</P></Object>
+      </Array></Object>
+    </Array>
+    <BlockParameterDefaults><Block BlockType="Gain"><P Name="Gain">1</P><P Name="Multiplication">Element-wise(K.*u)</P></Block></BlockParameterDefaults>
+    <System>
+      <P Name="Location">[2, 82, 1190, 789]</P>
+      <Block BlockType="Constant" Name="C&#xA;one" SID="1"><P Name="Position">[20, 20, 50, 50]</P><P Name="Value">[1 2]</P></Block>
+      <Block BlockType="Gain" Name="K" SID="5"><P Name="Position">[100, 20, 130, 50]</P><P Name="Gain">2</P></Block>
+      <Block BlockType="Reference" Name="Slider" SID="7"><P Name="Ports">[1, 1]</P><P Name="Position">[150, 100, 180, 130]</P><P Name="SourceBlock">simulink/Math
+Operations/Slider
+Gain</P><P Name="SourceType">Slider Gain</P><P Name="low">0</P><P Name="gain">1.5</P><P Name="high">2</P></Block>
+      <Block BlockType="AntennaMagic" Name="Odd" SID="9"><P Name="Ports">[2, 3]</P><P Name="Position">[200, 20, 230, 50]</P><P Name="Secret">a &amp; b</P><Object PropName="Extra"><P Name="Deep">1</P></Object></Block>
+      <Block BlockType="Outport" Name="Out" SID="11"><P Name="Position">[300, 28, 330, 42]</P><P Name="IconDisplay">Port number</P></Block>
+      <Line><P Name="Name">sig</P><P Name="ZOrder">1</P><P Name="Src">1#out:1</P><P Name="Dst">5#in:1</P></Line>
+      <Line><P Name="Src">5#out:1</P><P Name="Points">[10, 0]</P>
+        <Branch><P Name="Points">[0, 80]</P><P Name="Dst">7#in:1</P></Branch>
+        <Branch><P Name="Dst">9#in:2</P></Branch>
+        <Branch><P Name="Dst">11#in:1</P></Branch></Line>
+    </System>
+  </Model>
+</ModelInformation>"##;
+    fn old_file() -> Vec<u8> {
+        super::super::zip::write(&[
+            ("[Content_Types].xml".into(), br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default ContentType="image/png" Extension="png"/><Override PartName="/simulink/odd.bin" ContentType="x/y"/></Types>"#.to_vec()),
+            ("_rels/.rels".into(), br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="t" Type="thumb" Target="metadata/thumbnail.png"/></Relationships>"#.to_vec()),
+            ("metadata/thumbnail.png".into(), vec![1, 2, 3]),
+            ("simulink/odd.bin".into(), vec![9; 3000]),
+            ("simulink/blockdiagram.xml".into(), OLD.as_bytes().to_vec()),
+        ])
+    }
+    #[test]
+    fn single_part_layout() {
+        let (m, notes) = read(&old_file()).unwrap();
+        assert_eq!((m.get("StopTime"), m.get("Solver"), m.get("ZeroCrossControl")), (Some("4.0"), Some("ode15s"), Some("off")));
+        assert_eq!(notes.unknown, ["Odd (AntennaMagic)"]);
+        let at = |m: &Model, n: &str| m.root.blocks[&m.root.find(n).unwrap()].clone();
+        assert_eq!((at(&m, "C one").get("Value"), at(&m, "Slider").kind.as_str(), at(&m, "Slider").get("gain")), ("[1 2]", "SliderGain", "1.5"));
+        assert_eq!((at(&m, "Odd").ports(), at(&m, "Odd").get("Secret")), ((2, 3), "a & b"));
+        assert_eq!(m.root.lines.len(), 4);
+        // The line to the slider turns twice.
+        assert_eq!(m.root.routes.values().cloned().collect::<Vec<_>>().len(), 3);
+        // Written in the split layout, everything is still there.
+        let again = write(&m);
+        let parts = Parts(super::super::zip::read(&again).unwrap());
+        assert_eq!((parts.get("metadata/thumbnail.png"), parts.get("simulink/odd.bin").map(|p| p.len())), (Some(&[1u8, 2, 3][..]), Some(3000)));
+        let types = parts.tree("[Content_Types].xml").unwrap().unwrap();
+        for (n, _) in &parts.0 {
+            // Every part has a type, and every relationship leads to a part.
+            let ext = n.rsplit('.').next();
+            assert!(types.kids.iter().any(|t| t.attr("PartName") == Some(&format!("/{n}")) || t.attr("Extension") == ext), "{n}");
+            if n.ends_with(".rels") {
+                let from = n.replace("_rels/", "").trim_end_matches(".rels").to_string();
+                for r in parts.tree(n).unwrap().unwrap().all("Relationship") {
+                    assert!(parts.get(&target(&from, r.attr("Target").unwrap())).is_some(), "{n}: {r:?}");
+                }
+            }
+        }
+        let root = String::from_utf8_lossy(parts.get("simulink/systems/system_root.xml").unwrap()).into_owned();
+        assert!(root.contains("AntennaMagic") && root.contains("a &amp; b") && root.contains("Deep"), "{root}");
+        let (n, notes) = read(&again).unwrap();
+        assert_eq!(notes.unknown.len(), 1);
+        assert_eq!((&n.root, &n.config), (&m.root, &m.config));
+    }
+    /// Damaged files give an error or a model, and never a crash or a long wait.
+    #[test]
+    fn damaged_files() {
+        let mut m = read(&old_file()).unwrap().0;
+        for k in ["MATLABFunction", "Chart", "SubSystem"] {
+            m.root.add(Block::new(spec(k).unwrap()));
+        }
+        let files = [old_file(), write(&m)];
+        let mut r = 7u64;
+        let mut next = |n: usize| {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (r >> 33) as usize % n.max(1)
+        };
+        let begin = std::time::Instant::now();
+        let mut good = 0;
+        for i in 0..3000 {
+            let mut b = files[i % 2].clone();
+            if i % 3 == 0 {
+                // Damage below the compression, so that it reaches the XML reader.
+                let mut p = super::super::zip::read(&b).unwrap();
+                for _ in 0..1 + next(4) {
+                    let k = next(p.len());
+                    let d = &mut p[k].1;
+                    let at = next(d.len());
+                    match next(4) {
+                        0 => d.truncate(at),
+                        1 if !d.is_empty() => d[at] = next(256) as u8,
+                        2 if !d.is_empty() => {
+                            let to = (at + next(200)).min(d.len());
+                            d.drain(at..to);
+                        }
+                        _ => {
+                            let from = next(d.len());
+                            let piece = d[from..(from + next(300)).min(d.len())].to_vec();
+                            d.splice(at..at, piece);
+                        }
+                    }
+                }
+                b = super::super::zip::write(&p);
+            } else {
+                for _ in 0..1 + next(5) {
+                    let at = next(b.len());
+                    match next(3) {
+                        0 => b.truncate(at),
+                        1 => b[at] = next(256) as u8,
+                        _ => b[at] ^= 1 << next(8),
+                    }
+                    if b.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if let Ok((m, _)) = read(&b) {
+                good += 1;
+                read(&write(&m)).unwrap();
+            }
+        }
+        assert!(good > 100, "{good}");
+        assert!(begin.elapsed().as_secs() < 60);
+    }
+    /// A small file must not unpack to more than memory holds.
+    #[test]
+    fn bombs() {
+        let deep = format!("<Model>{}", "<System><Block BlockType=\"SubSystem\" Name=\"x\">".repeat(100_000));
+        for d in [vec![b'<'; 1 << 20], deep.into_bytes(), b"<Model><System Ref=\"system_root\"/></Model>".to_vec()] {
+            let _ = read(&super::super::zip::write(&[("simulink/blockdiagram.xml".into(), d)]));
+        }
+        // Two diagrams that contain each other.
+        let part = |r: &str| format!("<System><Block BlockType=\"SubSystem\" Name=\"x\" SID=\"1\"><System Ref=\"{r}\"/></Block></System>").into_bytes();
+        let f = super::super::zip::write(&[("simulink/blockdiagram.xml".into(), b"<Model><System Ref=\"a\"/></Model>".to_vec()), ("simulink/systems/a.xml".into(), part("b")), ("simulink/systems/b.xml".into(), part("a"))]);
+        assert!(read(&f).is_err());
     }
 }

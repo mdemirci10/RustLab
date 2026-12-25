@@ -101,6 +101,10 @@ impl Reading<'_> {
             let c = |k: &str| p.attr(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(1000);
             n.given = Some((c("in"), c("out")));
         }
+        // Where the settings tell the ports, a second source would only disagree.
+        if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference"].contains(&n.kind.as_str()) {
+            n.given = None;
+        }
         n.sid = get("SID").map(String::from);
         if let Some(d) = self.defaults.get(kind) {
             for q in spec(&n.kind).map_or(&[][..], |s| s.params) {
@@ -196,7 +200,9 @@ impl Reading<'_> {
                         }
                     }
                 }
+                let from = todo.len();
                 todo.extend(x.all("Branch").map(|b| (b, path.clone())));
+                todo[from..].reverse();
             }
         }
         for a in s.all("Annotation") {
@@ -289,6 +295,11 @@ pub(super) fn model(m: &Elem, config: &[&Elem], fetch: Fetch) -> R<(Model, Notes
         for (k, v) in s.values().chain(s.attrs.iter().map(|a| (a.0.as_str(), a.1.as_str()))) {
             if let Some(p) = CONFIG.iter().find(|p| p.name == k) {
                 if !(p.name == "Description" && s.name != "Model") {
+                    let v = match (k, v) {
+                        ("ZeroCrossControl", "DisableAll") => "off",
+                        ("ZeroCrossControl", "UseLocalSettings" | "EnableAll") => "on",
+                        _ => v,
+                    };
                     o.set(k, v);
                 }
             }

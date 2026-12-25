@@ -548,7 +548,7 @@ pub fn method(it: &mut Interp, m: &str, mut a: Vec<Value>) -> R<Vec<Value>> {
     }
     let arg = |k: usize| a.get(k).cloned().ok_or_else(|| MError::new("MATLAB:minrhs", "Not enough input arguments."));
     match (s.cls, m) {
-        (Some(OUTPUT), "who") => one(Value::cellstr(&s.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(), false)),
+        (Some(OUTPUT), "who") => one(Value::cellstr(&s.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(), true)),
         (Some(OUTPUT), _) => {
             let n = arg(1)?.str()?;
             one(s.get(&n).cloned().unwrap_or(Value::empty()))
@@ -559,7 +559,7 @@ pub fn method(it: &mut Interp, m: &str, mut a: Vec<Value>) -> R<Vec<Value>> {
                 return one(c.data.len() as f64);
             }
             let n: Vec<String> = c.data.iter().map(|e| if let Value::Struct(e) = e { e.get("Name").and_then(|v| v.str_opt()).unwrap_or_default() } else { String::new() }).collect();
-            one(Value::cellstr(&n, false))
+            one(Value::cellstr(&n, true))
         }
         (Some(DATASET), _) => one(pick(&s, &arg(1)?)?),
         _ => {
@@ -1007,7 +1007,7 @@ pub fn register(t: &mut Table) {
         }
         if let Some(x) = &b.mask {
             if let Some(v) = x.list(&k) {
-                return one(Value::cellstr(&v, false));
+                return one(Value::cellstr(&v, true));
             }
             if low == "maskwsvariables" {
                 let v = x.clone().workspace(it, &vec![], &p)?;
