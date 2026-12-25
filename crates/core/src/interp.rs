@@ -451,6 +451,18 @@ impl Interp {
         }
         self.base_ctx.funcs.borrow().get(n).cloned()
     }
+    /// The definition of a function written in the language: the user's, else the library's.
+    pub(crate) fn declared(&mut self, n: &str) -> R<Option<Rc<UserFunc>>> {
+        if let Some(f) = self.user_func(n) {
+            return Ok(Some(f));
+        }
+        if let Some(p) = self.dir_cache.get(n).cloned() {
+            if let FileKind::Func(f) = &*self.load(&p)? {
+                return Ok(Some(f.clone()));
+            }
+        }
+        Ok(self.lib.get(n))
+    }
     /// Is `n` something that can be called?
     pub fn callable(&mut self, n: &str) -> bool {
         self.user_func(n).is_some() || self.dir_cache.contains_key(n) || self.is_builtin(n)

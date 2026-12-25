@@ -1106,13 +1106,13 @@ pub fn register(t: &mut Table) {
         }
         one(Tensor::new(q.dims.clone(), interp1(&num(&a[0])?.re, &y.re, &q.re, &m, val, ex)?))
     });
-    def!(t, "spline", 3, 3, |it, a, n| {
-        let q = num(&a[2])?;
-        one(Tensor::new(q.dims.clone(), interp1(&num(&a[0])?.re, &num(&a[1])?.re, &q.re, "spline", None, true)?))
-    });
-    def!(t, "pchip", 3, 3, |it, a, n| {
-        let q = num(&a[2])?;
-        one(Tensor::new(q.dims.clone(), interp1(&num(&a[0])?.re, &num(&a[1])?.re, &q.re, "pchip", None, true)?))
+    // Slopes of the interpolating cubic at its points; the library builds spline and pchip on it.
+    def!(t, "slopes_", 3, 3, |it, a, n| {
+        let (x, y) = (num(&a[0])?, num(&a[1])?);
+        if x.re.len() != y.re.len() || x.re.len() < 2 || !x.re.windows(2).all(|w| w[0] < w[1]) {
+            return err("The data sites must be distinct and increasing, one for each value.");
+        }
+        one(Tensor::new(x.dims.clone(), slopes(&x.re, &y.re, a[2].str()? == "pchip")?))
     });
     def!(t, "interp2", 5, 6, |it, a, n| {
         if a.len() == 6 && a[5].str()? != "linear" {

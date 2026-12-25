@@ -1246,3 +1246,330 @@ function [X, Y] = bvprefine_(x, y, f, add)
     [X, i] = sort(X, 'ascend'); if x(end) < x(1), i = fliplr(i); X = fliplr(X); end
     Y = Y(:, i);
 end
+
+% --- piecewise polynomials ---
+function pp = mkpp(breaks, coefs, d)
+    if nargin < 3, d = 1; end
+    breaks = double(breaks(:).'); L = numel(breaks) - 1; m = prod(d); k = numel(coefs) / (L * m);
+    if L < 1 || k ~= fix(k) || k < 1, error('MATLAB:mkpp:PPNumberMismatchCoeffs', 'The number of coefficients does not fit the number of pieces.'); end
+    pp = struct('form', 'pp', 'breaks', breaks, 'coefs', reshape(double(coefs), L * m, k), 'pieces', L, 'order', k, 'dim', d);
+end
+function [x, c, l, k, d] = unmkpp(pp)
+    if ~isstruct(pp) || ~isfield(pp, 'breaks'), error('MATLAB:unmkpp:ArrayNotPP', 'The input is not a piecewise polynomial.'); end
+    x = pp.breaks; c = pp.coefs; l = pp.pieces; k = pp.order; d = pp.dim;
+end
+function v = ppval(pp, x)
+    if isstruct(x), t = x; x = pp; pp = t; end
+    [b, c, L, k, d] = unmkpp(pp); m = prod(d); s = size(x); x = double(x(:).');
+    i = discretize(x, [-Inf, b(2:end-1), Inf]); bad = isnan(x) | isnan(i); i(bad) = 1; t = x - b(i); v = zeros(m, numel(x));
+    for r = 1:m, w = c((i - 1) * m + r, 1).'; for j = 2:k, w = w .* t + c((i - 1) * m + r, j).'; end, w(bad) = NaN; v(r, :) = w; end
+    if m == 1, v = reshape(v, s); elseif s(1) == 1 && numel(s) == 2, v = reshape(v, [d, s(2)]); else, v = reshape(v, [d, s]); end
+end
+function v = fnval(f, x), v = ppval(f, x); end
+function pp = fnder(pp, n)
+    if nargin < 2, n = 1; end
+    for j = 1:n, k = pp.order; if k == 1, pp.coefs = 0 * pp.coefs; else, pp.coefs = pp.coefs(:, 1:k-1) .* (k-1:-1:1); pp.order = k - 1; end, end
+end
+function pp = fnint(pp, value)
+    if nargin < 2, value = 0; end
+    k = pp.order; c = [pp.coefs ./ (k:-1:1), zeros(size(pp.coefs, 1), 1)]; h = diff(pp.breaks); m = prod(pp.dim); s = value * ones(m, 1);
+    for i = 1:pp.pieces, r = (i - 1) * m + (1:m); c(r, end) = s; for j = 1:m, s(j) = polyval(c(r(j), :), h(i)); end, end
+    pp.coefs = c; pp.order = k + 1;
+end
+function v = spline(x, y, xx)
+    if nargin == 2, v = cubicpp_(x, y, 'spline'); elseif isvector(y) && numel(y) == numel(x), v = interp1(x, y, xx, 'spline'); else, v = ppval(cubicpp_(x, y, 'spline'), xx); end
+end
+function v = pchip(x, y, xx)
+    if nargin == 2, v = cubicpp_(x, y, 'pchip'); elseif isvector(y) && numel(y) == numel(x), v = interp1(x, y, xx, 'pchip'); else, v = ppval(cubicpp_(x, y, 'pchip'), xx); end
+end
+function pp = cubicpp_(x, y, kind)
+    % Hermite pieces from the slopes at the points; two extra values are the end slopes of a clamped spline
+    [x, i] = sort(double(x(:).')); y = double(y); n = numel(x); if isvector(y), y = y(:).'; end
+    d = size(y); m = prod(d(1:end-1)); y = reshape(y, m, d(end)); e = [];
+    if strcmp(kind, 'spline') && size(y, 2) == n + 2, e = y(:, [1 end]); y = y(:, 2:end-1); end
+    if size(y, 2) ~= n || n < 2, error('MATLAB:chckxy:NumSitesMismatchValues', 'The number of sites is not equal to the number of values.'); end
+    y = y(:, i); h = diff(x); s = zeros(m, n);
+    if any(h <= 0), error('MATLAB:chckxy:RepeatedSites', 'The data sites should be distinct.'); end
+    if isempty(e), for r = 1:m, s(r, :) = slopes_(x, y(r, :), kind); end
+    else
+        s(:, [1 n]) = e; g = diff(y, 1, 2) ./ h;
+        if n > 2
+            T = spdiags([[h(3:end), 0].', 2 * (h(1:end-1) + h(2:end)).', [0, h(1:end-2)].'], -1:1, n - 2, n - 2); b = 3 * (h(2:end) .* g(:, 1:end-1) + h(1:end-1) .* g(:, 2:end));
+            b(:, 1) = b(:, 1) - h(2) * e(:, 1); b(:, end) = b(:, end) - h(end-1) * e(:, 2); s(:, 2:n-1) = (T \ b.').';
+        end
+    end
+    g = diff(y, 1, 2) ./ h; a = s(:, 1:n-1); b = s(:, 2:n); c3 = (a + b - 2 * g) ./ h .^ 2; c2 = (3 * g - 2 * a - b) ./ h; q = @(v) reshape(v, [], 1);
+    if m == 1, k = 1; else, k = d(1:end-1); end
+    pp = mkpp(x, [q(c3), q(c2), q(a), q(y(:, 1:n-1))], k);
+end
+function [pp, p] = csaps(x, y, p, xx, w)
+    % Cubic smoothing spline: p weighs the errors, 1 - p the integral of the squared second derivative
+    if nargin < 5 || isempty(w), w = ones(numel(x), 1); end
+    [x, i] = sort(double(x(:))); y = double(y(:)); y = y(i); w = double(w(:)); w = w(i); n = numel(x);
+    if numel(y) ~= n || n < 2, error('SPLINES:csaps', 'A value is needed for each of at least two sites.'); end
+    [x, ~, j] = unique(x); if numel(x) < n, t = accumarray(j(:), w); y = accumarray(j(:), w .* y) ./ t; w = t; n = numel(x); end
+    h = diff(x); if n == 2, pp = mkpp(x, [0, 0, diff(y) / h, y(1)]); p = 1; if nargin > 3 && ~isempty(xx), pp = ppval(pp, xx); end, return, end
+    m = n - 2; R = spdiags([[h(2:m); 0], 2 * (h(1:m) + h(2:m+1)), [0; h(2:m)]], -1:1, m, m); r = 1 ./ h;
+    Q = spdiags([r(1:m), -(r(1:m) + r(2:m+1)), r(2:m+1)], 0:2, m, n).'; D = spdiags(1 ./ w, 0, n, n); QDQ = Q' * D * Q;
+    if nargin < 3 || isempty(p) || p < 0, p = 1 / (1 + full(sum(diag(R))) / (6 * full(sum(diag(QDQ))))); end
+    u = (6 * (1 - p) * QDQ + p * R) \ (Q' * y); a = y - 6 * (1 - p) * (D * (Q * u)); c = [0; 3 * p * u; 0];
+    pp = mkpp(x, [diff(c) ./ (3 * h), c(1:n-1), diff(a) ./ h - h .* (2 * c(1:n-1) + c(2:n)) / 3, a(1:n-1)]);
+    if nargin > 3 && ~isempty(xx), pp = ppval(pp, xx); end
+end
+
+% --- curve fitting ---
+function [f, gof, out] = fit(x, y, model, varargin)
+    x = double(x); y = double(y(:)); if isvector(x) && numel(x) == numel(y), x = x(:); end
+    if size(x, 1) ~= numel(y), error('curvefit:fit:sizes', 'X and Y must have the same number of rows.'); end
+    if ~isa(model, 'fittype'), if ischar(model) || isstring(model), a = {}; if size(x, 2) == 2, a = {'surface'}; end, model = fittype(model, a{:}); else, model = fittype(model); end, end
+    if size(x, 2) ~= numel(model.indep), error('curvefit:fit:columns', 'The model has %d independent variables but X has %d columns.', numel(model.indep), size(x, 2)); end
+    o = fitoptions; if ~isempty(model.options), o = fitmerge_(o, model.options); end
+    if ~isempty(varargin) && isstruct(varargin{1}), o = fitmerge_(o, varargin{1}); varargin(1) = []; end
+    given = {}; for k = 1:2:numel(varargin) - 1, if strcmpi(varargin{k}, 'problem'), given = varargin{k+1}; if ~iscell(given), given = {given}; end, varargin(k:k+1) = []; break, end, end
+    o = fitmerge_(o, varargin); if numel(given) ~= numel(model.problem), error('curvefit:fit:problem', 'The model needs values for its problem parameters: %s.', strjoin(model.problem, ', ')); end
+    use = all(isfinite(x), 2) & isfinite(y); e = o.Exclude; if isa(e, 'function_handle'), c = num2cell(x, 1); e = e(c{:}); end, if ~isempty(e), use(e) = false; end
+    x = x(use, :); y = y(use); w = ones(size(y)); if ~isempty(o.Weights), w = double(o.Weights(:)); if ~isscalar(w), w = w(use); else, w = w * ones(size(y)); end, end
+    if any(w < 0), error('curvefit:fit:weights', 'The weights cannot be negative.'); end
+    f = fitraw_(cfit(model)); f.given = given; f.data = {x, y}; n = numel(y); p = numel(model.coeffs);
+    if strcmpi(o.Normalize, 'on'), f.centre = mean(x, 1); f.scale = std(x, 0, 1); f.scale(f.scale == 0) = 1; f.normalized = true; end
+    z = (x - f.centre) ./ f.scale; it = 0; flag = 1; how = 'QR factorization and solve'; J = [];
+    if strcmp(model.kind, 'interp')
+        [f.pp, p, sp] = fitinterp_(model.name, z, y, w, o.SmoothingParam); how = 'Interpolation'; if n < 2, error('curvefit:fit:notEnoughData', 'At least two points are needed.'); end
+    else
+        if n < p, error('curvefit:fit:notEnoughData', 'Insufficient data. You need at least %d data points to fit this model.', p); end
+        lo = fitbound_(o.Lower, p, -Inf); hi = fitbound_(o.Upper, p, Inf); lo = max(lo, model_low_(model)); if any(lo > hi), error('curvefit:fit:bounds', 'The lower bounds exceed the upper bounds.'); end
+        c = num2cell(z, 1); g = @(b) fitcall_(model.fun, b, [given, c], n); rw = ones(n, 1); s = o.StartPoint; if ischar(s) || isstring(s), s = []; end
+        for pass = 1:1 + 30 * ~strcmpi(o.Robust, 'off')
+            q = sqrt(w .* rw);
+            if model.linear && all(isinf(lo)) && all(isinf(hi))
+                A = fitjac_(g, zeros(1, p), true); [Q, R, P] = qr(q .* A, 0); d = abs(diag(R)); r = sum(d > max(n, p) * eps(d(1))); b = zeros(p, 1); b(P(1:r)) = R(1:r, 1:r) \ (Q(:, 1:r)' * (q .* (y - g(zeros(1, p)))));
+                if r < p && pass == 1, warning('curvefit:fit:equationBadlyConditioned', 'Equation is badly conditioned. Remove repeated data points or try centering and scaling.'); end, J = A;
+            else
+                if pass == 1 && isempty(s)
+                    s = fitstart_(model, z, y, g);
+                    if isempty(s), warning('curvefit:fit:noStartPoint', 'Start point not provided, choosing random start point.'); s = fitrandom_(g, q, y, lo, hi, p); end
+                end
+                if pass == 1, s = double(s(:).'); if numel(s) ~= p, error('curvefit:fit:start', 'The start point needs %d values, one for each of: %s.', p, strjoin(model.coeffs, ', ')); end, else, s = b(:).'; end
+                s = min(max(s, lo), hi); if any(~isreal(g(s)) | ~isfinite(g(s))), error('curvefit:fit:startValue', 'The model gives complex, infinite or NaN values at the start point.'); end
+                t = struct('Display', 'off', 'TolFun', min(o.TolFun, 1e-10), 'TolX', min(o.TolX, 1e-10), 'MaxIter', o.MaxIter, 'MaxFunEvals', max(o.MaxFunEvals, 200 * p));
+                [b, ~, ~, flag, io] = lsqnonlin(@(b) q .* (g(b) - y), s, lo, hi, t); it = it + io.iterations; how = 'Levenberg-Marquardt'; J = [];
+            end
+            b = b(:).'; if strcmpi(o.Robust, 'off'), break, end
+            r = y - g(b); if isempty(J), J = fitjac_(g, b, false); end, old = rw; rw = fitrobust_(o.Robust, r, q .* J, p); if norm(rw - old) < 1e-6 * sqrt(n), break, end
+        end
+        w = w .* rw; f.values = b; f.fixed = b <= lo | b >= hi; J = fitjac_(g, b, model.linear); sp = [];
+        [~, f.R] = qr(sqrt(w) .* J(:, ~f.fixed), 0); p = sum(~f.fixed);
+    end
+    f.dfe = n - p; f = cfit(f); h = feval(f, x); r = y - h(:); sse = sum(w .* r .^ 2); sst = sum(w .* (y - sum(w .* y) / sum(w)) .^ 2); v = n - p; f = fitraw_(f); f.mse = sse / max(v, 1); f = cfit(f);
+    gof = struct('sse', sse, 'rsquare', 1 - sse / sst, 'dfe', v, 'adjrsquare', 1 - sse / sst * (n - 1) / v, 'rmse', sqrt(sse / v));
+    out = struct('numobs', n, 'numparam', p, 'residuals', r, 'Jacobian', J, 'exitflag', flag, 'iterations', it, 'algorithm', how); if ~isempty(sp), out.p = sp; end
+end
+function o = fitoptions(varargin)
+    o = struct('Method', '', 'Normalize', 'off', 'Exclude', [], 'Weights', [], 'Robust', 'Off', 'StartPoint', [], 'Lower', [], 'Upper', [], 'SmoothingParam', [], 'Algorithm', 'Levenberg-Marquardt', ...
+        'TolFun', 1e-6, 'TolX', 1e-6, 'MaxIter', 400, 'MaxFunEvals', 600, 'Display', 'off', 'DiffMinChange', 1e-8, 'DiffMaxChange', 0.1);
+    if ~isempty(varargin) && (isa(varargin{1}, 'fittype') || mod(numel(varargin), 2)), varargin(1) = []; end
+    o = fitmerge_(o, varargin);
+end
+function o = fitmerge_(o, a)
+    if isstruct(a), n = fieldnames(a); v = struct2cell(a); keep = ~cellfun(@isempty, v); a = [n(keep).'; v(keep).']; a = a(:).'; end
+    n = fieldnames(o); if mod(numel(a), 2), error('curvefit:fitoptions:pairs', 'Options come in pairs of a name and a value.'); end
+    for k = 1:2:numel(a)
+        i = find(strncmpi(a{k}, n, numel(a{k}))); if numel(i) > 1, i = find(strcmpi(a{k}, n)); end
+        if ~isscalar(i), error('curvefit:fitoptions:name', '''%s'' is not an option of fit.', char(string(a{k}))); end
+        o.(n{i}) = a{k+1};
+    end
+    if islogical(o.Robust) || isnumeric(o.Robust), if o.Robust, o.Robust = 'Bisquare'; else, o.Robust = 'Off'; end, end
+end
+function b = fitbound_(b, p, v)
+    b = double(b(:).'); if isempty(b), b = v * ones(1, p); elseif numel(b) < p, b(end+1:p) = v; elseif numel(b) > p, error('curvefit:fit:bounds', 'There are more bounds than coefficients.'); end
+end
+function lo = model_low_(m)
+    lo = -Inf(1, numel(m.coeffs)); if strcmp(m.kind, 'gauss'), lo(3:3:end) = 0; elseif strcmp(m.kind, 'sin'), lo(2:3:end) = 0; elseif strcmp(m.kind, 'weibull'), lo(:) = 0; end
+end
+function t = fitmodel_(t, model, args)
+    surface = numel(args) == 1 && strcmp(args{1}, 'surface'); if surface, args = {}; end
+    for k = 1:2:numel(args) - 1
+        v = args{k+1}; switch lower(char(args{k}))
+            case {'independent', 'indep'}, t.indep = cellstr(v); case {'dependent', 'depend'}, t.dep = char(string(v)); case {'coefficients', 'coeff', 'coef'}, t.coeffs = reshape(cellstr(v), 1, []); case 'problem', t.problem = reshape(cellstr(v), 1, []); case 'options', t.options = v;
+            otherwise, error('curvefit:fittype:option', 'Unknown option ''%s''.', char(args{k})); end
+    end
+    if isa(model, 'function_handle')
+        s = func2str(model); a = regexp(s, '^@\(([^)]*)\)', 'tokens', 'once'); if isempty(a), n = nargin(model); a = arrayfun(@(k) sprintf('a%d', k), 1:n, 'UniformOutput', false); a{end} = 'x'; t.text = [s, '(', strjoin(a, ','), ')']; else, t.text = strtrim(regexprep(s, '^@\([^)]*\)', '')); a = strtrim(strsplit(a{1}, ',')); end
+        if ~any(cellfun(@(k) any(strcmpi(k, {'independent', 'indep'})), args(1:2:end))), if any(strcmp(a, 'x')) && any(strcmp(a, 'y')) && ~strcmp(a{end}, 'x'), t.indep = {'x', 'y'}; t.dep = 'z'; elseif any(strcmp(a, 'x')), t.indep = {'x'}; else, t.indep = a(end); end, end
+        t.coeffs = setdiff(a, [t.indep, t.problem], 'stable'); want = [t.coeffs, t.problem, t.indep]; [~, i] = ismember(a, want);
+        if any(i == 0), error('curvefit:fittype:names', 'The names of the variables do not match the inputs of the function.'); end
+        t.fun = @(varargin) model(varargin{i}); return
+    end
+    if iscell(model)
+        n = numel(model); if isempty(t.coeffs), t.coeffs = cellstr(char('a' + (0:n-1)).').'; end
+        if numel(t.coeffs) ~= n, error('curvefit:fittype:names', 'There must be a coefficient for each term.'); end
+        s = cell(1, n); for k = 1:n, if strcmp(strtrim(model{k}), '1'), s{k} = t.coeffs{k}; elseif isempty(regexp(model{k}, '[+-]', 'once')), s{k} = [t.coeffs{k}, '*', model{k}]; else, s{k} = [t.coeffs{k}, '*(', model{k}, ')']; end, end
+        t.text = strjoin(s, ' + '); t.linear = true; t.fun = fitfun_(t); return
+    end
+    if ~ischar(model) && ~isstring(model), error('curvefit:fittype:model', 'A model is a name, a formula, a cell array of terms or a function handle.'); end
+    s = strtrim(char(model)); k = regexp(s, '^([a-z]+?)(\d*)$', 'tokens', 'once', 'ignorecase'); base = ''; num = '';
+    if ~isempty(k), base = lower(k{1}); num = k{2}; end
+    n = str2double(num); t.name = lower(s); t.kind = base; list = @(f, r) arrayfun(@(k) sprintf(f, k), r, 'UniformOutput', false);
+    many = @(f, r) arrayfun(@(k) strrep(f, '#', sprintf('%d', k)), r, 'UniformOutput', false);
+    switch base
+        case 'poly'
+            if numel(num) == 1 && n >= 1 && ~surface
+                c = list('p%d', 1:n + 1); q = c; for k = 1:n + 1, e = n + 1 - k; if e > 1, q{k} = sprintf('%s*x^%d', c{k}, e); elseif e == 1, q{k} = [c{k}, '*x']; end, end
+                t.coeffs = c; t.text = strjoin(q, ' + '); t.linear = true; t.fun = @(varargin) fitpoly_(varargin{:}); return
+            elseif numel(num) == 2 && all(num <= '5')
+                i = num(1) - '0'; j = num(2) - '0'; c = {}; q = {};
+                for d = 0:max(i, j), for a = d:-1:0, b = d - a; if a <= i && b <= j, c{end+1} = sprintf('p%d%d', a, b); z = {c{end}}; if a == 1, z{end+1} = 'x'; elseif a > 1, z{end+1} = sprintf('x^%d', a); end, if b == 1, z{end+1} = 'y'; elseif b > 1, z{end+1} = sprintf('y^%d', b); end, q{end+1} = strjoin(z, '*'); end, end, end
+                t.coeffs = c; t.text = strjoin(q, ' + '); t.linear = true; t.indep = {'x', 'y'}; t.dep = 'z';
+            end
+        case 'exp', if n == 1, t.text = 'a*exp(b*x)'; t.coeffs = {'a', 'b'}; elseif n == 2, t.text = 'a*exp(b*x) + c*exp(d*x)'; t.coeffs = {'a', 'b', 'c', 'd'}; end
+        case 'power', if n == 1, t.text = 'a*x^b'; t.coeffs = {'a', 'b'}; elseif n == 2, t.text = 'a*x^b+c'; t.coeffs = {'a', 'b', 'c'}; end
+        case 'gauss', if n >= 1 && n <= 8, q = many('a#*exp(-((x-b#)/c#)^2)', 1:n); t.text = strjoin(q, ' + '); c = [list('a%d', 1:n); list('b%d', 1:n); list('c%d', 1:n)]; t.coeffs = c(:).'; end
+        case 'sin', if n >= 1 && n <= 8, q = many('a#*sin(b#*x+c#)', 1:n); t.text = strjoin(q, ' + '); c = [list('a%d', 1:n); list('b%d', 1:n); list('c%d', 1:n)]; t.coeffs = c(:).'; end
+        case 'fourier'
+            if n >= 1 && n <= 8, q = {'a0'}; for k = 1:n, m = ''; if k > 1, m = sprintf('%d*', k); end, q{end+1} = sprintf('a%d*cos(%sx*w) + b%d*sin(%sx*w)', k, m, k, m); end, t.text = strjoin(q, ' + '); c = [list('a%d', 1:n); list('b%d', 1:n)]; t.coeffs = [{'a0'}, c(:).', {'w'}]; end
+        case 'rat'
+            if numel(num) == 2 && all(num <= '5') && num(2) > '0'
+                i = num(1) - '0'; j = num(2) - '0'; t.coeffs = [list('p%d', 1:i + 1), list('q%d', 1:j)]; pw = @(e) fitpower_(e);
+                a = t.coeffs(1:i+1); for k = 1:i + 1, a{k} = [a{k}, pw(i + 1 - k)]; end, b = [{'x'}, t.coeffs(i+2:end)]; if j > 1, b{1} = sprintf('x^%d', j); end, for k = 1:j, b{k+1} = [b{k+1}, pw(j - k)]; end
+                t.text = ['(', strjoin(a, ' + '), ') / (', strjoin(b, ' + '), ')'];
+            end
+        case 'weibull', if isempty(num), t.text = 'a*b*x^(b-1)*exp(-a*x^b)'; t.coeffs = {'a', 'b'}; end
+        case {'linearinterp', 'nearestinterp', 'cubicinterp', 'cubicspline', 'splineinterp', 'pchipinterp', 'smoothingspline'}
+            t.kind = 'interp'; t.text = 'piecewise polynomial'; if strcmp(base, 'smoothingspline'), t.text = 'piecewise polynomial computed from p'; end, return
+    end
+    if isempty(t.text)
+        t.name = 'custom'; t.kind = 'custom'; t.text = regexprep(s, '^\s*[A-Za-z]\w*\s*=(?!=)\s*', '');
+        v = unique(regexp(t.text, '(?<![\w.])[A-Za-z]\w*(?!\w*\s*\()', 'match')); v = setdiff(v, {'pi', 'Inf', 'NaN', 'eps', 'i', 'j'});
+        if ~any(strcmp(v, t.indep{1})), if surface || isempty(v) || isempty(regexp(t.text, '[*/^+()-]', 'once')), error('curvefit:fittype:unknown', 'Library function %s not found, or the formula does not contain ''%s''.', s, t.indep{1}); end, end
+        if surface && numel(t.indep) == 1, t.indep = {'x', 'y'}; t.dep = 'z'; end
+        if isempty(t.coeffs), t.coeffs = setdiff(v, [t.indep, t.problem]); t.coeffs = t.coeffs(:).'; end
+        if isempty(t.coeffs), error('curvefit:fittype:noCoefficients', 'The formula has no coefficients.'); end
+    end
+    t.fun = fitfun_(t);
+end
+function s = fitpower_(e), if e == 0, s = ''; elseif e == 1, s = '*x'; else, s = sprintf('*x^%d', e); end, end
+function y = fitpoly_(varargin), x = varargin{end}; y = varargin{1}; for k = 2:nargin - 1, y = y .* x + varargin{k}; end, y = y + 0 * x; end
+function f = fitfun_(t)
+    f = str2func(['@(', strjoin([t.coeffs, t.problem, t.indep], ','), ') ', regexprep(t.text, '(?<!\.)([*/^])', '.$1')]);
+end
+function y = fitcall_(f, b, rest, n)
+    b = num2cell(b); y = f(b{:}, rest{:}); if isscalar(y), y = y * ones(n, 1); end, y = y(:); if numel(y) ~= n, error('curvefit:fit:modelSize', 'The model must return one value for each point.'); end
+end
+function J = fitjac_(g, b, linear)
+    b = double(b(:).'); p = numel(b); y = g(b); J = zeros(numel(y), p);
+    if linear, z = g(0 * b); for k = 1:p, e = zeros(1, p); e(k) = 1; J(:, k) = reshape(g(e) - z, [], 1); end, return, end
+    for k = 1:p, h = 6e-6 * max(abs(b(k)), 1e-3 * (1 + norm(b) / p)); e = b; e(k) = b(k) + h; u = g(e); e(k) = b(k) - h; J(:, k) = reshape(u - g(e), [], 1) / (2 * h); end
+end
+function q = fitinv_(R), if isempty(R), q = zeros(0); elseif rcond(R) < eps, q = pinv(R); else, q = inv(R); end, end
+function [d, d2] = fitdiff_(f, x)
+    % Differences of fourth order
+    h = 1e-3 * max(abs(x), 1e-2); a = f(x + h) - f(x - h); b = f(x + 2 * h) - f(x - 2 * h); d = (8 * a - b) ./ (12 * h);
+    if nargout > 1, d2 = (16 * (f(x + h) + f(x - h)) - f(x + 2 * h) - f(x - 2 * h) - 30 * f(x)) ./ (12 * h .^ 2); end
+end
+function w = fitrobust_(kind, r, J, p)
+    [Q, ~] = qr(J, 0); h = min(sum(Q .^ 2, 2), 0.9999); r = r ./ sqrt(1 - h); a = sort(abs(r)); n = numel(r); s = max(median(a(max(p, 1):n)) / 0.6745, 1e-9 * max(1, norm(r, inf)));
+    if strcmpi(kind, 'lar'), w = 1 ./ max(abs(r), 1e-6 * s); w = w / max(w); else, u = r / (4.685 * s); w = (abs(u) < 1) .* (1 - u .^ 2) .^ 2; end
+end
+function s = fitrandom_(g, q, y, lo, hi, p)
+    best = Inf; s = rand(1, p); o = struct('Display', 'off', 'MaxIter', 30); old = warning('off', 'all'); back = onCleanup(@() warning(old));
+    for k = 1:12
+        t = rand(1, p); if k > 6, t = randn(1, p) .* 10 .^ (2 * rand(1, p)); end, t = min(max(t, lo), hi);
+        try, v = g(t); if ~isreal(v) || any(~isfinite(v)), continue, end, [t, e] = lsqnonlin(@(b) q .* (g(b) - y), t, lo, hi, o); catch, continue, end
+        if e < best, best = e; s = t(:).'; end
+    end
+end
+function s = fitstart_(m, x, y, g)
+    % Start points for the models of the library, from linear problems in all but the exponents or frequencies
+    s = []; n = numel(x); [x, i] = sort(x); y = y(i); one = ones(n, 1); d = max(x) - min(x); if d == 0, d = 1; end
+    switch m.kind
+        case 'exp'
+            k = numel(m.coeffs) / 2; r = [-30 -10 -5 -3 -2 -1 -.5 -.2 -.05 .05 .2 .5 1 2 3 5 10 30] / d; best = Inf; top = max(abs(x));
+            if k == 1, P = r(:); else, [a, b] = meshgrid(r); P = [a(a < b), b(a < b)]; end
+            for j = 1:size(P, 1), A = exp(x * P(j, :) - max(x * P(j, :), [], 1)); [c, e] = fitls_(A, y); if e < best, best = e; c = c.' .* exp(-max(x * P(j, :), [], 1)); s = reshape([c; P(j, :)], 1, []); end, end
+        case 'power'
+            if any(x <= 0), error('curvefit:fit:powerFcnsRequirePositiveData', 'Cannot fit Power functions to data where X has nonpositive values.'); end
+            best = Inf; for b = [-5:.5:-.5, -.1 .1 .5:.5:6], A = x .^ b; t = max(abs(A)); A = A / t; if numel(m.coeffs) == 3, A = [A, one]; end, [c, e] = fitls_(A, y); if e < best, best = e; s = [c(1) / t, b, c(2:end).']; end, end
+        case 'gauss'
+            r = y; h = median(diff(x)); if ~(h > 0), h = d / n; end
+            for k = 1:numel(m.coeffs) / 3
+                [a, i] = max(r); if a <= 0, a = max(abs(y)) / 10; end, l = i; while l > 1 && r(l) > a / 2, l = l - 1; end, u = i; while u < n && r(u) > a / 2, u = u + 1; end
+                c = max((x(u) - x(l)) / (2 * sqrt(log(2))), h); s = [s, a, x(i), c]; r = r - a * exp(-((x - x(i)) / c) .^ 2);
+            end
+        case {'sin', 'fourier'}
+            W = pi / d * (.25:.125:max(4, min(n, 200))); r = y; k = numel(m.coeffs);
+            if strcmp(m.kind, 'fourier')
+                N = (k - 2) / 2; best = Inf; for w = W(W <= pi / d * max(4, n / N)), A = one; for j = 1:N, A = [A, cos(j * w * x), sin(j * w * x)]; end, [c, e] = fitls_(A, y); if e < best * (1 - 1e-6), best = e; s = [c.', w]; end, end
+            else
+                for j = 1:k / 3, best = Inf; for w = W, [c, e] = fitls_([sin(w * x), cos(w * x)], r); if e < best, best = e; b = [hypot(c(1), c(2)), w, atan2(c(2), c(1))]; end, end, s = [s, b]; r = r - b(1) * sin(b(2) * x + b(3)); end
+            end
+        case 'rat'
+            p = sum(strncmp(m.coeffs, 'p', 1)); q = numel(m.coeffs) - p; w = one;
+            for j = 1:8, A = [x .^ (p-1:-1:0), -y .* x .^ (q-1:-1:0)]; c = (w .* A) \ (w .* y .* x .^ q); w = 1 ./ max(abs(polyval([1; c(p+1:end)], x)), 1e-6); end
+            s = c.'; if any(~isfinite(g(s))), s = []; end
+        case 'weibull'
+            if any(x <= 0), error('curvefit:fit:weibull', 'Cannot fit Weibull functions to data where X has nonpositive values.'); end
+            best = Inf; for b = [.5 1 1.5 2 3 5 8], for t = median(x) * [.3 .5 .7 1 1.5 2], a = t ^ -b; e = norm(m.fun(a, b, x) - y); if e < best, best = e; s = [a, b]; end, end, end
+    end
+end
+function [c, e] = fitls_(A, y)
+    t = A' * A; if ~(rcond(t) > 1e-14), c = zeros(size(A, 2), 1); e = Inf; return, end, c = t \ (A' * y); e = norm(A * c - y);
+end
+function [pp, p, sp] = fitinterp_(name, x, y, w, sp)
+    [t, ~, j] = unique(x); if numel(t) < numel(x) && ~strcmp(name, 'smoothingspline'), warning('curvefit:fit:repeatedX', 'Points with the same X value are averaged.'); y = accumarray(j(:), y) ./ accumarray(j(:), 1); w = ones(size(t)); else, [t, i] = sort(x); y = y(i); w = w(i); end
+    x = t; h = diff(x); p = numel(x);
+    switch name
+        case 'linearinterp', pp = mkpp(x, [diff(y) ./ h, y(1:end-1)]);
+        case 'nearestinterp', pp = mkpp([x(1); x(1:end-1) + h / 2; x(end)], y);
+        case 'pchipinterp', pp = pchip(x, y);
+        case 'smoothingspline'
+            if isempty(sp), sp = 1 / (1 + mean(diff(unique(x))) ^ 3 / 6); end, pp = csaps(x, y, sp, [], w);
+            % Effective parameters: the trace of the matrix from data to fitted values
+            x = unique(x); n = numel(x); p = n; if n > 2 && n <= 400, h = diff(x); H = zeros(n); for k = 1:n, e = zeros(n, 1); e(k) = 1; H(:, k) = ppval(csaps(x, e, sp), x); end, p = trace(H); end
+        otherwise, pp = spline(x, y);
+    end
+end
+function y = fitpp_(pp, x)
+    % Interpolants say NaN outside the data, except the splines, which go on
+    y = ppval(pp, x); if pp.order <= 2 && pp.pieces > 0, b = pp.breaks; y(x < b(1) | x > b(end)) = NaN; end
+end
+function s = fittitle_(t)
+    n = t.name; k = find(strcmp(n, {'linearinterp', 'nearestinterp', 'cubicinterp', 'cubicspline', 'splineinterp', 'pchipinterp', 'smoothingspline'}));
+    if ~isempty(k), q = {'Linear interpolant', 'Nearest neighbor interpolant', 'Cubic interpolant', 'Cubic spline interpolant', 'Cubic spline interpolant', 'Shape-preserving (pchip) interpolant', 'Smoothing spline'}; s = q{k}; return, end
+    if t.linear, s = 'Linear model'; else, s = 'General model'; end, if ~strcmp(n, 'custom'), s = [s, ' ', upper(n(1)), n(2:end)]; end
+end
+function s = fithead_(t, n, all)
+    a = t.indep; if nargin > 2 && all, a = [t.coeffs, t.problem, t.indep]; end, s = sprintf('%s(%s) = %s', n, strjoin(a, ','), t.text);
+end
+function fitshow_(f)
+    if ~isempty(fitraw_(f).R) && fitraw_(f).dfe > 0, c = confint(f); end, f = fitraw_(f); t = f.model; fprintf('     %s:\n     %s\n', fittitle_(t), fithead_(t, 'f')); if f.normalized, for k = 1:numel(t.indep), fprintf('       where %s is normalized by mean %.4g and std %.4g\n', t.indep{k}, f.centre(k), f.scale(k)); end, end
+    if ~isempty(f.values)
+        ok = ~isempty(f.R) && f.dfe > 0; if ok, fprintf('     Coefficients (with 95%% confidence bounds):\n'); else, fprintf('     Coefficients:\n'); end
+        w = max(cellfun(@numel, t.coeffs));
+        for k = 1:numel(f.values), fprintf('       %*s = %11.4g', w, t.coeffs{k}, f.values(k)); if ok && f.fixed(k), fprintf('  (fixed at bound)'); elseif ok, fprintf('  (%.4g, %.4g)', c(1, k), c(2, k)); end, fprintf('\n'); end
+    end
+    if ~isempty(f.given), fprintf('     Problem parameters:\n'); for k = 1:numel(f.given), fprintf('       %s = %11.4g\n', t.problem{k}, f.given{k}); end, end
+end
+function h = fitplot_(f, a)
+    i = find(cellfun(@isnumeric, a)); if ~isempty(i) && i(1) > 1, a = [a(i), a(max(i)+1:end), a(1:i(1)-1)]; end
+    x = []; y = []; pred = 0; style = {}; resid = false; s = fitraw_(f); t = s.model; in = t.indep; dep = t.dep; d = numel(in);
+    if ~isempty(a) && isnumeric(a{1}), x = a{1}; a(1) = []; if ~isempty(a) && isnumeric(a{1}), y = a{1}; a(1) = []; end, end
+    for k = 1:numel(a), if ischar(a{k}) || isstring(a{k}), switch lower(char(a{k})), case {'predobs', 'predfunc', 'predfun'}, pred = lower(a{k}(5)); case 'residuals', resid = true; case 'fit', otherwise, style{end+1} = char(a{k}); end, end, end
+    if d == 2
+        if isempty(x) && ~isempty(s.data), x = s.data{1}; end
+        u = linspace(min(x(:, 1)), max(x(:, 1)), 40); v = linspace(min(x(:, 2)), max(x(:, 2)), 40); [u, v] = meshgrid(u, v); h = surf(u, v, feval(f, u, v)); if ~isempty(y), hold on; plot3(x(:, 1), x(:, 2), y, 'k.'); hold off; end, xlabel(in{1}); ylabel(in{2}); zlabel(dep); return
+    end
+    have = ~isempty(y); if isempty(x), if isempty(s.data), error('curvefit:cfit:plot', 'Give the points to plot.'); end, x = s.data{1}; end
+    if resid, if ~have, x = s.data{1}; y = s.data{2}; end, h = plot(x(:), y(:) - feval(f, x(:)), 'b.', [min(x(:)) max(x(:))], [0 0], 'k--'); legend('data', 'zero line'); xlabel(in{1}); ylabel(dep); return, end
+    t = linspace(min(x(:)), max(x(:)), 501).'; if isempty(style), style = {'r-'}; if have, style = {'b.', 'r-'}; end, elseif isscalar(style) && have, style = {'b.', style{1}}; end
+    p = {}; names = {}; if have, p = {x(:), y(:), style{1}}; names = {'data'}; end, p = [p, {t, feval(f, t), style{end}}]; names{end+1} = 'fitted curve';
+    if pred, if pred == 'o', q = 'observation'; else, q = 'functional'; end, c = predint(f, t, 0.95, q); p = [p, {t, c(:, 1), 'r--', t, c(:, 2), 'r--'}]; names{end+1} = 'prediction bounds'; end
+    held = ishold; h = plot(p{:}); if have || ~held, legend(names{:}); end, xlabel(in{1}); ylabel(dep);
+end
+function varargout = prepareCurveData(varargin)
+    varargout = cell(1, nargin); ok = true; for k = 1:nargin, v = double(varargin{k}(:)); if isempty(v), v = (1:numel(varargin{end})).'; end, varargout{k} = v; ok = ok & isfinite(v); end
+    for k = 1:nargin, varargout{k} = varargout{k}(ok); end
+end
+function [x, y, z] = prepareSurfaceData(x, y, z)
+    if isvector(x) && isvector(y) && ~isvector(z), [x, y] = meshgrid(x, y); end
+    [x, y, z] = prepareCurveData(x, y, z);
+end
