@@ -134,7 +134,10 @@ jobs:
           - { release: "25", image: pardus/yirmibes }
     name: Pardus ${{ matrix.release }}, try the package
     runs-on: ubuntu-latest
-    container: ${{ matrix.image }}
+    container:
+      image: ${{ matrix.image }}
+      volumes:
+        - /etc/ssl/certs:/host-certs:ro
     timeout-minutes: 20
     defaults:
       run:
@@ -147,6 +150,8 @@ jobs:
         run: |
           cat /etc/os-release
           sha256sum -c ./*.sha256
+          # The Pardus 25 image has no certificates, though its package servers use https.
+          echo 'Acquire::https::CaInfo "/host-certs/ca-certificates.crt";' > /etc/apt/apt.conf.d/99certs
           apt-get update
           apt-get install -y ./rustlab_*_amd64.deb
           dpkg -s rustlab | grep -E '^(Status|Version|Depends)'
