@@ -11,16 +11,23 @@ permissions:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: core, crates: -p rustlab-core -p rustlab }
+          - { name: gui, crates: -p rustlab-gui }
+    name: test ${{ matrix.name }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable --no-self-update
-      - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test ${{ matrix.crates }} --locked --no-fail-fast
         env:
           RUSTLAB_SHOTS: ${{ github.workspace }}/shots
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && matrix.name == 'gui'
         with:
           name: test-pictures
           path: shots

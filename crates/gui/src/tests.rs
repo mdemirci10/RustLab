@@ -39,6 +39,7 @@ fn enter(h: &mut H, s: &str) {
 fn shot(h: &mut H, name: &str) {
     if let Some(d) = std::env::var_os("RUSTLAB_SHOTS") {
         h.run_steps(3);
+        std::fs::create_dir_all(&d).expect("folder for pictures");
         h.render().expect("render").save(Path::new(&d).join(format!("{name}.png"))).expect("save");
     }
 }

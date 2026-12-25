@@ -461,7 +461,8 @@ impl App {
                     egui::ScrollArea::horizontal().id_salt("path").stick_to_right(true).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().button_padding = vec2(3.0, 0.0);
-                            let mut at: Vec<&Path> = self.cwd.ancestors().collect();
+                            // Empty until the interpreter has started.
+                            let mut at: Vec<&Path> = self.cwd.ancestors().filter(|p| !p.as_os_str().is_empty()).collect();
                             at.reverse();
                             for (i, p) in at.iter().enumerate() {
                                 if i > 0 {
