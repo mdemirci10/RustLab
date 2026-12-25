@@ -571,6 +571,7 @@ impl Value {
             Value::Str(_) => err("Conversion to logical from string is not possible."),
             Value::Obj(o) if o.number().is_some() => Value::Num(o.number().unwrap().clone()).is_true(),
             Value::Sparse(s) => Ok(s.m * s.n > 0 && s.re.len() == s.m * s.n),
+            Value::Sym(s) => crate::sym::truth(s),
             v => err(format!("Conversion to logical from {} is not possible.", v.class_name())),
         }
     }

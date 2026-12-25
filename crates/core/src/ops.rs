@@ -289,6 +289,9 @@ pub fn negate(v: &Value) -> R<Value> {
     Ok(r.fit_class(class).into())
 }
 pub fn not(v: &Value) -> R<Value> {
+    if let Value::Sym(s) = v {
+        return Ok(crate::sym::not(s));
+    }
     if let Value::Sparse(s) = v {
         return crate::sparse::from_value(&not(&s.full()?.into())?);
     }
@@ -334,7 +337,10 @@ pub fn transpose(v: &Value, conj: bool) -> R<Value> {
         Value::Str(t) => Arr::new(vec![c, r], tr(r, c, &t.data)).into(),
         Value::Cell(t) => Arr::new(vec![c, r], tr(r, c, &t.data)).into(),
         Value::Struct(s) => StructArr { keys: s.keys.clone(), elems: Arr::new(vec![c, r], tr(r, c, &s.elems.data)), cls: s.cls }.into(),
-        Value::Sym(t) => Arr::new(vec![c, r], tr(r, c, &t.data)).into(),
+        Value::Sym(t) => {
+            let t = Arr::new(vec![c, r], tr(r, c, &t.data));
+            if conj { crate::sym::conj(&t) } else { t.into() }
+        }
         Value::Sparse(s) => crate::sparse::transpose(s, conj).into(),
         Value::Obj(o) if !o.cls.parallel.is_empty() || r * c > 1 => o.each(|v| transpose(v, false).unwrap_or_else(|_| v.clone()), |e| Arr::new(vec![c, r], tr(r, c, &e.data))).into(),
         v => v.clone(),

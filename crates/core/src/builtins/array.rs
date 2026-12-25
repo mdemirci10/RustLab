@@ -846,7 +846,7 @@ pub fn same(a: &Value, b: &Value, nan: bool) -> bool {
         (Value::Func(x), Value::Func(y)) => std::rc::Rc::ptr_eq(x, y) || (matches!((&**x, &**y), (FuncValue::Named(p, _), FuncValue::Named(q, _)) if p == q)),
         (Value::Map(x), Value::Map(y)) => std::rc::Rc::ptr_eq(x, y),
         (Value::Obj(x), Value::Obj(y)) => x.same(y, nan),
-        (Value::Sym(x), Value::Sym(y)) => x.dims == y.dims && x.data.iter().zip(&y.data).all(|(p, q)| crate::sym::text(p) == crate::sym::text(q)),
+        (Value::Sym(_), _) | (_, Value::Sym(_)) => crate::sym::same(a, b),
         (Value::Sparse(_), Value::Sparse(_) | Value::Num(_)) | (Value::Num(_), Value::Sparse(_)) => match (crate::sparse::to_full(a.clone()), crate::sparse::to_full(b.clone())) {
             (Ok(x), Ok(y)) => same(&x, &y, nan),
             _ => false,

@@ -602,6 +602,9 @@ fn sym_rows(s: &Arr<crate::sym::S>) -> Vec<String> {
     }
     let (r, c) = (s.dims[0], s.dims[1..].iter().product::<usize>());
     let w: Vec<usize> = (0..c).map(|j| (0..r).map(|i| t[i + j * r].chars().count()).max().unwrap_or(0)).collect();
+    if c == 1 {
+        return t.iter().map(|t| format!("{t:>0$}", w[0])).collect();
+    }
     (0..r).map(|i| format!("[{}]", (0..c).map(|j| format!("{:>1$}", t[i + j * r], w[j])).collect::<Vec<_>>().join(", "))).collect()
 }
 fn text_table(dims: &[usize], cells: Vec<String>) -> String {
@@ -699,7 +702,8 @@ pub fn display(name: &str, v: &Value, f: &Format) -> String {
         Value::Struct(_) => format!("{head}{} with fields:\n{nl}{}{nl}", header(v), body(v, f)),
         Value::Func(_) => format!("{head}  function_handle with value:\n{nl}{}{nl}", body(v, f)),
         Value::Map(_) => format!("{head}  Map with properties:\n{nl}{}{nl}", body(v, f)),
-        Value::Sparse(_) | Value::Sym(_) | Value::Obj(_) => format!("{head}{}{nl}", body(v, f)),
+        Value::Sym(s) => format!("{nl}{} =\n{nl}{}{nl}", crate::sym::display_name(name, s), body(v, f)),
+        Value::Sparse(_) | Value::Obj(_) => format!("{head}{}{nl}", body(v, f)),
     }
 }
 

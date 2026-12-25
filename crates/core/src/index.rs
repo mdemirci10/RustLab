@@ -32,6 +32,7 @@ pub fn to_idx(v: &Value, pos: usize, n: usize) -> R<Idx> {
     let t = match v {
         Value::Num(t) => t,
         Value::Sparse(s) => return to_idx(&s.full()?.into(), pos, n),
+        Value::Sym(s) => return to_idx(&crate::sym::subs_index(s)?, pos, n),
         Value::Obj(o) if o.number().is_some() => o.number().unwrap(),
         Value::Str(s) if s.data.len() == 1 && s.data[0] == ":" => return Ok(Idx::Colon),
         v => return err_id("MATLAB:badsubscript", format!("Unable to use a value of type {} as an index.", v.class_name())),
@@ -161,6 +162,11 @@ pub fn index(v: &Value, args: &[Value]) -> R<Value> {
     }
     if let Value::Sparse(s) = v {
         return crate::sparse::index(s, args);
+    }
+    if let Value::Sym(s) = v {
+        if crate::sym::is_fun(s) {
+            return crate::sym::index(s, args);
+        }
     }
     let idx = to_idxs(args)?;
     let (pos, dims) = resolve_get(&v.dims(), &idx)?;
@@ -361,6 +367,11 @@ pub fn assign(base: &mut Value, args: &[Value], rhs: &Value) -> R<()> {
                 }
             }
         }
+    }
+    // f(x) = ... with symbolic variables defines a function.
+    if crate::sym::has_variables(args) {
+        *base = crate::sym::define(args, rhs)?;
+        return Ok(());
     }
     let idx = to_idxs(args)?;
     if let Value::Sparse(s) = base {
