@@ -94,6 +94,12 @@ plot(f, x, y); plot(fit(x, y, 'poly2'), 'predobs'); plot(fit([x x .^ 2], y, 'pol
 assert(fails(@() fit(x, y, 'foo')) && fails(@() fit((1:2)', (1:2)', 'poly3')) && fails(@() fit(-x, y, 'power1')) && fails(@() f.zz) && fails(@() fit(x, y, 'poly1', 'Foo', 1)));
 assert(nargin(@(a, b) a) == 2 && nargin('kmeans') < 0 && nargout('kmeans') == 4); s = warning('off', 'a:b'); warning('a:b', 'hidden'); assert(strcmp(s(1).state, 'on')); warning(s); assert(contains(evalc('warning(''a:b'', ''shown'')'), 'shown')); c = num2cell([1 2; 3 4], 1); assert(isequal(c, {[1; 3], [2; 4]}));
 
+% partial differential equations with known solutions: a documented example, a cylinder, a system, given fluxes and a step at the wall
+x = linspace(0, 1, 21); s = pdepe(0, @(x, t, u, d) deal(pi ^ 2, d, 0), @(x) sin(pi * x), @(xl, ul, xr, ur, t) deal(ul, 0, pi * exp(-t), 1), x, [0 .5 1 2]); assert(isequal(size(s), [4 21])); near(s, exp(-[0 .5 1 2]') * sin(pi * x), 3e-3);
+z = 2.404825557695773; s = pdepe(1, @(x, t, u, d) deal(1, d, 0), @(r) besselj(0, z * r), @(xl, ul, xr, ur, t) deal(0, 1, ur, 0), x, [0 .05 .1], odeset('RelTol', 1e-6, 'AbsTol', 1e-8)); near(s, exp(-z ^ 2 * [0 .05 .1]') * besselj(0, z * x), 6e-4);
+s = pdepe(0, @(x, t, u, d) deal([1; 0], d, [0; -pi ^ 2 * u(1)]), @(x) [1; -1] * sin(pi * x), @(xl, ul, xr, ur, t) deal(ul, [0; 0], ur, [0; 0]), x, [0 .05 .1]); assert(isequal(size(s), [3 21 2])); near(s(:, :, 2), -exp(-pi ^ 2 * [0 .05 .1]') * sin(pi * x), 6e-3);
+s = pdepe(0, @(x, t, u, d) deal(1, d, 0), @(x) x ^ 2, @(xl, ul, xr, ur, t) deal(0, 1, -2, 1), x, [0 .5 1]); near(s, x .^ 2 + 2 * [0 .5 1]'); s = pdepe(0, @(x, t, u, d) deal(1, d, 0), @(x) 0, @(xl, ul, xr, ur, t) deal(ul - 1, 0, ur, 0), x, [0 .5 5]); near(s(end, :), 1 - x, 1e-6);
+
 function [c, ceq] = disc(x), c = (x(1) - 1/3) ^ 2 + (x(2) - 1/3) ^ 2 - 1/9; ceq = []; end
 function [f, g] = withgrad(x)
     f = 100 * (x(2) - x(1) ^ 2) ^ 2 + (1 - x(1)) ^ 2; g = [-400 * (x(2) - x(1) ^ 2) * x(1) - 2 * (1 - x(1)); 200 * (x(2) - x(1) ^ 2)];

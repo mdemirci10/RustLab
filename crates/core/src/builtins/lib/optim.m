@@ -1573,3 +1573,38 @@ function [x, y, z] = prepareSurfaceData(x, y, z)
     if isvector(x) && isvector(y) && ~isvector(z), [x, y] = meshgrid(x, y); end
     [x, y, z] = prepareCurveData(x, y, z);
 end
+
+% --- parabolic and elliptic equations in one space variable ---
+function [sol, tsol] = pdepe(m, pde, ic, bc, x, t, o, varargin)
+    % Finite volumes around the mesh points, then a stiff solver; rows without a time derivative are algebraic
+    if nargin < 7, o = []; end, x = double(x(:).'); t = double(t(:).'); n = numel(x);
+    if ~any(m == [0 1 2]), error('MATLAB:pdepe:InvalidM', 'M must be 0, 1 or 2.'); end
+    if n < 3 || any(diff(x) <= 0), error('MATLAB:pdepe:InvalidXmesh', 'XMESH must have at least three increasing points.'); end
+    if numel(t) < 3 || any(diff(t) <= 0), error('MATLAB:pdepe:InvalidTspan', 'TSPAN must have at least three increasing times.'); end
+    if m > 0 && x(1) < 0, error('MATLAB:pdepe:InvalidXmesh', 'With M > 0 the interval must not reach below zero.'); end
+    pde = optfun_(pde); ic = optfun_(ic); bc = optfun_(bc); u = reshape(double(ic(x(1), varargin{:})), [], 1); p = numel(u); u(:, n) = 0; for i = 2:n, u(:, i) = ic(x(i), varargin{:}); end
+    mid = (x(1:end-1) + x(2:end)) / 2; e = [x(1), mid, x(end)]; v = diff(e .^ (m + 1)) / (m + 1); w = e .^ m; g = struct('n', n, 'p', p, 'x', x, 'mid', mid, 'h', diff(x), 'v', v, 'w', w, 'centre', m > 0 && x(1) == 0);
+    if ~g.centre, [~, q, ~, ~] = bc(x(1), u(:, 1), x(n), u(:, n), t(1), varargin{:}); u(:, 1) = pdefix_(@(v) pdeside_(bc, x, v, u(:, n), t(1), varargin, 1), u(:, 1), q(:) .* ones(p, 1) == 0); end
+    [~, ~, ~, q] = bc(x(1), u(:, 1), x(n), u(:, n), t(1), varargin{:}); u(:, n) = pdefix_(@(v) pdeside_(bc, x, u(:, 1), v, t(1), varargin, 3), u(:, n), q(:) .* ones(p, 1) == 0);
+    [~, M] = pderate_(t(1), u(:), g, pde, bc, varargin); r = kron(spdiags(ones(n, 3), -1:1, n, n), ones(p)); q = odeset(o, 'Mass', spdiags(double(M(:)), 0, n * p, n * p), 'JPattern', r);
+    [tsol, y] = ode15s(@(t, y) pderate_(t, y, g, pde, bc, varargin), t, u(:), q); sol = permute(reshape(y.', p, n, []), [3 2 1]);
+end
+function r = pdeside_(bc, x, a, b, t, extra, k), o = cell(1, 4); [o{:}] = bc(x(1), a, x(end), b, t, extra{:}); r = reshape(o{k}, [], 1); end
+function u = pdefix_(f, u, k)
+    % Values that meet the conditions without a flux, so that the start is consistent
+    if ~any(k), return, end
+    for it = 1:10
+        r = f(u); r = r(k); if norm(r) <= 1e-13 * max(1, norm(u)), return, end
+        i = find(k); J = zeros(numel(i)); for j = 1:numel(i), h = 1e-7 * max(1, abs(u(i(j)))); v = u; v(i(j)) = v(i(j)) + h; q = f(v); J(:, j) = (q(k) - r) / h; end
+        if rcond(J) < 1e-14, return, end, u(k) = u(k) - J \ r;
+    end
+end
+function [r, M] = pderate_(t, y, g, pde, bc, extra)
+    n = g.n; p = g.p; u = reshape(y, p, n); F = zeros(p, n + 1); d = diff(u, 1, 2) ./ g.h; a = (u(:, 1:n-1) + u(:, 2:n)) / 2; r = zeros(p, n); M = true(p, n);
+    for i = 1:n-1, [~, f, ~] = pde(g.mid(i), t, a(:, i), d(:, i), extra{:}); F(:, i+1) = f; end
+    [pl, ql, pr, qr] = bc(g.x(1), u(:, 1), g.x(n), u(:, n), t, extra{:}); pl = pl(:); ql = ql(:) .* ones(p, 1); pr = pr(:); qr = qr(:) .* ones(p, 1); L = ql ~= 0; R = qr ~= 0; F(L, 1) = -pl(L) ./ ql(L); F(R, n+1) = -pr(R) ./ qr(R); if g.centre, L(:) = true; F(:, 1) = 0; end
+    s = [d(:, 1), (d(:, 1:n-2) .* g.h(2:n-1) + d(:, 2:n-1) .* g.h(1:n-2)) ./ (g.h(1:n-2) + g.h(2:n-1)), d(:, n-1)];
+    for i = 1:n, [c, ~, b] = pde(g.x(i), t, u(:, i), s(:, i), extra{:}); c = c(:) .* ones(p, 1); q = (g.w(i+1) * F(:, i+1) - g.w(i) * F(:, i)) / g.v(i) + b(:); k = c ~= 0; q(k) = q(k) ./ c(k); r(:, i) = q; M(:, i) = k; end
+    r(~L, 1) = pl(~L); M(~L, 1) = false; r(~R, n) = pr(~R); M(~R, n) = false; r = r(:);
+end
+function [u, d] = pdeval(m, x, ui, xq), pp = spline(x, ui); u = ppval(pp, xq); d = ppval(fnder(pp), xq); end
