@@ -159,40 +159,6 @@ function y = detrend(x, n)
     y = c - a * (a \ c);
     if isrow(x), y = y.'; end
 end
-function s = skewness(x)
-    if isvector(x), x = x(:); end
-    d = x - mean(x);
-    s = mean(d .^ 3) ./ mean(d .^ 2) .^ 1.5;
-end
-function s = kurtosis(x)
-    if isvector(x), x = x(:); end
-    d = x - mean(x);
-    s = mean(d .^ 4) ./ mean(d .^ 2) .^ 2;
-end
-function r = iqr(x), r = quantile(x, 0.75) - quantile(x, 0.25); end
-function y = nanmax(varargin), y = max(varargin{:}); end
-function y = nanmin(varargin), y = min(varargin{:}); end
-function y = nansum(x, varargin), x(isnan(x)) = 0; y = sum(x, varargin{:}); end
-function y = nanmean(x, varargin)
-    k = isnan(x);
-    x(k) = 0;
-    y = sum(x, varargin{:}) ./ sum(~k, varargin{:});
-end
-function p = normpdf(x, m, s)
-    if nargin < 2, m = 0; end
-    if nargin < 3, s = 1; end
-    p = exp(-0.5 * ((x - m) ./ s) .^ 2) ./ (s * sqrt(2 * pi));
-end
-function p = normcdf(x, m, s)
-    if nargin < 2, m = 0; end
-    if nargin < 3, s = 1; end
-    p = 0.5 * erfc(-(x - m) ./ (s * sqrt(2)));
-end
-function x = norminv(p, m, s)
-    if nargin < 2, m = 0; end
-    if nargin < 3, s = 1; end
-    x = m + s * sqrt(2) * erfinv(2 * p - 1);
-end
 % --- signals ---
 function y = sinc(x)
     y = ones(size(x));
@@ -217,7 +183,6 @@ function y = filter2(h, x, shape)
 end
 
 % --- solvers ---
-function varargout = ode23(varargin), [varargout{1:max(nargout, 1)}] = ode45(varargin{:}); end
 function v = triplequad(f, a, b, c, d, e, g)
     v = integral(@(z) arrayfun(@(w) integral2(@(x, y) f(x, y, w), a, b, c, d), z), e, g);
 end

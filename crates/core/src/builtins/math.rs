@@ -151,6 +151,9 @@ fn gammainc(x: f64, a: f64) -> f64 {
     }
 }
 pub fn erf(x: f64) -> f64 {
+    if x.abs() > 6.0 {
+        return x.signum();
+    }
     if x.is_nan() {
         return x;
     }

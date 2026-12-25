@@ -539,6 +539,7 @@ fn get_prop(it: &mut Interp, h: f64, k: &str) -> R<Value> {
             "xlim" => return Ok(Tensor::row(vec![l[0].0, l[0].1]).into()),
             "ylim" => return Ok(Tensor::row(vec![l[1].0, l[1].1]).into()),
             "zlim" => return Ok(Tensor::row(vec![l[2].0, l[2].1]).into()),
+            "children" => return Ok(Tensor::col(a.items.iter().rev().map(|i| i.id as f64).collect()).into()),
             _ => {}
         }
     }

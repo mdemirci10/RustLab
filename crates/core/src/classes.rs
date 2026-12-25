@@ -341,6 +341,8 @@ const LIB: &[(&str, &str)] = &[
     ("zpk", include_str!("builtins/classes/zpk.m")),
     ("ss", include_str!("builtins/classes/ss.m")),
     ("pid", include_str!("builtins/classes/pid.m")),
+    ("ProbDist", include_str!("builtins/classes/ProbDist.m")),
+    ("LinearModel", include_str!("builtins/classes/LinearModel.m")),
 ];
 
 /// Names of the classes provided by the program.

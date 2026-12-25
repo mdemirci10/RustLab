@@ -1,5 +1,5 @@
 //! Linear algebra front ends, polynomials, interpolation, FFT, quadrature, ODEs, optimisation.
-use super::array::{mean, variance};
+use super::array::mean;
 use super::*;
 use crate::linalg as la;
 use crate::ops::{cmul, transpose_t, C};
@@ -1041,7 +1041,7 @@ pub fn register(t: &mut Table) {
         Ok(Tensor::new(vec![c, c], (0..c).flat_map(|j| (0..c).map(move |i| (i, j))).map(|(i, j)| cols[i].iter().zip(&cols[j]).map(|(x, y)| x * y).sum::<f64>() / d).collect()))
     }
     def!(t, "cov", 1, 2, |it, a, n| one(covm(&a)?));
-    def!(t, "corrcoef" | "corr", 1, 2, |it, a, n| {
+    def!(t, "corrcoef_", 1, 2, |it, a, n| {
         let c = covm(&a)?;
         let k = c.dims[0];
         let mut r = c.clone();
@@ -1072,7 +1072,6 @@ pub fn register(t: &mut Table) {
     }
     def!(t, "quantile", 2, 3, |it, a, n| quant(&a, 1.0));
     def!(t, "prctile", 2, 3, |it, a, n| quant(&a, 100.0));
-    def!(t, "zscore" | "normalize", 1, 1, |it, a, n| one(along(num(&a[0])?, None, |v| { let (m, s) = (mean(v), variance(v, 0.0).sqrt()); v.iter().map(|x| if s == 0.0 { 0.0 } else { (x - m) / s }).collect() })));
     def!(t, "interp1", 2, 5, |it, a, n| {
         let mut ex = false;
         let mut val = None;

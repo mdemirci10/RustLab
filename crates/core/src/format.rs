@@ -28,6 +28,9 @@ impl Default for Format {
 // ---- C-style number formatting ----
 
 fn exp_form(x: f64, prec: usize) -> String {
+    if !x.is_finite() {
+        return nonfinite(x);
+    }
     let s = format!("{x:.prec$e}");
     let (m, e) = s.split_once('e').unwrap();
     let e: i32 = e.parse().unwrap();
