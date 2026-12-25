@@ -678,6 +678,9 @@ fn assume_cond(e: &S, clear: bool) -> R<()> {
                 (Rl::Lt | Rl::Le, ..) => {}
                 _ => return fail(),
             }
+            if c != Some(0) {
+                crate::linalg::WARN.with(|w| *w.borrow_mut() = Some(format!("Only the sign of '{v}' is remembered from this assumption, not the bound itself.")));
+            }
             assume(v, Some(s));
         }
         Sx::Fun(g, a) if &**g == "in" => {
