@@ -21,14 +21,13 @@ fn diag_m(v: &[C], r: usize, c: usize) -> Tensor {
     }
     Tensor::complex(vec![r, c], re, im)
 }
+/// Columns `from..to` of a matrix.
+fn columns(t: &Tensor, from: usize, to: usize) -> Tensor {
+    let m = t.dims[0];
+    let part = |v: &Vec<f64>| v[from * m..to * m].to_vec();
+    Tensor::complex(vec![m, to - from], part(&t.re), t.im.as_ref().map_or(vec![0.0; m * (to - from)], part))
+}
 fn singular_values(t: &Tensor) -> R<Vec<f64>> {
-    if t.im.is_some() {
-        let (d, _) = la::eig(&la::matmul(&transpose_t(t, true), t)?)?;
-        let mut s: Vec<f64> = d.iter().map(|x| x.0.max(0.0).sqrt()).collect();
-        s.sort_by(|a, b| b.total_cmp(a));
-        s.truncate(t.dims[0].min(t.dims[1]));
-        return Ok(s);
-    }
     Ok(la::svd(t)?.1)
 }
 fn rank_tol(s: &[f64], d: &[usize]) -> f64 {
@@ -652,7 +651,8 @@ pub fn register(t: &mut Table) {
     def!(t, "rcond", 1, 1, |it, a, n| one(la::rcond(num(&a[0])?)?));
     def!(t, "trace", 1, 1, |it, a, n| {
         let t = sq(&a[0])?;
-        one((0..t.dims[0]).map(|i| t.at(i, i)).sum::<f64>())
+        let d = (0..t.dims[0]).map(|i| i * (t.dims[0] + 1));
+        one(Tensor::complex(vec![1, 1], vec![d.clone().map(|i| t.re[i]).sum()], vec![d.map(|i| t.imag(i)).sum()]))
     });
     def!(t, "rank", 1, 2, |it, a, n| {
         let t = num(&a[0])?;
@@ -663,7 +663,9 @@ pub fn register(t: &mut Table) {
     def!(t, "norm", 1, 2, |it, a, n| one(norm(num(&a[0])?, a.get(1))?));
     def!(t, "vecnorm", 1, 3, |it, a, n| {
         let p = a.get(1).filter(|v| !v.is_empty()).map_or(Ok(2.0), |v| v.scalar())?;
-        one(reduce(num(&a[0])?, dim_arg(&a, 2)?, |v| if p.is_infinite() { v.iter().fold(0.0, |m, x| m.max(x.abs())) } else { v.iter().map(|x| x.abs().powf(p)).sum::<f64>().powf(1.0 / p) }))
+        let t = num(&a[0])?;
+        let mag = Tensor::new(t.dims.clone(), (0..t.re.len()).map(|i| t.re[i].hypot(t.imag(i))).collect());
+        one(reduce(&mag, dim_arg(&a, 2)?, |v| if p.is_infinite() { v.iter().fold(0.0, |m, x| m.max(x.abs())) } else { v.iter().map(|x| x.abs().powf(p)).sum::<f64>().powf(1.0 / p) }))
     });
     def!(t, "cond", 1, 2, |it, a, n| {
         if a.len() > 1 {
@@ -697,26 +699,27 @@ pub fn register(t: &mut Table) {
         let pm = if a.get(1).is_some() { Tensor::row(p.iter().map(|x| *x as f64 + 1.0).collect()) } else { mk(m, m, &|i, j| ((p[i] == j) as u8 as f64, 0.0)) };
         Ok(vec![mk(m, k, &low).into(), u.into(), pm.into()])
     });
-    def!(t, "qr", 1, 2, |it, a, n| {
+    def!(t, "qr", 1, 3, |it, a, n| {
+        let (vector, matrix) = (take_flag(&mut a, "vector"), take_flag(&mut a, "matrix"));
         let t = num(&a[0])?;
         la::need_2d(t)?;
-        if t.im.is_some() {
-            return err("QR of complex matrices is not supported yet.");
-        }
-        let (q, r, p) = if n > 2 { la::qr_pivot(t) } else { let (q, r) = la::qr(t); (q, r, vec![]) };
         let (m, c) = (t.dims[0], t.dims[1]);
-        let econ = a.len() > 1 && m > c;
-        let (q, r) = if econ { (Tensor::new(vec![m, c], q.re[..m * c].to_vec()), Tensor::new(vec![c, c], (0..c).flat_map(|j| (0..c).map(move |i| (i, j))).map(|(i, j)| r.at(i, j)).collect())) } else { (q, r) };
+        let (mut q, mut r, p) = if n > 2 { la::qr_pivot(t) } else { let (q, r) = la::qr(t); (q, r, vec![]) };
+        if a.len() > 1 && m > c {
+            q = columns(&q, 0, c);
+            r = transpose_t(&columns(&transpose_t(&r, false), 0, c), false);
+        }
         if n < 2 {
             return one(r);
         }
-        let pm = if a.len() > 1 { Tensor::row(p.iter().map(|x| *x as f64 + 1.0).collect()) } else { let mut z = Tensor::zeros(&[c, c]); p.iter().enumerate().for_each(|(j, i)| z.re[i + j * c] = 1.0); z };
+        // The economy form asked for with 0 numbers the columns; "econ" gives a matrix.
+        let pm = if vector || !matrix && a.get(1).is_some_and(|v| v.is_numeric()) { Tensor::row(p.iter().map(|x| *x as f64 + 1.0).collect()) } else { let mut z = Tensor::zeros(&[c, c]); p.iter().enumerate().for_each(|(j, i)| z.re[i + j * c] = 1.0); z };
         Ok(vec![q.into(), r.into(), pm.into()])
     });
     def!(t, "chol", 1, 2, |it, a, n| {
         let low = a.get(1).and_then(|v| v.str_opt()).as_deref() == Some("lower");
         match la::chol(num(&a[0])?)? {
-            Ok(r) => Ok(vec![if low { transpose_t(&r, false) } else { r }.into(), 0.0.into()]),
+            Ok(r) => Ok(vec![if low { transpose_t(&r, true) } else { r }.into(), 0.0.into()]),
             Err(p) if n > 1 => Ok(vec![Value::empty(), (p as f64).into()]),
             Err(_) => err_id("MATLAB:posdef", "Matrix must be positive definite."),
         }
@@ -729,7 +732,8 @@ pub fn register(t: &mut Table) {
         let (u, s, v) = la::svd(t)?;
         let (m, c, k) = (t.dims[0], t.dims[1], s.len());
         let d: Vec<C> = s.iter().map(|x| (*x, 0.0)).collect();
-        if a.len() > 1 {
+        // svd(A, 0) shortens tall matrices only.
+        if a.get(1).is_some_and(|v| m > c || v.is_text()) {
             return Ok(vec![u.into(), diag_m(&d, k, k).into(), v.into()]);
         }
         Ok(vec![la::full_basis(&u).into(), diag_m(&d, m, c).into(), la::full_basis(&v).into()])
@@ -747,56 +751,33 @@ pub fn register(t: &mut Table) {
         let t = num(&a[0])?;
         let (u, s, v) = la::svd(t)?;
         let tol = a.get(1).map_or(Ok(rank_tol(&s, &t.dims)), |v| v.scalar())?;
-        let mut vs = v.clone();
-        let r = v.dims[0];
+        let mut vs = v;
+        let r = vs.dims[0];
         for (j, x) in s.iter().enumerate() {
-            (0..r).for_each(|i| vs.re[i + j * r] *= if *x > tol { 1.0 / x } else { 0.0 });
+            let k = if *x > tol { 1.0 / x } else { 0.0 };
+            for w in std::iter::once(&mut vs.re).chain(vs.im.as_mut()) {
+                w[j * r..(j + 1) * r].iter_mut().for_each(|x| *x *= k);
+            }
         }
-        one(la::matmul(&vs, &transpose_t(&u, false))?)
+        one(la::matmul(&vs, &transpose_t(&u, true))?)
     });
     def!(t, "null", 1, 1, |it, a, n| {
         let t = num(&a[0])?;
         let (_, s, v) = la::svd(t)?;
         let v = la::full_basis(&v);
         let r = s.iter().filter(|x| **x > rank_tol(&s, &t.dims)).count();
-        let m = v.dims[0];
-        one(Tensor::new(vec![m, m - r], v.re[r * m..].to_vec()))
+        one(columns(&v, r, v.dims[1]))
     });
     def!(t, "orth", 1, 1, |it, a, n| {
         let t = num(&a[0])?;
         let (u, s, _) = la::svd(t)?;
         let r = s.iter().filter(|x| **x > rank_tol(&s, &t.dims)).count();
-        one(Tensor::new(vec![u.dims[0], r], u.re[..r * u.dims[0]].to_vec()))
+        one(columns(&u, 0, r))
     });
     def!(t, "rref", 1, 1, |it, a, n| {
-        let mut t = num(&a[0])?.clone();
-        let (m, c) = (t.rows(), t.cols());
-        let tol = m.max(c) as f64 * f64::EPSILON * norm(&t, Some(&f64::INFINITY.into()))?;
-        let mut r = 0;
-        for j in 0..c {
-            if r >= m {
-                break;
-            }
-            let p = (r..m).max_by(|x, y| t.at(*x, j).abs().total_cmp(&t.at(*y, j).abs())).unwrap();
-            if t.at(p, j).abs() <= tol {
-                (r..m).for_each(|i| t.re[i + j * m] = 0.0);
-                continue;
-            }
-            for k in 0..c {
-                t.re.swap(r + k * m, p + k * m);
-            }
-            let d = t.at(r, j);
-            (0..c).for_each(|k| t.re[r + k * m] /= d);
-            for i in 0..m {
-                let f = t.at(i, j);
-                if i != r && f != 0.0 {
-                    (0..c).for_each(|k| t.re[i + k * m] -= f * t.at(r, k));
-                }
-            }
-            r += 1;
-        }
-        t.re.iter_mut().for_each(|x| *x += 0.0);
-        one(t)
+        let t = num(&a[0])?;
+        let tol = t.rows().max(t.cols()) as f64 * f64::EPSILON * norm(t, Some(&f64::INFINITY.into()))?;
+        one(la::rref(t, tol))
     });
     def!(t, "expm", 1, 1, |it, a, n| one(la::expm(num(&a[0])?)?));
     def!(t, "logm", 1, 1, |it, a, n| one(la::matfun(num(&a[0])?, crate::ops::clog)?));
@@ -820,13 +801,18 @@ pub fn register(t: &mut Table) {
         let f = if x.dims == y.dims { x.dims.iter().position(|d| *d == 3) } else if x.re.len() == 3 && y.re.len() == 3 { Some(first_dim(&x.dims)) } else { None };
         let Some(d) = f else { return err("A and B must be of length 3 in the dimension in which the cross product is taken.") };
         let mut r = x.clone();
+        let mut im = vec![0.0; x.re.len()];
         for (s, st, _) in fibers(&x.dims, d) {
-            let g = |t: &Tensor, k: usize| t.re[if x.dims == y.dims { s + k * st } else { k }];
+            let g = |t: &Tensor, k: usize| { let p = if x.dims == y.dims { s + k * st } else { k }; (t.re[p], t.imag(p)) };
             for k in 0..3 {
                 let (i, j) = ((k + 1) % 3, (k + 2) % 3);
-                r.re[s + k * st] = g(x, i) * g(y, j) - g(x, j) * g(y, i);
+                let (p, q) = (cmul(g(x, i), g(y, j)), cmul(g(x, j), g(y, i)));
+                r.re[s + k * st] = p.0 - q.0;
+                im[s + k * st] = p.1 - q.1;
             }
         }
+        r.im = Some(im);
+        r.simplify();
         one(r)
     });
 
