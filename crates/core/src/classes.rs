@@ -73,7 +73,7 @@ impl ClassDef {
     pub fn is_a(&self, n: &str) -> bool {
         self.ancestors.iter().any(|a| &**a == n)
     }
-    fn slot(&self, n: &str) -> Option<usize> {
+    pub fn slot(&self, n: &str) -> Option<usize> {
         self.props.iter().position(|p| &*p.name == n)
     }
     fn ancestor(self: &Rc<Self>, n: &str) -> Option<Rc<ClassDef>> {
@@ -245,6 +245,11 @@ impl ObjArr {
         if self.dims() != o.dims() || !Rc::ptr_eq(&self.cls, &o.cls) && self.cls.name != o.cls.name {
             return false;
         }
+        if self.cls.is_a("mstime_") {
+            // Formats do not matter.
+            let s = self.cls.parallel[0];
+            return crate::builtins::same(&self.slot(s), &o.slot(o.cls.parallel[0]), nan);
+        }
         let same = |a: &[Value], b: &[Value]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| crate::builtins::same(x, y, nan));
         self.elems.data.iter().zip(&o.elems.data).all(|(a, b)| match (a, b) {
             (Inst::Val(a), Inst::Val(b)) => same(a, b),
@@ -336,6 +341,14 @@ const LIB: &[(&str, &str)] = &[
     ("onCleanup", include_str!("builtins/classes/onCleanup.m")),
     ("event.EventData", include_str!("builtins/classes/EventData.m")),
     ("event.listener", include_str!("builtins/classes/listener.m")),
+    ("mstime_", include_str!("builtins/classes/mstime_.m")),
+    ("datetime", include_str!("builtins/classes/datetime.m")),
+    ("duration", include_str!("builtins/classes/duration.m")),
+    ("calendarDuration", include_str!("builtins/classes/calendarDuration.m")),
+    ("categorical", include_str!("builtins/classes/categorical.m")),
+    ("tabular_", include_str!("builtins/classes/tabular_.m")),
+    ("table", include_str!("builtins/classes/table.m")),
+    ("timetable", include_str!("builtins/classes/timetable.m")),
 ];
 
 /// Names of the classes provided by the program.
@@ -353,7 +366,7 @@ impl Interp {
             return Ok(Some(c.clone()));
         }
         if let Some((name, src)) = LIB.iter().find(|x| x.0 == n) {
-            let ctx = Rc::new(FileCtx::default());
+            let ctx = Rc::new(FileCtx { lib: true, ..Default::default() });
             let c = self.define(crate::parser::parse(src)?, &ctx, name, vec![])?;
             return Ok(Some(c));
         }
@@ -631,7 +644,10 @@ impl Interp {
         if c.is_abstract {
             return err_id("MATLAB:class:abstract", format!("Abstract classes cannot be instantiated. Class '{}' defines abstract methods and/or properties.", c.name));
         }
+        // Evaluating the default values must not lose the names of the arguments.
+        let names = std::mem::take(&mut self.arg_names);
         let this = self.blank(c)?.into();
+        self.arg_names = names;
         self.init(c, this, args)
     }
     fn init(&mut self, c: &Rc<ClassDef>, mut this: Value, args: Vec<Value>) -> R<Value> {
@@ -1511,6 +1527,9 @@ impl Interp {
         }
         let nl = if self.fmt.compact { "" } else { "\n" };
         self.out(&format!("{nl}{name} =\n{nl}"));
+        if let Some(m) = o.cls.methods.get("head_").cloned() {
+            self.call_user(&m.func, vec![v.clone()], 0)?;
+        }
         if let Some(m) = o.cls.methods.get("disp").cloned() {
             self.call_user(&m.func, vec![v.clone()], 0)?;
         } else {

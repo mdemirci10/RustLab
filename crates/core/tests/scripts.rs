@@ -21,7 +21,7 @@ fn script(name: &str) {
 }
 macro_rules! scripts { ($($n:ident),+) => { $( #[test] fn $n() { script(concat!("t_", stringify!($n), ".m")); } )+ }; }
 scripts!(language, matrices, text, containers, numeric, errors, files, models);
-scripts!(classes, sparse, tables);
+scripts!(classes, sparse, tables, dates);
 scripts!(symbolic);
 scripts!(images, matfiles);
 scripts!(control, signal, stats, optim);

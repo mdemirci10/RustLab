@@ -28,6 +28,9 @@ impl Default for Format {
 // ---- C-style number formatting ----
 
 fn exp_form(x: f64, prec: usize) -> String {
+    if !x.is_finite() {
+        return nonfinite(x);
+    }
     let s = format!("{x:.prec$e}");
     let (m, e) = s.split_once('e').unwrap();
     let e: i32 = e.parse().unwrap();
@@ -511,7 +514,7 @@ fn char_rows(t: &Tensor) -> Vec<String> {
 }
 
 /// Compact text of a value inside a cell array or struct listing.
-fn brief(v: &Value, in_cell: bool) -> String {
+pub fn brief(v: &Value, in_cell: bool) -> String {
     let size = |v: &Value| format!("{} {}", dims_str(&v.dims(), "×"), v.class_name());
     match v {
         Value::Num(t) if t.class == Class::Char => {
@@ -544,6 +547,10 @@ fn brief(v: &Value, in_cell: bool) -> String {
         Value::Sym(s) if s.data.len() == 1 => crate::sym::text(&s.data[0]),
         Value::Sparse(s) => format!("{}×{} sparse double", s.m, s.n),
         Value::Obj(o) if o.enum_names().is_some_and(|n| n.len() == 1) => o.enum_names().unwrap()[0].to_string(),
+        Value::Obj(o) => match crate::builtins::dates::object_brief(o) {
+            Some(s) => if in_cell { format!("[{s}]") } else { s },
+            None => size(v),
+        },
         v => size(v),
     }
 }

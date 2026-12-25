@@ -207,14 +207,6 @@ pub fn register(t: &mut Table) {
         }
         one(Tensor::new(e.dims.clone(), c))
     });
-    def!(t, "discretize", 2, 2, |it, a, n| {
-        let v = num(&a[0])?;
-        let e = &num(&a[1])?.re;
-        one(v.map(|x| {
-            let k = e.partition_point(|b| *b <= x);
-            if k == 0 || x > e[e.len() - 1] || x.is_nan() { f64::NAN } else { k.min(e.len() - 1) as f64 }
-        }))
-    });
 }
 
 /// Bin edges for histograms: `n` equal bins, or automatically chosen round edges.

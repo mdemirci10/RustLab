@@ -29,3 +29,4 @@ assert(replace("aXb", "X", "-") == "a-b" && isequal("a" == ["a" "b"], logical([1
 % Turkish text survives
 t = 'şöğüıİç'; assert(numel(t) == 7 && t(1) == 'ş' && strcmp(strrep(t, 'ö', 'o'), 'şoğüıİç'))
 assert(isequal(isletter('a1'), logical([1 0])))
+assert(strcmp(sprintf('%s', NaN), 'NaN') && strcmp(sprintf('%s %e', -Inf, NaN), '-Inf NaN'));

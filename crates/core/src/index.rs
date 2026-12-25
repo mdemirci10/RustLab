@@ -379,7 +379,11 @@ pub fn assign(base: &mut Value, args: &[Value], rhs: &Value) -> R<()> {
         (Value::Num(_), Value::Cell(_)) if base_empty => *base = Arr::<Value>::new(base.dims(), vec![]).into(),
         (Value::Num(_), Value::Struct(s)) if base_empty => *base = StructArr { keys: s.keys.clone(), elems: Arr::new(base.dims(), vec![]), cls: s.cls }.into(),
         (Value::Num(_), Value::Str(_)) if base_empty => *base = Arr::<String>::new(base.dims(), vec![]).into(),
-        (Value::Num(t), Value::Str(_)) if t.class != Class::Char => *base = to_strings(base)?,
+        (Value::Num(t), Value::Str(s)) if t.class != Class::Char => {
+            // x(2) = "5" stores the number.
+            let v = s.data.iter().map(|x| crate::builtins::str2double(x).map_or(f64::NAN, |x| x.0)).collect();
+            return assign(base, args, &Tensor::new(s.dims.clone(), v).into());
+        }
         (Value::Num(t), Value::Num(_)) if base_empty && t.class == Class::Double => {
             if let Value::Num(r) = rhs {
                 *base = Tensor::with_class(t.dims.clone(), vec![], r.class).into();
@@ -606,6 +610,12 @@ pub fn concat(dim: usize, items: Vec<Value>) -> R<Value> {
     }
     if items.is_empty() {
         return Ok(Value::empty());
+    }
+    // `missing` next to numbers is NaN.
+    let gone = |v: &Value| matches!(v, Value::Str(s) if s.data.len() == 1 && s.data[0] == "<missing>");
+    let number = |v: &Value| matches!(v, Value::Num(t) if t.class != Class::Char && !t.re.is_empty());
+    if items.iter().any(gone) && items.iter().any(number) && items.iter().all(|v| gone(v) || number(v)) {
+        return concat(dim, items.into_iter().map(|v| if gone(&v) { f64::NAN.into() } else { v }).collect());
     }
     if items.iter().any(|v| matches!(v, Value::Sparse(_))) && items.iter().all(|v| matches!(v, Value::Sparse(_) | Value::Num(_))) {
         return crate::sparse::concat(dim, &items);

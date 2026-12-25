@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 mod array;
 mod data;
-mod dates;
+pub(crate) mod dates;
 mod extra;
 mod graphics;
 mod hdf5;
@@ -25,6 +25,7 @@ pub use io::Files;
 pub use lang::exception;
 pub use array::same;
 pub use math::rational;
+pub use strings::str2double;
 
 pub type Builtin = fn(&mut Interp, Vec<Value>, usize) -> R<Vec<Value>>;
 pub type Table = HashMap<&'static str, Builtin>;

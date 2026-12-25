@@ -62,6 +62,8 @@ pub struct Axes {
     pub log: [bool; 3],
     pub ticks: [Option<Vec<f64>>; 3],
     pub ticklabels: [Option<Vec<String>>; 3],
+    /// Axes in days that show dates, with the format or an empty text.
+    pub dates: [Option<String>; 3],
     pub clim: Option<(f64, f64)>,
     pub grid: bool,
     pub hold: bool,
@@ -89,6 +91,7 @@ impl Axes {
             log: [false; 3],
             ticks: Default::default(),
             ticklabels: Default::default(),
+            dates: Default::default(),
             clim: None,
             grid: false,
             hold: false,
@@ -242,7 +245,7 @@ pub enum Prim {
     Image { x: f64, y: f64, w: f64, h: f64, nx: usize, ny: usize, rgb: Vec<Rgb> },
 }
 
-fn nice_step(span: f64, n: f64) -> f64 {
+pub fn nice_step(span: f64, n: f64) -> f64 {
     let raw = span / n;
     let p = 10f64.powf(raw.log10().floor());
     let f = raw / p;
@@ -502,11 +505,12 @@ fn axis_of(a: &Axes, k: usize, b: Option<(f64, f64)>, n: f64) -> ((f64, f64), Ve
             let hi = if hi.is_finite() { f(hi) } else { d.1 };
             auto_axis(lo, hi, n, true, a.log[k])
         }
-        (None, Some((lo, hi))) => auto_axis(lo, hi, n, a.tight || has_img, a.log[k]),
+        (None, Some((lo, hi))) => auto_axis(lo, hi, n, a.tight || has_img || a.dates[k].is_some(), a.log[k]),
         (None, None) => auto_axis(0.0, 1.0, n, true, a.log[k]),
     };
     match &a.ticks[k] {
         Some(v) => (l, v.iter().map(|x| f(*x)).filter(|x| *x >= l.0 - 1e-9 && *x <= l.1 + 1e-9).collect()),
+        None if a.dates[k].is_some() => (l, crate::builtins::dates::date_ticks(l.0, l.1, n)),
         None => (l, t),
     }
 }
@@ -516,6 +520,9 @@ fn tick_labels(a: &Axes, k: usize, t: &[f64]) -> Vec<String> {
     }
     if a.log[k] {
         return t.iter().map(|v| tex(&format!("10^{{{}}}", crate::format::g(*v, 3)))).collect();
+    }
+    if let Some(f) = &a.dates[k] {
+        return crate::builtins::dates::date_labels(t, f);
     }
     t.iter().map(|v| tick_text(*v, t)).collect()
 }

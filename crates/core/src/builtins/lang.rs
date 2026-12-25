@@ -209,7 +209,9 @@ pub fn register(t: &mut Table) {
                 return it.eval_multi(e, n);
             }
         }
+        let line = it.frame().line;
         let r = crate::parser::parse(&src).and_then(|p| it.exec_block(&p.stmts));
+        it.frame().line = line;
         match r {
             Ok(_) => Ok(vec![]),
             Err(e) if a.len() > 1 && e.id != "RustLab:interrupt" => {
@@ -224,7 +226,9 @@ pub fn register(t: &mut Table) {
         let p = crate::parser::parse(&a[0].str()?)?;
         let depth = it.capture.len();
         it.capture.push(String::new());
+        let line = it.frame().line;
         let r = it.exec_block(&p.stmts);
+        it.frame().line = line;
         let s = it.capture.get(depth).cloned().unwrap_or_default();
         it.capture.truncate(depth);
         r?;
@@ -347,6 +351,51 @@ pub fn register(t: &mut Table) {
             0.0
         };
         one(r)
+    });
+    def!(t, "matlab.lang.makeValidName" | "genvarname", 1, 5, |it, a, n| {
+        let f = |s: &str| {
+            // Blanks go and the next letter becomes a capital.
+            let (mut o, mut up) = (String::new(), false);
+            for c in s.chars() {
+                if c.is_whitespace() {
+                    up = !o.is_empty();
+                } else {
+                    if up { o.extend(c.to_uppercase()) } else { o.push(c) }
+                    up = false;
+                }
+            }
+            let mut o: String = o.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+            if !o.starts_with(|c: char| c.is_ascii_alphabetic()) || crate::lexer::is_keyword(&o) {
+                o.insert(0, 'x');
+            }
+            o
+        };
+        let l = a[0].str_list()?;
+        let o: Vec<String> = l.iter().map(|s| f(s)).collect();
+        Ok(vec![match &a[0] {
+            Value::Cell(c) => Arr::new(c.dims.clone(), o.iter().map(|s| Value::from(s.as_str())).collect()).into(),
+            Value::Str(s) => Arr::new(s.dims.clone(), o.clone()).into(),
+            _ => Value::from(o.first().map_or("x", |s| s.as_str())),
+        }, Value::logical(if a[0].is_char() { vec![1, 1] } else { a[0].dims() }, o.iter().zip(&l).map(|(x, y)| x != y).collect())])
+    });
+    def!(t, "matlab.lang.makeUniqueStrings", 1, 3, |it, a, n| {
+        let mut used = a.get(1).map_or(Ok(vec![]), |v| v.str_list())?;
+        let mut o = vec![];
+        for s in a[0].str_list()? {
+            let mut c = s.clone();
+            let mut k = 0;
+            while used.contains(&c) {
+                k += 1;
+                c = format!("{s}_{k}");
+            }
+            used.push(c.clone());
+            o.push(c);
+        }
+        one(match &a[0] {
+            Value::Cell(c) => Arr::new(c.dims.clone(), o.iter().map(|s| Value::from(s.as_str())).collect()).into(),
+            Value::Str(s) => Value::from(Arr::new(s.dims.clone(), o)),
+            _ => Value::from(o[0].as_str()),
+        })
     });
     def!(t, "isvarname", 1, 1, |it, a, n| {
         let s = a[0].str_opt().unwrap_or_default();
@@ -504,18 +553,44 @@ pub fn register(t: &mut Table) {
 thread_local! {
     static START: std::time::Instant = std::time::Instant::now();
     /// Local offset from UTC in seconds, asked from the system once.
-    static OFFSET: f64 = std::process::Command::new("date").arg("+%z").output().ok().and_then(|o| {
-        let s = String::from_utf8(o.stdout).ok()?;
-        let v: f64 = s.trim().parse().ok()?;
-        Some(((v / 100.0).trunc() * 60.0 + v % 100.0) * 60.0)
-    }).unwrap_or(0.0);
+    static OFFSET: f64 = system_offset().unwrap_or(0.0);
 }
-fn now_local() -> f64 {
+#[cfg(windows)]
+fn system_offset() -> Option<f64> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTimeZoneInformation(info: *mut u8) -> u32;
+    }
+    // TIME_ZONE_INFORMATION: biases in minutes at 0, 84 (standard) and 168 (daylight).
+    #[repr(align(4))]
+    struct Info([u8; 172]);
+    let mut b = Info([0; 172]);
+    // SAFETY: the buffer has the size and alignment of the structure.
+    let kind = unsafe { GetTimeZoneInformation(b.0.as_mut_ptr()) };
+    let at = |p: usize| i32::from_le_bytes(b.0[p..p + 4].try_into().unwrap());
+    let extra = match kind {
+        1 => at(84),
+        2 => at(168),
+        0 => 0,
+        _ => return None,
+    };
+    Some(-(at(0) + extra) as f64 * 60.0)
+}
+#[cfg(not(windows))]
+fn system_offset() -> Option<f64> {
+    let o = std::process::Command::new("date").arg("+%z").output().ok()?;
+    let v: f64 = String::from_utf8(o.stdout).ok()?.trim().parse().ok()?;
+    Some(((v / 100.0).trunc() * 60.0 + v % 100.0) * 60.0)
+}
+pub(super) fn offset() -> f64 {
+    OFFSET.with(|o| *o)
+}
+pub(super) fn now_local() -> f64 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     t + OFFSET.with(|o| *o)
 }
 /// Unix seconds to [y m d H M S].
-fn civil(t: f64) -> [f64; 6] {
+pub(super) fn civil(t: f64) -> [f64; 6] {
     let days = (t / 86400.0).floor();
     let s = t - days * 86400.0;
     let z = days as i64 + 719468;
@@ -529,7 +604,7 @@ fn civil(t: f64) -> [f64; 6] {
     let y = yoe + era * 400 + (m <= 2) as i64;
     [y as f64, m as f64, d as f64, (s / 3600.0).floor(), (s % 3600.0 / 60.0).floor(), s % 60.0]
 }
-fn datenum(v: &[f64]) -> f64 {
+pub(super) fn datenum(v: &[f64]) -> f64 {
     let g = |i: usize| v.get(i).copied().unwrap_or(0.0);
     if v.len() == 1 {
         return v[0];

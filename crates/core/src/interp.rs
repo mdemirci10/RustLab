@@ -37,7 +37,10 @@ pub struct FileCtx {
     /// The class defined in the file.
     pub(crate) class: crate::classes::ClassRef,
     /// Persistent variables of nested functions.
-    nested: RefCell<HashMap<*const FuncDef, Scope>>,
+    pub(crate) nested: RefCell<HashMap<*const FuncDef, Scope>>,
+    /// Part of the program: left out of error messages, and methods of
+    /// arguments go before the other functions of the file.
+    pub(crate) lib: bool,
 }
 /// Workspace a function shares with the functions nested in it.
 pub struct Env {
@@ -61,6 +64,8 @@ pub struct UserFunc {
 pub struct Frame {
     /// Parameters the caller did not supply.
     pub(crate) missing: Vec<Rc<str>>,
+    /// Names of the variables passed as arguments, for `inputname`.
+    pub(crate) arg_names: Vec<Option<Rc<str>>>,
     pub vars: HashMap<Rc<str>, Value>,
     /// Names bound to global or persistent storage.
     pub(crate) linked: HashMap<Rc<str>, Scope>,
@@ -160,6 +165,7 @@ pub struct Interp {
     pub(crate) overloads: bool,
     /// Positional arguments left out in the call being set up.
     pub(crate) gap: usize,
+    pub(crate) arg_names: Vec<Option<Rc<str>>>,
     file_cache: HashMap<PathBuf, CachedFile>,
     ends: Vec<(Value, usize, usize)>,
     pub fmt: Format,
@@ -194,6 +200,7 @@ impl Interp {
             classes: HashMap::new(),
             overloads: false,
             gap: 0,
+            arg_names: vec![],
             file_cache: HashMap::new(),
             ends: vec![],
             fmt: Format::default(),
@@ -239,6 +246,7 @@ impl Interp {
         let mut v: Vec<_> = self.builtins.keys().copied().collect();
         v.extend(self.lib.names());
         v.extend(crate::classes::lib_names().filter(|n| !n.contains('.')));
+        v.retain(|n| !n.ends_with('_'));
         v.sort_unstable();
         v
     }
@@ -628,7 +636,7 @@ impl Interp {
                                 return Ok(Flow::Next);
                             }
                         }
-                        Some(make_range(&a, &s, &z)?)
+                        Some(self.range(&a, &s, &z, matches!(e, Expr::Range(_, Some(_), _)))?)
                     }
                     _ => None,
                 };
@@ -994,13 +1002,7 @@ impl Interp {
                     None => 1.0.into(),
                 };
                 let b = self.eval(b)?;
-                if matches!(a, Value::Obj(_)) || matches!(b, Value::Obj(_)) {
-                    let args = if matches!(s, Value::Num(ref t) if t.re == [1.0]) && !matches!(e, Expr::Range(_, Some(_), _)) { vec![a.clone(), b.clone()] } else { vec![a.clone(), s.clone(), b.clone()] };
-                    if let Some(r) = self.dispatch("colon", &args, 1)? {
-                        return Ok(r.into_iter().next().unwrap_or_else(Value::empty));
-                    }
-                }
-                make_range(&a, &s, &b)
+                self.range(&a, &s, &b, matches!(e, Expr::Range(_, Some(_), _)))
             }
             Expr::Matrix(rows) => {
                 let mut rs = Vec::with_capacity(rows.len());
@@ -1103,7 +1105,7 @@ impl Interp {
                 self.ends.push((c.clone(), k, args.len()));
             }
             let r = match a {
-                Expr::Brace(..) | Expr::Field(..) | Expr::Index(..) => self.eval_multi(a, 1).map(|v| out.extend(v)),
+                Expr::Brace(..) | Expr::Field(..) | Expr::DynField(..) | Expr::Index(..) => self.eval_multi(a, 1).map(|v| out.extend(v)),
                 _ => self.eval(a).map(|v| out.push(v)),
             };
             if ctx.is_some() {
@@ -1114,8 +1116,11 @@ impl Interp {
         Ok(out)
     }
     fn field_name(&mut self, e: &Expr) -> R<String> {
-        match self.eval(e)?.str_opt() {
+        let v = self.eval(e)?;
+        match v.str_opt() {
             Some(s) => Ok(s),
+            // T.(2) is the second variable of a table.
+            None if v.is_numeric() && v.scalar().is_ok_and(|x| x >= 1.0 && x.fract() == 0.0) => Ok(format!("#{}", v.scalar()?)),
             None => err("Dynamic structure field names must be strings."),
         }
     }
@@ -1137,6 +1142,8 @@ impl Interp {
             Expr::Index(b, args) => {
                 if let Some(n) = self.func_name(b) {
                     let a = self.eval_args(args, None)?;
+                    self.arg_names.clear();
+                    self.arg_names.extend(args.iter().map(|e| if let Expr::Ident(n) = e { Some(n.clone()) } else { None }));
                     return self.call(&n, a, nargout);
                 }
                 // Method-style calls: map.keys(), ME.getReport()
@@ -1345,6 +1352,11 @@ impl Interp {
 
     pub fn call(&mut self, n: &str, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         if let Some(f) = self.user_func(n) {
+            if f.ctx.lib && args.iter().any(|a| matches!(a, Value::Obj(o) if o.cls.methods.contains_key(n))) {
+                if let Some(r) = self.dispatch(n, &args, nargout)? {
+                    return Ok(r);
+                }
+            }
             return self.call_user(&f, args, nargout);
         }
         if args.iter().any(|a| matches!(a, Value::Obj(_))) {
@@ -1374,6 +1386,15 @@ impl Interp {
         }
         self.call_builtin(n, args, nargout)
     }
+    fn range(&mut self, a: &Value, s: &Value, b: &Value, step: bool) -> R<Value> {
+        if [a, s, b].iter().any(|v| matches!(v, Value::Obj(_))) {
+            let args = if step { vec![a.clone(), s.clone(), b.clone()] } else { vec![a.clone(), b.clone()] };
+            if let Some(r) = self.dispatch("colon", &args, 1)? {
+                return Ok(r.into_iter().next().unwrap_or_else(Value::empty));
+            }
+        }
+        make_range(a, s, b)
+    }
     /// Call a function of the program itself, passing over the user's own.
     pub fn call_builtin(&mut self, n: &str, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         if let Some(b) = self.builtins.get(n).copied() {
@@ -1384,6 +1405,13 @@ impl Interp {
                 }
                 if !crate::sparse::aware(n) {
                     args = args.into_iter().map(crate::sparse::to_full).collect::<R<_>>()?;
+                }
+            }
+            if matches!(n, "sprintf" | "fprintf" | "strcat" | "strjoin" | "num2str" | "error" | "warning" | "title" | "xlabel" | "ylabel" | "text" | "compose") {
+                for v in &mut args {
+                    if matches!(v, Value::Obj(o) if o.cls.methods.contains_key("cellstr")) {
+                        *v = self.call("string", vec![v.clone()], 1)?.remove(0);
+                    }
                 }
             }
             // A bug in one function must not take the session and its data down.
@@ -1482,6 +1510,7 @@ impl Interp {
             return err_id("MATLAB:TooManyOutputs", format!("Error using {}\nToo many output arguments.", d.name));
         }
         let mut fr = Frame { name: d.name.to_string(), ctx: Some(f.ctx.clone()), persistent: Some(f.persistent.clone()), ..Default::default() };
+        fr.arg_names = std::mem::take(&mut self.arg_names);
         fr.vars.insert(NARGIN.into(), (count as f64).into());
         fr.vars.insert(NARGOUT.into(), (nargout as f64).into());
         if f.env.is_some() || !d.nested.is_empty() {
@@ -1523,7 +1552,9 @@ impl Interp {
             }
         }
         if let Err(mut e) = r {
-            e.stack.push((d.name.to_string(), fr.line));
+            if !f.ctx.lib {
+                e.stack.push((d.name.to_string(), fr.line));
+            }
             return Err(e);
         }
         let mut out = vec![];
@@ -1536,7 +1567,9 @@ impl Interp {
                 Some(v) => out.push(v),
                 None if out.len() < nargout => {
                     let mut e = MError::new("MATLAB:unassignedOutputs", format!("Output argument \"{n}\" (and possibly others) not assigned a value in the execution with \"{}\" function.", d.name));
-                    e.stack.push((d.name.to_string(), fr.line));
+                    if !f.ctx.lib {
+                        e.stack.push((d.name.to_string(), fr.line));
+                    }
                     return Err(e);
                 }
                 None => break,
@@ -1640,7 +1673,7 @@ impl Library {
         LIBS.iter().for_each(|s| drop(parse(s).expect("the library must parse")));
         let k = *self.index.get(n)?;
         let ctx = self.files[k].get_or_insert_with(|| {
-            let ctx = Rc::new(FileCtx::default());
+            let ctx = Rc::new(FileCtx { lib: true, ..Default::default() });
             let (funcs, _) = split_program(parse(LIBS[k]).unwrap_or_else(|e| panic!("library file {k}: {}", e.msg)), &ctx);
             for f in funcs {
                 ctx.funcs.borrow_mut().insert(f.def.name.clone(), f);

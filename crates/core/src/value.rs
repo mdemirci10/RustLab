@@ -24,8 +24,11 @@ impl MError {
     /// Text shown in the command window, with the call stack.
     pub fn report(&self) -> String {
         let mut s = self.msg.clone();
-        for (f, l) in &self.stack {
-            s.push_str(&format!("\n\nError in {f} (line {l})"));
+        // Endless recursion repeats the same line hundreds of times.
+        for (k, (f, l)) in self.stack.iter().enumerate() {
+            if k < 2 || self.stack[k - 1] != self.stack[k] || k + 1 == self.stack.len() {
+                s.push_str(&format!("\n\nError in {f} (line {l})"));
+            }
         }
         s
     }
