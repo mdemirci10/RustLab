@@ -91,3 +91,54 @@ fn odd_arguments_never_panic() {
     let bad = bad.into_inner().unwrap();
     assert!(bad.is_empty(), "{} calls panicked:\n{}", bad.len(), bad.join("\n"));
 }
+#[test]
+fn damaged_data_files_never_panic() {
+    let dir = std::env::temp_dir().join(format!("rustlab-damage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).display().to_string();
+    let mut s = common::Session::new();
+    s.run(&format!(
+        "a = magic(4); b = {{1, 'x', {{2}}}}; c = struct('p', {{1, 'q'}}); d = sparse([1 0; 2 3]); e = 1i; f = uint8(1:9); save('{}'); save('{}', '-v7.3');",
+        path("old.mat"),
+        path("ours.mat")
+    ));
+    let fixture = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let seeds = [std::fs::read(path("old.mat")).unwrap(), std::fs::read(path("ours.mat")).unwrap(), fixture("mat73.mat"), fixture("new.h5")];
+    let sets = ["single_chunk", "fixed", "paged", "tree", "grow", "grow2", "filled", "implicit", "compact", "bool", "complex", "texts", "ragged", "table", "committed", "many/item031"];
+    let bad = path("bad.mat");
+    let rounds: usize = std::env::var("DAMAGE_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(400);
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut r = 99u64;
+    let mut next = |n: usize| {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (r >> 33) as usize % n
+    };
+    let mut failed = vec![];
+    for (k, seed) in seeds.iter().enumerate() {
+        for round in 0..rounds {
+            let mut b = seed.clone();
+            let mut at = vec![];
+            for _ in 0..=next(3) {
+                let p = next(b.len());
+                b[p] = [0, 1, 255, 128, next(256) as u8][next(5)];
+                at.push(p);
+            }
+            if next(8) == 0 {
+                b.truncate(next(b.len()));
+            }
+            std::fs::write(&bad, &b).unwrap();
+            let c = if k == 3 && round % 4 > 0 { format!("x = h5read('{bad}', '/{}'); h5info('{bad}');", sets[next(sets.len())]) } else { format!("x = load('{bad}');") };
+            let start = Instant::now();
+            let e = std::panic::catch_unwind(AssertUnwindSafe(|| s.try_run(&c).1));
+            match e {
+                Ok(Some(e)) if e.id == "RustLab:internal" => failed.push(format!("file {k}, bytes {at:?}: {}", e.msg)),
+                Err(_) => failed.push(format!("file {k}, bytes {at:?}: panic")),
+                _ if start.elapsed() > Duration::from_secs(8) => failed.push(format!("file {k}, bytes {at:?}: {:?}", start.elapsed())),
+                _ => {}
+            }
+        }
+    }
+    let _ = std::panic::take_hook();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

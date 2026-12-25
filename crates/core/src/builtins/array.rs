@@ -800,11 +800,11 @@ pub fn register(t: &mut Table) {
     def!(t, "class", 1, 1, |it, a, n| one(a[0].class_name()));
     def!(t, "isa", 2, 2, |it, a, n| one(type_is(&a[0], &a[1].str()?)));
     def!(t, "isnumeric", 1, 1, |it, a, n| one(type_is(&a[0], "numeric")));
-    def!(t, "isreal", 1, 1, |it, a, n| one(matches!(&a[0], Value::Num(t) if t.im.is_none())));
-    def!(t, "iscomplex", 1, 1, |it, a, n| one(matches!(&a[0], Value::Num(t) if t.im.is_some())));
+    def!(t, "isreal", 1, 1, |it, a, n| one(matches!(&a[0], Value::Num(t) if t.im.is_none()) || matches!(&a[0], Value::Sparse(s) if s.im.is_none())));
+    def!(t, "iscomplex", 1, 1, |it, a, n| one(matches!(&a[0], Value::Num(t) if t.im.is_some()) || matches!(&a[0], Value::Sparse(s) if s.im.is_some())));
     def!(t, "isfloat", 1, 1, |it, a, n| one(type_is(&a[0], "float")));
     def!(t, "isinteger", 1, 1, |it, a, n| one(type_is(&a[0], "integer")));
-    def!(t, "islogical" | "isbool", 1, 1, |it, a, n| one(a[0].is_logical()));
+    def!(t, "islogical" | "isbool", 1, 1, |it, a, n| one(a[0].class_name() == "logical"));
     def!(t, "ischar", 1, 1, |it, a, n| one(a[0].is_char()));
     def!(t, "isstring", 1, 1, |it, a, n| one(matches!(a[0], Value::Str(_))));
     def!(t, "iscell", 1, 1, |it, a, n| one(matches!(a[0], Value::Cell(_))));
