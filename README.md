@@ -11,12 +11,15 @@ numerics and plotting, and comes in two forms:
 
 ## Download
 
-[Releases](https://github.com/mdemirci10/RustLab/releases) has ready-made programs. The zip
-files also hold the terminal version and the examples.
+[Releases](https://github.com/mdemirci10/RustLab/releases) has ready-made programs, with
+the terminal version and the examples.
 
 - **Mac with Apple silicon** (M1 or newer, macOS 11 or later): unzip and move `RustLab.app` to
   Applications. The program is not notarised by Apple, so macOS blocks it the first time. Try
   to open it once, then choose **Open Anyway** under System Settings > Privacy & Security.
+- **Pardus** (23 or 25, 64-bit): open the `.deb` file with the package installer, or run
+  `sudo apt install ./rustlab_*_amd64.deb`. RustLab then appears in the applications menu, the
+  terminal version is `rustlab`, and the examples are in `/usr/share/doc/rustlab/examples`.
 - **Windows** (64-bit, Windows 10 or later): unzip the whole folder and open `RustLab.exe`. The
   program is not signed, so SmartScreen may stop it the first time: choose **More info**,
   then **Run anyway**. The terminal version is `rustlab-cli.exe`.
@@ -121,7 +124,8 @@ check anything important and report differences.
 Functions written in the MATLAB language itself are in
 `crates/core/src/builtins/lib.m`, which is the easiest place to add one.
 
-`scripts/package-macos.sh` and `scripts/package-windows.ps1` build the zips for a release.
+`scripts` holds a program for each system that builds its package. The one for Macs runs by
+hand; a workflow tests and builds the others when a version tag is pushed.
 
 Run the tests with:
 

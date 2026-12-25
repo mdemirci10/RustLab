@@ -1,0 +1,185 @@
+# Tests RustLab on Windows and Pardus and builds the packages for a release.
+name: Packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: ["ci/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: core, crates: -p rustlab-core -p rustlab }
+          - { name: gui, crates: -p rustlab-gui }
+    name: Windows, test ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: cargo test ${{ matrix.crates }} --locked --no-fail-fast
+        env:
+          RUSTLAB_SHOTS: ${{ github.workspace }}/shots
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.name == 'gui'
+        with:
+          name: windows-test-pictures
+          path: shots
+
+  windows-package:
+    name: Windows, package
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: ./scripts/package-windows.ps1
+      - name: Try the finished package
+        run: |
+          Expand-Archive (Get-Item dist/*.zip) try
+          Set-Location (Get-Item try/*)
+          $r = ./rustlab-cli.exe -e "disp(6*7); disp(ispc)"
+          $r
+          if ("$r" -notmatch '42') { throw 'wrong answer' }
+          ./rustlab-cli.exe --figures figures examples/models.m
+          if (-not (Test-Path figures/figure_1.svg)) { throw 'no figure' }
+          $p = Start-Process ./RustLab.exe examples/bouncing_ball.mdl -PassThru
+          Start-Sleep 12
+          if ($p.HasExited) { throw "RustLab.exe stopped with code $($p.ExitCode)" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [Windows.Forms.SystemInformation]::VirtualScreen
+          $i = [Drawing.Bitmap]::new($b.Width, $b.Height)
+          [Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+          $i.Save("$env:GITHUB_WORKSPACE/screen.png")
+          Stop-Process $p
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-screen
+          path: screen.png
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-package
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+  pardus-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: core, crates: -p rustlab-core -p rustlab }
+          - { name: gui, crates: -p rustlab-gui }
+    name: Pardus, test ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    container: pardus/yirmiuc
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git imagemagick mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri pkg-config python3
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+      - run: RUSTLAB_SHOTS=$PWD/shots cargo test ${{ matrix.crates }} --locked --no-fail-fast
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.name == 'gui'
+        with:
+          name: pardus-test-pictures
+          path: shots
+
+  pardus-package:
+    name: Pardus, package
+    runs-on: ubuntu-latest
+    container: pardus/yirmiuc
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git imagemagick mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri pkg-config python3
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+      - run: ./scripts/package-pardus.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pardus-package
+          path: |
+            dist/*.deb
+            dist/*.sha256
+
+  pardus-try:
+    needs: pardus-package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { release: "23", image: pardus/yirmiuc }
+          - { release: "25", image: pardus/yirmibes }
+    name: Pardus ${{ matrix.release }}, try the package
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pardus-package
+      - name: Install it as a user would
+        run: |
+          cat /etc/os-release
+          sha256sum -c ./*.sha256
+          apt-get update
+          apt-get install -y ./rustlab_*_amd64.deb
+          dpkg -s rustlab | grep -E '^(Status|Version|Depends)'
+      - name: Terminal version
+        run: |
+          rustlab -e "disp(6*7)" | tee answer
+          grep -q 42 answer
+          rustlab --figures figures /usr/share/doc/rustlab/examples/models.m
+          test -s figures/figure_1.svg
+      - name: Desktop version
+        run: |
+          apt-get install -y --no-install-recommends xvfb xauth openbox xdotool imagemagick desktop-file-utils
+          desktop-file-validate /usr/share/applications/rustlab.desktop
+          export DISPLAY=:7
+          Xvfb :7 -screen 0 1500x950x24 > /dev/null 2>&1 &
+          sleep 2
+          openbox > /dev/null 2>&1 &
+          rustlab-gui /usr/share/doc/rustlab/examples/bouncing_ball.mdl > gui.log 2>&1 &
+          p=$!
+          w=$(timeout 60 xdotool search --sync --onlyvisible --name 'bouncing_ball' | head -1)
+          sleep 5
+          import -window root screen-1.png
+          # Ctrl+T runs the model, which opens its scope.
+          xdotool windowactivate --sync "$w" key --window 0 ctrl+t
+          timeout 60 xdotool search --sync --onlyvisible --name 'Scope|Figure'
+          sleep 4
+          import -window root screen-2.png
+          cat gui.log
+          kill -0 $p
+          apt-get remove -y rustlab
+          test ! -e /usr/bin/rustlab-gui
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pardus-${{ matrix.release }}-screens
+          path: |
+            screen-*.png
+            gui.log
