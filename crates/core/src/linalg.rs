@@ -82,6 +82,112 @@ fn conj(a: C) -> C {
     (a.0, -a.1)
 }
 
+/// Entry type of a factorisation, so that real matrices do not pay for complex arithmetic.
+trait Entry: Copy + PartialEq {
+    fn load(t: &Tensor) -> Vec<Self>;
+    fn store(dims: Vec<usize>, v: Vec<Self>) -> Tensor;
+    fn of(re: f64) -> Self;
+    fn re(self) -> f64;
+    fn im(self) -> f64;
+    fn abs(self) -> f64;
+    fn conj(self) -> Self;
+    fn add(self, o: Self) -> Self;
+    fn sub(self, o: Self) -> Self;
+    fn mul(self, o: Self) -> Self;
+    fn div(self, o: Self) -> Self;
+    fn abs2(self) -> f64 {
+        self.re() * self.re() + self.im() * self.im()
+    }
+    fn scale(self, k: f64) -> Self {
+        self.mul(Self::of(k))
+    }
+    /// x / |x|, and 1 for zero.
+    fn unit(self) -> Self {
+        let a = self.abs();
+        if a == 0.0 { Self::of(1.0) } else { self.scale(1.0 / a) }
+    }
+}
+impl Entry for f64 {
+    fn load(t: &Tensor) -> Vec<f64> {
+        t.re.clone()
+    }
+    fn store(dims: Vec<usize>, v: Vec<f64>) -> Tensor {
+        Tensor::new(dims, v)
+    }
+    fn of(re: f64) -> f64 {
+        re
+    }
+    fn re(self) -> f64 {
+        self
+    }
+    fn im(self) -> f64 {
+        0.0
+    }
+    fn abs(self) -> f64 {
+        f64::abs(self)
+    }
+    fn conj(self) -> f64 {
+        self
+    }
+    fn add(self, o: f64) -> f64 {
+        self + o
+    }
+    fn sub(self, o: f64) -> f64 {
+        self - o
+    }
+    fn mul(self, o: f64) -> f64 {
+        self * o
+    }
+    fn div(self, o: f64) -> f64 {
+        self / o
+    }
+}
+impl Entry for C {
+    fn load(t: &Tensor) -> Vec<C> {
+        to_c(t)
+    }
+    fn store(dims: Vec<usize>, v: Vec<C>) -> Tensor {
+        from_c(dims, v)
+    }
+    fn of(re: f64) -> C {
+        (re, 0.0)
+    }
+    fn re(self) -> f64 {
+        self.0
+    }
+    fn im(self) -> f64 {
+        self.1
+    }
+    fn abs(self) -> f64 {
+        cabs(self)
+    }
+    fn conj(self) -> C {
+        conj(self)
+    }
+    fn add(self, o: C) -> C {
+        cadd(self, o)
+    }
+    fn sub(self, o: C) -> C {
+        csub(self, o)
+    }
+    fn mul(self, o: C) -> C {
+        cmul(self, o)
+    }
+    fn div(self, o: C) -> C {
+        cdiv(self, o)
+    }
+    fn scale(self, k: f64) -> C {
+        (self.0 * k, self.1 * k)
+    }
+}
+/// Call a generic routine with the entry type that suits the matrix.
+macro_rules! typed {
+    ($t:expr, $f:ident($($a:expr),*)) => { if $t.im.is_some() { $f::<C>($($a),*) } else { $f::<f64>($($a),*) } };
+}
+fn dot<T: Entry>(a: &[T], b: &[T]) -> T {
+    a.iter().zip(b).fold(T::of(0.0), |s, (x, y)| s.add(x.conj().mul(*y)))
+}
+
 /// LU with partial pivoting of an m-by-n matrix (packed), permutation and its sign.
 pub fn lu(a: &Tensor) -> (Vec<C>, Vec<usize>, f64) {
     let (m, n) = (a.dims[0], a.cols());
@@ -201,34 +307,34 @@ pub fn solve(a: &Tensor, b: &Tensor) -> R<Tensor> {
         warn_singular(rcond(a)?);
         return Ok(lu_solve(&x, &p, n, b).fit_class(cl));
     }
-    if a.im.is_some() || b.im.is_some() {
-        // Complex least squares through the normal equations.
-        let ah = transpose_t(a, true);
-        return if m > n { solve(&matmul(&ah, a)?, &matmul(&ah, b)?) } else { matmul(&ah, &solve(&matmul(a, &ah)?, b)?) };
-    }
     // Basic least-squares solution from a column-pivoted QR factorisation.
     let (q, r, perm) = qr_pivot(a);
-    let qtb = matmul(&transpose_t(&q, false), b)?;
+    let qtb = matmul(&transpose_t(&q, true), b)?;
     let k = m.min(n);
+    // The diagonal of R is real.
     let tol = m.max(n) as f64 * EPS * r.at(0, 0).abs();
     let rank = (0..k).take_while(|i| r.at(*i, *i).abs() > tol).count();
     if rank < k {
         let t = crate::format::sprintf("%13.6e", &[crate::format::Arg::Num(tol)]);
         WARN.with(|w| *w.borrow_mut() = Some(format!("Rank deficient, rank = {rank}, tol = {t}.")));
     }
-    let nb = b.dims[1];
-    let mut x = Tensor::zeros(&[n, nb]);
+    let mut y = if qtb.im.is_some() || r.im.is_some() { back_solve::<C>(&r, &qtb, rank, &perm) } else { back_solve::<f64>(&r, &qtb, rank, &perm) };
+    y.simplify();
+    Ok(y.fit_class(cl))
+}
+/// Solve with the leading `rank` columns of the triangle `r` and undo the column order.
+fn back_solve<T: Entry>(r: &Tensor, b: &Tensor, rank: usize, perm: &[usize]) -> Tensor {
+    let (m, n, nb) = (r.dims[0], r.dims[1], b.dims[1]);
+    let (r, b) = (T::load(r), T::load(b));
+    let mut x = vec![T::of(0.0); n * nb];
     for j in 0..nb {
-        let mut y = vec![0.0; rank];
+        let mut y = b[j * m..j * m + rank].to_vec();
         for i in (0..rank).rev() {
-            let s: f64 = (i + 1..rank).map(|c| r.at(i, c) * y[c]).sum();
-            y[i] = (qtb.at(i, j) - s) / r.at(i, i);
-        }
-        for i in 0..rank {
-            x.re[perm[i] + j * n] = y[i];
+            y[i] = (i + 1..rank).fold(y[i], |s, c| s.sub(r[i + c * m].mul(y[c]))).div(r[i + i * m]);
+            x[perm[i] + j * n] = y[i];
         }
     }
-    Ok(x.fit_class(cl))
+    T::store(vec![n, nb], x)
 }
 
 pub fn inv(a: &Tensor) -> R<Tensor> {
@@ -244,15 +350,15 @@ pub fn inv(a: &Tensor) -> R<Tensor> {
     Ok(lu_solve(&x, &p, n, &eye(n)).fit_class(if a.class == Class::Single { a.class } else { Class::Double }))
 }
 
-/// Householder QR (full Q). With `pivot`, columns are ordered by decreasing norm.
-fn householder(a: &Tensor, pivot: bool) -> (Tensor, Tensor, Vec<usize>) {
+/// Householder QR (full Q, real diagonal in R). With `pivot`, columns are ordered by decreasing norm.
+fn householder<T: Entry>(a: &Tensor, pivot: bool) -> (Tensor, Tensor, Vec<usize>) {
     let (m, n) = (a.dims[0], a.dims[1]);
-    let mut r = a.re.clone();
-    let mut q = eye(m).re;
+    let mut r = T::load(a);
+    let mut q = T::load(&eye(m));
     let mut perm: Vec<usize> = (0..n).collect();
     for k in 0..m.min(n) {
         if pivot {
-            let nrm = |j: usize, r: &[f64]| (k..m).map(|i| r[i + j * m].powi(2)).sum::<f64>();
+            let nrm = |j: usize, r: &[T]| r[k + j * m..(j + 1) * m].iter().map(|x| x.abs2()).sum::<f64>();
             let mut best = k;
             let mut bn = nrm(k, &r);
             for j in k + 1..n {
@@ -269,152 +375,161 @@ fn householder(a: &Tensor, pivot: bool) -> (Tensor, Tensor, Vec<usize>) {
                 perm.swap(k, best);
             }
         }
-        if k + 1 >= m {
-            break;
-        }
-        let alpha = (k..m).fold(0.0f64, |s, i| s.hypot(r[i + k * m]));
-        if alpha == 0.0 || (k + 1..m).all(|i| r[i + k * m] == 0.0) {
+        let mut v = r[k + k * m..(k + 1) * m].to_vec();
+        let x = v[0];
+        let norm = v.iter().fold(0.0f64, |s, x| s.hypot(x.abs()));
+        if norm == 0.0 || x.im() == 0.0 && v[1..].iter().all(|x| x.abs() == 0.0) {
             continue;
         }
-        let alpha = if r[k + k * m] > 0.0 { -alpha } else { alpha };
-        let mut v: Vec<f64> = (k..m).map(|i| r[i + k * m]).collect();
-        v[0] -= alpha;
-        let vv: f64 = v.iter().map(|x| x * x).sum();
-        for j in k..n {
-            let s = 2.0 * (k..m).map(|i| v[i - k] * r[i + j * m]).sum::<f64>() / vv;
-            (k..m).for_each(|i| r[i + j * m] -= s * v[i - k]);
+        let alpha = if x.abs() == 0.0 { T::of(norm) } else { x.unit().scale(-norm) };
+        v[0] = x.sub(alpha);
+        let vv: f64 = v.iter().map(|x| x.abs2()).sum();
+        for c in r[k * m..].chunks_mut(m) {
+            let s = dot(&v, &c[k..]).scale(2.0 / vv);
+            c[k..].iter_mut().zip(&v).for_each(|(x, v)| *x = x.sub(s.mul(*v)));
         }
-        (k + 1..m).for_each(|i| r[i + k * m] = 0.0);
+        r[k + 1 + k * m..(k + 1) * m].fill(T::of(0.0));
         for i in 0..m {
-            let s = 2.0 * (k..m).map(|j| q[i + j * m] * v[j - k]).sum::<f64>() / vv;
-            (k..m).for_each(|j| q[i + j * m] -= s * v[j - k]);
+            let s = (k..m).fold(T::of(0.0), |s, j| s.add(q[i + j * m].mul(v[j - k]))).scale(2.0 / vv);
+            (k..m).for_each(|j| q[i + j * m] = q[i + j * m].sub(s.mul(v[j - k].conj())));
         }
+        // Turn the pivot real, with the sign that LAPACK gives it.
+        let beta = if x.re() > 0.0 { -norm } else { norm };
+        let turn = T::of(beta).div(alpha).unit();
+        if turn != T::of(1.0) {
+            (k..n).for_each(|j| r[k + j * m] = r[k + j * m].mul(turn));
+            (0..m).for_each(|i| q[i + k * m] = q[i + k * m].mul(turn.conj()));
+        }
+        r[k + k * m] = T::of(beta);
     }
-    (Tensor::new(vec![m, m], q), Tensor::new(vec![m, n], r), perm)
+    (T::store(vec![m, m], q), T::store(vec![m, n], r), perm)
 }
 pub fn qr(a: &Tensor) -> (Tensor, Tensor) {
-    let (q, r, _) = householder(a, false);
+    let (q, r, _) = typed!(a, householder(a, false));
     (q, r)
 }
 pub fn qr_pivot(a: &Tensor) -> (Tensor, Tensor, Vec<usize>) {
-    householder(a, true)
+    typed!(a, householder(a, true))
 }
 
 /// Upper Cholesky factor, or the 1-based index of the failing pivot.
 pub fn chol(a: &Tensor) -> R<Result<Tensor, usize>> {
-    let n = need_square(a)?;
-    let mut r = Tensor::zeros(&[n, n]);
+    need_square(a)?;
+    Ok(typed!(a, cholesky(a)))
+}
+fn cholesky<T: Entry>(a: &Tensor) -> Result<Tensor, usize> {
+    let n = a.dims[0];
+    let a = T::load(a);
+    let mut r = vec![T::of(0.0); n * n];
     for j in 0..n {
         for i in 0..=j {
-            let s: f64 = (0..i).map(|k| r.at(k, i) * r.at(k, j)).sum();
-            let v = a.at(i, j) - s;
+            let v = a[i + j * n].sub(dot(&r[i * n..i * n + i], &r[j * n..j * n + i]));
             if i == j {
-                if v <= 0.0 || v.is_nan() {
-                    return Ok(Err(j + 1));
+                if v.re() <= 0.0 || v.re().is_nan() || a[j + j * n].im() != 0.0 {
+                    return Err(j + 1);
                 }
-                r.re[i + j * n] = v.sqrt();
+                r[i + j * n] = T::of(v.re().sqrt());
             } else {
-                r.re[i + j * n] = v / r.at(i, i);
+                r[i + j * n] = v.div(r[i + i * n]);
             }
         }
     }
-    Ok(Ok(r))
+    Ok(T::store(vec![n, n], r))
 }
 
-/// Singular value decomposition by one-sided Jacobi. U is m-by-k, V is n-by-k, k = min(m,n).
+/// Singular value decomposition A = U S V' by one-sided Jacobi. U is m-by-k, V is n-by-k, k = min(m,n).
 pub fn svd(a: &Tensor) -> R<(Tensor, Vec<f64>, Tensor)> {
     need_2d(a)?;
-    if a.im.is_some() {
-        return err("SVD of complex matrices is not supported yet.");
-    }
-    if a.re.iter().any(|x| !x.is_finite()) {
+    if a.re.iter().chain(a.im.iter().flatten()).any(|x| !x.is_finite()) {
         return err_id("MATLAB:svd:matrixWithNaNInf", "Input to SVD must not contain NaN or Inf.");
     }
     if a.dims[0] < a.dims[1] {
-        let (u, s, v) = svd(&transpose_t(a, false))?;
+        let (u, s, v) = svd(&transpose_t(a, true))?;
         return Ok((v, s, u));
     }
+    Ok(typed!(a, jacobi_svd(a)))
+}
+fn jacobi_svd<T: Entry>(a: &Tensor) -> (Tensor, Vec<f64>, Tensor) {
     let (m, n) = (a.dims[0], a.dims[1]);
-    let mut u = a.re.clone();
-    let mut v = eye(n).re;
+    let mut u = T::load(a);
+    let mut v = T::load(&eye(n));
     for _ in 0..60 {
         let mut off = 0.0f64;
         for p in 0..n {
             for q in p + 1..n {
-                let (mut al, mut be, mut ga) = (0.0, 0.0, 0.0);
+                let (mut al, mut be, mut ga) = (0.0, 0.0, T::of(0.0));
                 for i in 0..m {
                     let (x, y) = (u[i + p * m], u[i + q * m]);
-                    al += x * x;
-                    be += y * y;
-                    ga += x * y;
+                    al += x.abs2();
+                    be += y.abs2();
+                    ga = ga.add(x.conj().mul(y));
                 }
-                if ga == 0.0 || al == 0.0 || be == 0.0 {
+                let g = ga.abs();
+                if g == 0.0 || al == 0.0 || be == 0.0 {
                     continue;
                 }
-                let rel = ga.abs() / (al * be).sqrt();
+                let rel = g / (al * be).sqrt();
                 off = off.max(rel);
                 if rel < 1e-16 {
                     continue;
                 }
-                let z = (be - al) / (2.0 * ga);
-                let t = z.signum() / (z.abs() + (1.0 + z * z).sqrt());
-                let t = if z == 0.0 { 1.0 } else { t };
+                // Turning column q by the phase of the product makes the rotation real.
+                let turn = ga.unit().conj();
+                let z = (be - al) / (2.0 * g);
+                let t = if z == 0.0 { 1.0 } else { z.signum() / (z.abs() + (1.0 + z * z).sqrt()) };
                 let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = c * t;
-                let rot = |w: &mut [f64], len: usize| {
-                    for i in 0..len {
-                        let (x, y) = (w[i + p * len], w[i + q * len]);
-                        w[i + p * len] = c * x - s * y;
-                        w[i + q * len] = s * x + c * y;
-                    }
-                };
-                rot(&mut u, m);
-                rot(&mut v, n);
+                rotate(&mut u, m, p, q, c, c * t, turn);
+                rotate(&mut v, n, p, q, c, c * t, turn);
             }
         }
         if off < 1e-15 {
             break;
         }
     }
-    let mut sv: Vec<(f64, usize)> = (0..n).map(|j| ((0..m).fold(0.0f64, |s, i| s.hypot(u[i + j * m])), j)).collect();
+    let mut sv: Vec<(f64, usize)> = (0..n).map(|j| (u[j * m..(j + 1) * m].iter().fold(0.0f64, |s, x| s.hypot(x.abs())), j)).collect();
     sv.sort_by(|a, b| b.0.total_cmp(&a.0));
     let smax = sv.first().map_or(0.0, |x| x.0);
-    let mut uo: Vec<Vec<f64>> = vec![];
+    let mut uo: Vec<Vec<T>> = vec![];
     let mut vo = vec![];
     for (s, j) in &sv {
-        let c: Vec<f64> = u[j * m..(j + 1) * m].to_vec();
-        if *s > smax * 1e-300 && *s > 0.0 {
-            uo.push(c.iter().map(|x| x / s).collect());
-        } else {
-            uo.push(vec![0.0; m]);
-        }
+        let c = &u[j * m..(j + 1) * m];
+        let keep = *s > smax * 1e-300 && *s > 0.0;
+        uo.push(c.iter().map(|x| if keep { x.div(T::of(*s)) } else { T::of(0.0) }).collect());
         vo.extend_from_slice(&v[j * n..(j + 1) * n]);
     }
     // Columns for zero singular values are completed to an orthonormal set.
     for j in 0..n {
-        if uo[j].iter().all(|x| *x == 0.0) {
+        if uo[j].iter().all(|x| x.abs() == 0.0) {
             uo[j] = complete(&uo, m);
         }
     }
-    Ok((Tensor::new(vec![m, n], uo.concat()), sv.iter().map(|x| x.0).collect(), Tensor::new(vec![n, n], vo)))
+    (T::store(vec![m, n], uo.concat()), sv.iter().map(|x| x.0).collect(), T::store(vec![n, n], vo))
+}
+/// Rotate columns p and q of a matrix with `len` rows, after multiplying column q by `turn`.
+fn rotate<T: Entry>(w: &mut [T], len: usize, p: usize, q: usize, c: f64, s: f64, turn: T) {
+    for i in 0..len {
+        let (x, y) = (w[i + p * len], w[i + q * len].mul(turn));
+        w[i + p * len] = x.scale(c).sub(y.scale(s));
+        w[i + q * len] = x.scale(s).add(y.scale(c));
+    }
 }
 /// A unit vector orthogonal to all the given ones.
-fn complete(cols: &[Vec<f64>], m: usize) -> Vec<f64> {
-    let mut best = vec![0.0; m];
+fn complete<T: Entry>(cols: &[Vec<T>], m: usize) -> Vec<T> {
+    let mut best = vec![T::of(0.0); m];
     let mut bn = 0.0;
     for k in 0..m {
-        let mut e = vec![0.0; m];
-        e[k] = 1.0;
+        let mut e = vec![T::of(0.0); m];
+        e[k] = T::of(1.0);
         for _ in 0..2 {
             for c in cols {
-                let d: f64 = c.iter().zip(&e).map(|(a, b)| a * b).sum();
-                e.iter_mut().zip(c).for_each(|(x, y)| *x -= d * y);
+                let d = dot(c, &e);
+                e.iter_mut().zip(c).for_each(|(x, y)| *x = x.sub(y.mul(d)));
             }
         }
-        let n = e.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let n = e.iter().map(|x| x.abs2()).sum::<f64>().sqrt();
         if n > bn {
             bn = n;
-            best = e.iter().map(|x| x / n).collect();
+            best = e.iter().map(|x| x.div(T::of(n))).collect();
         }
         if n > 0.7 {
             break;
@@ -424,13 +539,17 @@ fn complete(cols: &[Vec<f64>], m: usize) -> Vec<f64> {
 }
 /// Extend an m-by-k orthonormal set to a full m-by-m basis.
 pub fn full_basis(u: &Tensor) -> Tensor {
-    let m = u.dims[0];
-    let mut c: Vec<Vec<f64>> = (0..u.dims[1]).map(|j| u.re[j * m..(j + 1) * m].to_vec()).collect();
-    while c.len() < m {
-        let n = complete(&c, m);
-        c.push(n);
+    fn extend<T: Entry>(u: &Tensor) -> Tensor {
+        let m = u.dims[0];
+        let v = T::load(u);
+        let mut c: Vec<Vec<T>> = (0..u.dims[1]).map(|j| v[j * m..(j + 1) * m].to_vec()).collect();
+        while c.len() < m {
+            let n = complete(&c, m);
+            c.push(n);
+        }
+        T::store(vec![m, m], c.concat())
     }
-    Tensor::new(vec![m, m], c.concat())
+    typed!(u, extend(u))
 }
 
 fn is_hermitian(a: &Tensor) -> bool {
@@ -441,11 +560,11 @@ fn is_hermitian(a: &Tensor) -> bool {
 /// Eigenvalues and (unit-norm) eigenvectors.
 pub fn eig(a: &Tensor) -> R<(Vec<C>, Tensor)> {
     let n = need_square(a)?;
-    if a.re.iter().any(|x| !x.is_finite()) {
+    if a.re.iter().chain(a.im.iter().flatten()).any(|x| !x.is_finite()) {
         return err_id("MATLAB:eig:matrixWithNaNInf", "Input matrix contains NaN or Inf.");
     }
-    if a.im.is_none() && is_hermitian(a) {
-        return Ok(eig_sym(a));
+    if is_hermitian(a) {
+        return Ok(typed!(a, eig_sym(a)));
     }
     let (t, q) = schur_c(a)?;
     let mut vals: Vec<C> = (0..n).map(|i| t[i + i * n]).collect();
@@ -507,57 +626,82 @@ pub fn eig(a: &Tensor) -> R<(Vec<C>, Tensor)> {
     Ok((vals, from_c(vec![n, n], vecs)))
 }
 
-/// Symmetric eigenproblem by cyclic Jacobi, ascending eigenvalues.
-fn eig_sym(a: &Tensor) -> (Vec<C>, Tensor) {
+/// Symmetric or Hermitian eigenproblem by cyclic Jacobi, ascending eigenvalues.
+fn eig_sym<T: Entry>(a: &Tensor) -> (Vec<C>, Tensor) {
     let n = a.dims[0];
-    let mut m = a.re.clone();
-    let mut v = eye(n).re;
-    let total: f64 = m.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let mut m = T::load(a);
+    let mut v = T::load(&eye(n));
+    let total: f64 = m.iter().map(|x| x.abs2()).sum::<f64>().sqrt();
     for _ in 0..60 {
-        let off: f64 = (0..n).flat_map(|j| (0..j).map(move |i| (i, j))).map(|(i, j)| m[i + j * n].powi(2)).sum::<f64>().sqrt();
+        let off: f64 = (0..n).flat_map(|j| (0..j).map(move |i| (i, j))).map(|(i, j)| m[i + j * n].abs2()).sum::<f64>().sqrt();
         if off <= 1e-17 * total {
             break;
         }
         for p in 0..n {
             for q in p + 1..n {
                 let g = m[p + q * n];
-                if g == 0.0 {
+                if g.abs() == 0.0 {
                     continue;
                 }
-                let th = (m[q + q * n] - m[p + p * n]) / (2.0 * g);
+                let turn = g.unit();
+                let th = (m[q + q * n].re() - m[p + p * n].re()) / (2.0 * g.abs());
                 let t = if th == 0.0 { 1.0 } else { th.signum() / (th.abs() + (th * th + 1.0).sqrt()) };
                 let c = 1.0 / (t * t + 1.0).sqrt();
                 let s = t * c;
+                rotate(&mut m, n, p, q, c, s, turn.conj());
                 for k in 0..n {
-                    let (x, y) = (m[k + p * n], m[k + q * n]);
-                    m[k + p * n] = c * x - s * y;
-                    m[k + q * n] = s * x + c * y;
+                    let (x, y) = (m[p + k * n], m[q + k * n].mul(turn));
+                    m[p + k * n] = x.scale(c).sub(y.scale(s));
+                    m[q + k * n] = x.scale(s).add(y.scale(c));
                 }
-                for k in 0..n {
-                    let (x, y) = (m[p + k * n], m[q + k * n]);
-                    m[p + k * n] = c * x - s * y;
-                    m[q + k * n] = s * x + c * y;
-                }
-                m[p + q * n] = 0.0;
-                m[q + p * n] = 0.0;
-                for k in 0..n {
-                    let (x, y) = (v[k + p * n], v[k + q * n]);
-                    v[k + p * n] = c * x - s * y;
-                    v[k + q * n] = s * x + c * y;
-                }
+                m[p + q * n] = T::of(0.0);
+                m[q + p * n] = T::of(0.0);
+                rotate(&mut v, n, p, q, c, s, turn.conj());
             }
         }
     }
     let mut ord: Vec<usize> = (0..n).collect();
-    ord.sort_by(|x, y| m[x + x * n].total_cmp(&m[y + y * n]));
+    ord.sort_by(|x, y| m[x + x * n].re().total_cmp(&m[y + y * n].re()));
     let mut vo = Vec::with_capacity(n * n);
     for j in &ord {
         let c = &v[j * n..(j + 1) * n];
         // Sign convention: last component non-negative, which matches LAPACK for common cases.
-        let s = if c.last().copied().unwrap_or(1.0) < 0.0 { -1.0 } else { 1.0 };
-        vo.extend(c.iter().map(|x| x * s));
+        let s = c[n - 1].unit().conj();
+        vo.extend(c.iter().map(|x| x.mul(s)));
     }
-    (ord.iter().map(|j| (m[j + j * n], 0.0)).collect(), Tensor::new(vec![n, n], vo))
+    (ord.iter().map(|j| (m[j + j * n].re(), 0.0)).collect(), T::store(vec![n, n], vo))
+}
+
+/// Reduced row echelon form; entries up to `tol` count as zero.
+pub fn rref(a: &Tensor, tol: f64) -> Tensor {
+    typed!(a, echelon(a, tol))
+}
+fn echelon<T: Entry>(a: &Tensor, tol: f64) -> Tensor {
+    let (m, c) = (a.dims[0], a.cols());
+    let mut t = T::load(a);
+    let mut r = 0;
+    for j in 0..c {
+        if r >= m {
+            break;
+        }
+        let p = (r..m).max_by(|x, y| t[x + j * m].abs().total_cmp(&t[y + j * m].abs())).unwrap();
+        if t[p + j * m].abs() <= tol {
+            (r..m).for_each(|i| t[i + j * m] = T::of(0.0));
+            continue;
+        }
+        (0..c).for_each(|k| t.swap(r + k * m, p + k * m));
+        let d = t[r + j * m];
+        (0..c).for_each(|k| t[r + k * m] = t[r + k * m].div(d));
+        for i in 0..m {
+            let f = t[i + j * m];
+            if i != r && f.abs() != 0.0 {
+                (0..c).for_each(|k| t[i + k * m] = t[i + k * m].sub(f.mul(t[r + k * m])));
+            }
+        }
+        r += 1;
+    }
+    // Adding zero turns -0 into 0.
+    T::store(a.dims.clone(), t.into_iter().map(|x| x.add(T::of(0.0))).collect())
 }
 
 /// Complex Schur form A = Q T Q' (Hessenberg reduction, then shifted QR).

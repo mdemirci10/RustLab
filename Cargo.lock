@@ -1650,6 +1650,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2981,7 +2983,11 @@ dependencies = [
 name = "rustlab-core"
 version = "0.1.1"
 dependencies = [
+ "gif",
+ "image",
+ "png",
  "resvg",
+ "tiff",
 ]
 
 [[package]]

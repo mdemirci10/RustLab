@@ -330,6 +330,8 @@ pub fn register(t: &mut Table) {
     // --- MAT-files ---
     def!(t, "save", 0, 99, |it, a, n| {
         let mut w: Vec<String> = a.iter().map(|v| v.str()).collect::<R<_>>()?;
+        let options: Vec<String> = w.iter().filter(|s| s.starts_with('-')).map(|s| s.to_lowercase()).collect();
+        let option = |k: &str| options.iter().any(|o| o == k);
         w.retain(|s| !s.starts_with('-'));
         let p = mat_path(&if w.is_empty() { "matlab.mat".to_string() } else { w.remove(0) });
         let mut vars = vec![];
@@ -340,10 +342,29 @@ pub fn register(t: &mut Table) {
                 }
             }
         }
-        if let Some(m) = w.iter().find(|x| !x.contains('*') && !vars.iter().any(|v| v.0 == **x)) {
+        if let Some(m) = w.iter().take(if option("-struct") { 1 } else { w.len() }).find(|x| !x.contains('*') && !vars.iter().any(|v| v.0 == **x)) {
             return err(format!("Variable '{m}' not found."));
         }
-        let (bytes, skipped) = matfile::write(&vars);
+        if option("-struct") {
+            let Some((_, Value::Struct(s))) = vars.iter().find(|v| w.first() == Some(&v.0)).cloned() else { return err("Name a scalar struct variable after '-struct'.") };
+            if s.elems.data.len() != 1 {
+                return err("The variable after '-struct' must be a scalar struct.");
+            }
+            vars = s.keys.iter().zip(&s.elems.data[0]).map(|(k, v)| (k.to_string(), v.clone())).filter(|v| w.len() < 2 || w[1..].iter().any(|x| super::lang::wildcard(x, &v.0))).collect();
+        }
+        let mut v73 = option("-v7.3");
+        if option("-append") && p.is_file() {
+            let b = std::fs::read(&p).map_err(|e| io_err(e, &p.display().to_string()))?;
+            v73 |= hdf5::is_hdf5(&b);
+            let (mut old, lost) = matfile::read(&b)?;
+            if let Some(k) = lost.first() {
+                return err(format!("Variable '{k}' in the file has a class that cannot be kept. Save to a new file instead of using '-append'."));
+            }
+            old.retain(|o| !vars.iter().any(|v| v.0 == o.0));
+            old.append(&mut vars);
+            vars = old;
+        }
+        let (bytes, skipped) = if v73 { hdf5::write(&vars) } else { matfile::write(&vars) };
         std::fs::write(&p, bytes).map_err(|e| io_err(e, &p.display().to_string()))?;
         for s in skipped {
             it.warn("RustLab:save", &format!("Variable '{s}' has a type that cannot be stored in a MAT-file and was not saved."));
@@ -352,6 +373,7 @@ pub fn register(t: &mut Table) {
     });
     def!(t, "load", 0, 99, |it, a, n| {
         let mut w: Vec<String> = a.iter().map(|v| v.str()).collect::<R<_>>()?;
+        let mat = w.iter().any(|s| s.eq_ignore_ascii_case("-mat"));
         w.retain(|s| !s.starts_with('-'));
         let name = if w.is_empty() { "matlab.mat".to_string() } else { w.remove(0) };
         let mut p = PathBuf::from(&name);
@@ -359,7 +381,7 @@ pub fn register(t: &mut Table) {
             p = mat_path(&name);
         }
         let b = std::fs::read(&p).map_err(|_| MError::new("MATLAB:load:couldNotReadFile", format!("Unable to find file or directory '{name}'.")))?;
-        if p.extension().is_none_or(|e| e != "mat") {
+        if !mat && p.extension().is_none_or(|e| e != "mat") && !b.starts_with(b"MATLAB ") && !hdf5::is_hdf5(&b) {
             let t = read_table(&p.display().to_string(), None)?;
             if n > 0 {
                 return one(t);
@@ -368,7 +390,12 @@ pub fn register(t: &mut Table) {
             it.frame().set(&k.as_str().into(), t.into());
             return Ok(vec![]);
         }
-        let vars: Vec<(String, Value)> = matfile::read(&b)?.into_iter().filter(|v| w.is_empty() || w.iter().any(|x| super::lang::wildcard(x, &v.0))).collect();
+        let wanted = |k: &str| w.is_empty() || w.iter().any(|x| super::lang::wildcard(x, k));
+        let (mut vars, skipped) = matfile::read(&b)?;
+        vars.retain(|v| wanted(&v.0));
+        for s in skipped.iter().filter(|s| wanted(s)) {
+            it.warn("RustLab:load", &format!("Variable '{s}' was not loaded because its class exists only in MATLAB. Convert it to numbers, text, cells or structs in MATLAB and save again."));
+        }
         if n > 0 {
             let mut s = StructArr::new();
             vars.into_iter().for_each(|(k, v)| s.set(&k, v));
@@ -400,7 +427,7 @@ pub fn register(t: &mut Table) {
     });
     def!(t, "ls" | "dir", 0, 1, |it, a, n| {
         let s = a.first().map_or(Ok(".".to_string()), |v| v.str())?;
-        let (d, pat) = if s.contains('*') { let p = Path::new(&s); (p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(), p.file_name().unwrap_or_default().to_string_lossy().into_owned()) } else { (PathBuf::from(&s), "*".into()) };
+        let (d, pat) = if s.contains('*') || Path::new(&s).is_file() { let p = Path::new(&s); (p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(), p.file_name().unwrap_or_default().to_string_lossy().into_owned()) } else { (PathBuf::from(&s), "*".into()) };
         let mut e: Vec<_> = std::fs::read_dir(&d).map_err(|e| io_err(e, &s))?.flatten().filter(|e| super::lang::wildcard(&pat, &e.file_name().to_string_lossy())).collect();
         e.sort_by_key(|e| e.file_name());
         if n > 0 {
@@ -436,6 +463,20 @@ pub fn register(t: &mut Table) {
             std::fs::remove_file(&p).map_err(|e| io_err(e, &p))?;
         }
         Ok(vec![])
+    });
+    def!(t, "copyfile", 2, 3, |it, a, n| {
+        let (from, mut to) = (a[0].str()?, PathBuf::from(a[1].str()?));
+        if to.is_dir() {
+            to.push(Path::new(&from).file_name().unwrap_or_default());
+        }
+        if !Path::new(&from).is_file() {
+            return err(format!("'{from}' is not a file. COPYFILE copies one file at a time."));
+        }
+        // Copying a file onto itself would empty it.
+        if full_path(&from).ok() != full_path(&to).ok() {
+            std::fs::copy(&from, &to).map_err(|e| io_err(e, &to.display().to_string()))?;
+        }
+        if n > 0 { one(true) } else { Ok(vec![]) }
     });
     def!(t, "rmdir", 1, 2, |it, a, n| {
         let p = a[0].str()?;

@@ -68,6 +68,7 @@ pub fn table() -> Table {
     graphics::register(&mut t);
     dates::register(&mut t);
     images::register(&mut t);
+    hdf5::register(&mut t);
     symbolic::register(&mut t);
     mex::register(&mut t);
     ui::register(&mut t);

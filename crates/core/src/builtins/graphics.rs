@@ -1120,7 +1120,7 @@ pub fn register(t: &mut Table) {
             }
         };
         let (x, y) = (rng(xr, k)?, rng(yr, r)?);
-        let unit = if t.class == Class::UInt8 { 1.0 } else { 255.0 };
+        let unit = match t.class { Class::UInt8 => 1.0, Class::UInt16 => 1.0 / 257.0, _ => 255.0 };
         let rgb = (t.dims.len() == 3 && t.dims[2] == 3).then(|| (0..r * k).map(|i| [0, 1, 2].map(|p| (t.re[i + p * r * k] * unit).round().clamp(0.0, 255.0) as u8)).collect());
         let ax = it.gfx.ax();
         ax.prepare();
@@ -1128,23 +1128,39 @@ pub fn register(t: &mut Table) {
         if !scaled {
             ax.clim = Some((1.0, 256.0));
         }
-        let id = it.gfx.add("", Kind::Image { c: t.re[..r * k].to_vec(), rgb, ny: r, nx: k, x, y });
+        // Integer images count the colours from 0, others from 1.
+        let first = if !scaled && t.class.is_int() { 1.0 } else { 0.0 };
+        let id = it.gfx.add("", Kind::Image { c: t.re[..r * k].iter().map(|x| x + first).collect(), rgb, ny: r, nx: k, x, y });
         one(id as f64)
     }
     def!(t, "imagesc", 1, 4, |it, a, n| image(it, &a, true).map(|v| if n > 0 { v } else { vec![] }));
     def!(t, "image", 1, 4, |it, a, n| image(it, &a, false).map(|v| if n > 0 { v } else { vec![] }));
-    def!(t, "imshow", 1, 2, |it, a, n| {
-        let int = matches!(&a[0], Value::Num(t) if t.class == Class::UInt8);
-        let v = image(it, &a[..1], true)?;
-        let range = a.get(1).filter(|v| v.numel() == 2).map(pair).transpose()?;
+    def!(t, "imshow", 1, 99, |it, a, n| {
+        let mut map = None;
+        if let Some(f) = a[0].str_opt() {
+            let r = it.call("imread", vec![f.as_str().into()], 2)?;
+            map = r.get(1).filter(|m| !m.is_empty()).cloned();
+            a[0] = r[0].clone();
+        } else if a.get(1).is_some_and(|v| !v.is_text() && v.dims().get(1) == Some(&3)) {
+            map = Some(a.remove(1));
+        }
+        let class = num(&a[0])?.class;
+        let v = image(it, &a[..1], map.is_none())?;
+        let range = a.get(1).filter(|v| !v.is_text() && v.numel() == 2).map(pair).transpose()?;
         let auto = a.get(1).is_some_and(|v| v.is_empty());
         let ax = it.gfx.ax();
         ax.off = true;
         ax.equal = true;
-        if !auto {
-            ax.clim = Some(range.unwrap_or(if int { (0.0, 255.0) } else { (0.0, 1.0) }));
+        if let Some(m) = map {
+            it.call("colormap", vec![m], 0)?;
+            return if n > 0 { Ok(v) } else { Ok(vec![]) };
         }
-        it.gfx.fig().colormap = "gray".into();
+        if !auto {
+            ax.clim = Some(range.unwrap_or(class.int_range().filter(|r| r.0 == 0.0).unwrap_or((0.0, 1.0))));
+        }
+        let f = it.gfx.fig();
+        f.colormap = "gray".into();
+        f.custom_map = None;
         if n > 0 { Ok(v) } else { Ok(vec![]) }
     });
     def!(t, "text", 3, 99, |it, a, n| {
@@ -1371,6 +1387,9 @@ pub fn register(t: &mut Table) {
                 return err("Colormap must have 3 columns: [R,G,B].");
             }
             f.custom_map = Some((0..t.rows()).map(|i| [0, 1, 2].map(|k| (t.at(i, k).clamp(0.0, 1.0) * 255.0).round() as u8)).collect());
+            // Pictures drawn by image use the colours one by one.
+            let m = t.rows() as f64;
+            f.axes.iter_mut().filter(|a| a.clim.is_some_and(|c| c.0 == 1.0) && a.items.iter().any(|i| matches!(i.kind, Kind::Image { rgb: None, .. }))).for_each(|a| a.clim = Some((1.0, m)));
         }
         Ok(vec![])
     });

@@ -52,3 +52,31 @@ assert(near(expm([0 1; 0 0]), [1 1; 0 1]) && near(sqrtm([4 0; 0 9]), [2 0; 0 3])
 assert(near([1 1; 1 2; 1 3] \ [1; 2; 2], [2 / 3; 0.5]) && near(pinv([1 2; 2 4]), [1 2; 2 4] / 25))
 assert(near(norm([3 4]), 5) && near(norm([1 2; 3 4], 'fro'), sqrt(30)) && norm([1 2; 3 4], 1) == 6 && norm([1 2; 3 4], inf) == 7)
 z = [1 + 2i, 3]; assert(isequal(z', [1 - 2i; 3]) && isequal(z.', [1 + 2i; 3]) && near(abs(3 + 4i), 5) && isreal(1i * 1i))
+
+% Complex linear algebra: reconstruction and unitarity
+rng(3); unitary = @(Q) near(Q' * Q, eye(size(Q, 2))); real_diag = @(R) isreal(diag(R(:, 1:min(size(R)))));
+for d = [5 3; 3 5; 4 4; 1 4; 4 1]'
+    A = randn(d') + 1i * randn(d'); m = d(1); n = d(2); k = min(d);
+    [U, S, V] = svd(A); assert(near(U * S * V', A) && unitary(U) && unitary(V) && isequal(size(S), [m n]) && isreal(S))
+    [U, S, V] = svd(A, 'econ'); assert(near(U * S * V', A) && isequal(size(U), [m k]) && isequal(size(V), [n k]) && near(svd(A), diag(S)))
+    [U, S, V] = svd(A, 0); assert(near(U * S * V', A) && size(V, 2) == n)
+    [Q, R] = qr(A); assert(near(Q * R, A) && unitary(Q) && near(triu(R), R) && isequal(size(Q), [m m]) && real_diag(R))
+    [Q, R] = qr(A, 0); assert(near(Q * R, A) && unitary(Q) && isequal(size(R), [k n]))
+    [Q, R, P] = qr(A); assert(near(Q * R, A * P) && unitary(Q) && issorted(-abs(diag(R(:, 1:k)))))
+    [Q, R, p] = qr(A, 0); assert(near(Q * R, A(:, p)))
+    [Q, R, P] = qr(A, 'econ'); assert(near(Q * R, A * P) && isequal(size(P), [n n]))
+    X = pinv(A); assert(near(A * X * A, A) && near(X * A * X, X) && near((A * X)', A * X) && near((X * A)', X * A))
+    b = randn(m, 2) + 1i * randn(m, 2); x = A \ b; assert(near(A' * (A * x - b), zeros(n, 2)) && nnz(x(:, 1)) <= k)
+    [L, U, P] = lu(A); assert(near(L * U, P * A))
+end
+A = randn(4) + 1i * randn(4); H = A * A';
+assert(near(A * inv(A), eye(4)) && near(det(A), prod(eig(A))) && near(A \ (A * [1; 2i; 3; 4]), [1; 2i; 3; 4]) && near([1i 2 3 4] * A / A, [1i 2 3 4]))
+R = chol(H); assert(near(R' * R, H) && near(triu(R), R) && real_diag(R)); L = chol(H, 'lower'); assert(near(L * L', H))
+[~, p] = chol(H - 100 * eye(4)); assert(p == 1)
+[V, D] = eig(H); assert(near(H * V, V * D) && unitary(V) && isreal(D) && issorted(diag(D)))
+[V, D] = eig(A); assert(near(A * V, V * D) && near(vecnorm(V), ones(1, 4)))
+B = (randn(5, 2) + 1i * randn(5, 2)) * (randn(2, 4) + 1i * randn(2, 4));
+assert(rank(B) == 2 && near(B * null(B), zeros(5, 2)) && unitary(null(B)) && unitary(orth(B)) && near(orth(B) * orth(B)' * B, B))
+[U, S, V] = svd(B); assert(near(U * S * V', B) && unitary(U) && unitary(V))
+assert(near(rref([1i 1; 2 -2i]), [1 -1i; 0 0]) && trace([1i 2; 3 1]) == 1 + 1i && near(vecnorm([3i; 4]), 5) && isequal(cross([1i 0 0], [0 1 0]), [0 0 1i]))
+assert(near(norm([1 1i; 0 1]), (1 + sqrt(5)) / 2) && near(cond([2i 0; 0 1]), 2) && near(expm(1i * pi * eye(2)), -eye(2)))
