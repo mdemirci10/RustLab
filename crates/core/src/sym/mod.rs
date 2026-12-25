@@ -16,7 +16,7 @@ mod simplify;
 mod solve;
 mod trans;
 
-pub use api::{binary, call, define, display_name, function, has_variables, index, is_fun, not, same, subs_index, to_sym, truth};
+pub use api::{binary, call, conj, define, display_name, function, has_variables, index, is_fun, not, same, subs_index, to_sym, truth};
 use big::{Flt, Int, Rat};
 pub use print::text;
 use std::cell::{Cell, RefCell};
@@ -1338,6 +1338,11 @@ fn fun1(name: &str, u: &S) -> Option<S> {
             }
             match &**u {
                 Sx::Pow(b, e) if positive(b) && is_real(e) => Some(e * f("log", b)),
+                // log(2^(1/2)/2) = -log(2)/2
+                Sx::Mul(v) if v.iter().all(|k| matches!(&**k, Sx::Num(c) if c.exact()) || matches!(&**k, Sx::Pow(b, e) if b.rat().is_some() && e.rat().is_some())) => {
+                    let l = v.iter().filter_map(|k| k.base_exp().1.rat().and_then(|e| e.d.small())).fold(1, |a: i64, b| if a % b == 0 { a } else { a * b });
+                    (2..=12).contains(&l).then(|| pow(u, &n(l))).filter(|p| p.rat().is_some_and(|r| !r.is_neg())).map(|p| f("log", &p) * q(1, l))
+                }
                 Sx::Mul(v) if !has_var(u) && v[0].rat().is_some_and(|r| r.is_neg()) && positive(&-u) => Some(f("log", &-u) + pi() * im()),
                 _ => None,
             }
@@ -1488,6 +1493,7 @@ fn fun1(name: &str, u: &S) -> Option<S> {
             })))
         }
         "frac" => Some(u - f("fix", u)),
+        "psi" => u.is_one().then(|| -mk(Sx::Const(K::Euler))),
         "zeta" => match u.int() {
             Some(0) => Some(q(-1, 2)),
             Some(1) => Some(inf()),

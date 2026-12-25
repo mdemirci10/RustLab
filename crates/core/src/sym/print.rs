@@ -62,7 +62,8 @@ pub fn frac(e: &S) -> Frac {
             }
         }
     }
-    let key = |x: &S| (rank(x), text(x));
+    // `-` before `+`: (x - 1)*(x + 1)
+    let key = |x: &S| (rank(x), text(x).replace(" - ", " !"));
     num.sort_by_cached_key(key);
     den.sort_by_cached_key(key);
     Frac { neg, c, num, den }
@@ -101,8 +102,11 @@ pub fn sum_order(v: &[S]) -> Vec<S> {
     fn weight(t: &S) -> f64 {
         split(t).1.factors().iter().map(|x| match x.base_exp() {
             (b, _) if b.is_one() => 0.0,
+            // Derivatives first, the highest in front
+            (b, _) if matches!(&*b, Sx::Fun(g, _) if &**g == "diff") => -(b.kids().len() as f64),
             (b, e) => match e.rat() {
-                Some(r) if b.cx().is_none() => r.to_f64().abs(),
+                // A root comes after its variable.
+                Some(r) if b.cx().is_none() => { let r = r.to_f64().abs(); if r < 1.0 { 1.01 } else { r } }
                 _ => 1.0,
             },
         }).sum()

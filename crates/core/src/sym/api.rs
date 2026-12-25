@@ -50,8 +50,8 @@ fn from_double(x: f64) -> S {
     if let Some(r) = near(x * x, 1e4).filter(|r| r.n.bits() < 24) {
         return sqrt(&rat(r)) * n(if x < 0.0 { -1 } else { 1 });
     }
-    // Decimal numbers with up to 15 digits
-    if let Some(r) = Rat::parse(&format!("{x:e}")).filter(|r| r.d.bits() < 60 && r.n.bits() < 54) {
+    // Decimal numbers with up to 10 digits
+    if let Some(r) = Rat::parse(&format!("{x:e}")).filter(|r| r.n.bits() < 34) {
         return rat(r);
     }
     rat(Rat::from_f64(x))
@@ -198,13 +198,25 @@ fn double(e: &S) -> R<(f64, f64)> {
 /// Condition of `if` and `while`.
 pub fn truth(m: &Arr<S>) -> R<bool> {
     for e in &m.data {
-        match timed(|| decide(e)) {
-            Some(true) => {}
-            Some(false) => return Ok(false),
-            None => return unproven(e),
+        if !literal(e)? {
+            return Ok(false);
         }
     }
     Ok(!m.data.is_empty())
+}
+/// Truth as `logical` sees it: equations hold only if both sides are the same expression.
+fn literal(e: &S) -> R<bool> {
+    if let Some(b) = timed(|| decide(e)) {
+        return Ok(b);
+    }
+    match &**e {
+        Sx::Rel(Rl::Eq, ..) => Ok(false),
+        Sx::Rel(Rl::Ne, ..) => Ok(true),
+        Sx::Fun(g, a) if &**g == "and" => { for x in a { if !literal(x)? { return Ok(false); } } Ok(true) }
+        Sx::Fun(g, a) if &**g == "or" => { for x in a { if literal(x)? { return Ok(true); } } Ok(false) }
+        Sx::Fun(g, a) if &**g == "not" => Ok(!literal(&a[0])?),
+        _ => unproven(e),
+    }
 }
 fn unproven<T>(e: &S) -> R<T> {
     err_id("symbolic:sym:isAlways:TruthUnknown", format!("Unable to prove '{}' literally. Use 'isAlways' to test the statement mathematically.", text(e)))
@@ -346,8 +358,15 @@ pub fn binary(o: BinOp, a: &Value, b: &Value) -> R<Value> {
         }
     })
 }
+fn elements(m: &Mat, name: &str) -> Value {
+    let r = Arr::new(m.dims.clone(), body(m).data.iter().map(|e| f(name, e)).collect());
+    match params(m) { Some(p) => wrap(&p, r).into(), None => r.into() }
+}
 pub fn not(m: &Arr<S>) -> Value {
-    each(m, |e| f("not", e))
+    elements(m, "not")
+}
+pub fn conj(m: &Arr<S>) -> Value {
+    elements(m, "conj")
 }
 /// Equal sizes and expressions; numbers compare with symbolic numbers.
 pub fn same(a: &Value, b: &Value) -> bool {
@@ -384,7 +403,8 @@ fn guarded<T>(g: impl FnOnce() -> R<T>) -> R<T> {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| timed(g)));
     r.unwrap_or_else(|p| {
         reset_time();
-        std::panic::resume_unwind(p)
+        let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        err_id("RustLab:internal", format!("Internal error in the symbolic engine: {m}"))
     })
 }
 /// Functions applied to each element.
@@ -566,10 +586,10 @@ fn syms(it: &mut Interp, a: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         known = true;
         w.pop();
     }
-    let mut i = 0;
-    while i < w.len() {
-        let s = w[i].trim_matches(',').to_string();
-        i += 1;
+    // A size at the end holds for all variables.
+    let size = if w.last().is_some_and(|t| t.starts_with('[') || t.chars().all(|c| c.is_ascii_digit())) { w.pop() } else { None };
+    for s in &w {
+        let s = s.trim_matches(',').to_string();
         if let Some((name, args)) = s.split_once('(') {
             let Some(args) = args.strip_suffix(')').filter(|_| valid(name)) else { return err(format!("Invalid function definition '{s}'.")) };
             let p: Vec<&str> = args.split([',', ' ']).filter(|s| !s.is_empty()).collect();
@@ -587,10 +607,8 @@ fn syms(it: &mut Interp, a: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         if !valid(&s) {
             return err_id("symbolic:syms:InvalidName", format!("Not a valid variable name: '{s}'."));
         }
-        let size = w.get(i).filter(|t| t.starts_with('[')).cloned();
-        let m = match size {
+        let m = match &size {
             Some(t) => {
-                i += 1;
                 let d: Vec<usize> = t.trim_matches(['[', ']']).split([' ', ',']).filter(|s| !s.is_empty()).map(|s| s.parse().map_err(|_| MError::new("", "The size of a symbolic array must be given by integers."))).collect::<R<_>>()?;
                 let m = named(&s, &d)?;
                 for e in &m.data {
@@ -1034,7 +1052,7 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
         if name == "logical" {
             need(1)?;
             let m = mat(&a[0])?;
-            let v = m.data.iter().map(|e| decide(e).map_or_else(|| unproven(e), Ok)).collect::<R<Vec<_>>>()?;
+            let v = m.data.iter().map(literal).collect::<R<Vec<_>>>()?;
             return ok(Value::logical(m.dims, v));
         }
         need(1)?;
@@ -1157,7 +1175,7 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
             let v = a.iter().map(|v| if let Value::Sym(m) = v {
                 Ok(match to_double(m) { Ok(t) if name != "num2str" || m.data.iter().all(|e| e.rat().is_none()) || m.data.len() > 1 => t.into(), _ => Value::from(text(one_of(m)?).as_str()) })
             } else { Ok(v.clone()) }).collect::<R<Vec<_>>>()?;
-            it.call_builtin(name, v, nargout).map(Some)
+            plain(it, name, v, nargout).map(Some)
         }
         "vpa" => {
             need(1)?;
@@ -1170,6 +1188,9 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
             let old = digits();
             if let Some(v) = a.first() {
                 DIGITS.set(precision_arg(v)?);
+                if nargout == 0 {
+                    return Ok(Some(vec![]));
+                }
             } else if nargout == 0 {
                 it.out(&format!("\nDigits = {old}\n\n"));
                 return Ok(Some(vec![]));
@@ -1180,6 +1201,9 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
         "fplot" | "ezplot" | "fplot3" | "fsurf" | "fmesh" | "fcontour" | "fimplicit" | "ezsurf" | "ezmesh" | "ezcontour" => {
             let mut v = vec![];
             for x in a {
+                if matches!(&x, Value::Sym(m) if m.data.is_empty()) {
+                    return err("Nothing to plot.");
+                }
                 v.push(match &x {
                     Value::Sym(m) if body(m).data.iter().any(has_var) || is_fun(m) => {
                         if m.data.len() > 1 {
@@ -1193,11 +1217,11 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
                     _ => x,
                 });
             }
-            it.call_builtin(name, v, nargout).map(Some)
+            plain(it, name, v, nargout).map(Some)
         }
         "plot" | "plot3" | "bar" | "stem" | "area" | "scatter" | "surf" | "mesh" | "contour" | "semilogx" | "semilogy" | "loglog" | "linspace" | "zeros" | "ones" | "eye" | "interp1" | "polyfit" | "histogram" | "nnz" | "isfinite" | "isinf" | "isnan" | "quiver" | "stairs" | "axis" | "xlim" | "ylim" if name != "isnan" && name != "isinf" && name != "isfinite" => {
             let v = a.iter().map(|v| if let Value::Sym(m) = v { Ok(to_double(m)?.into()) } else { Ok(v.clone()) }).collect::<R<Vec<_>>>()?;
-            it.call_builtin(name, v, nargout).map(Some)
+            plain(it, name, v, nargout).map(Some)
         }
         "isnan" | "isinf" | "isfinite" => {
             let m = first(&a)?;
@@ -1551,6 +1575,18 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
                 None => ok(row(v)),
             }
         }
+        "root" => {
+            need(2)?;
+            let (e, x) = (expr(&a[0])?, variable(&a[1])?);
+            let k = poly::coeffs_in(&e, &x).filter(|c| (2..=100).contains(&c.len())).ok_or_else(|| MError::new("", "The first argument of root must be a polynomial."))?.len() as i64 - 1;
+            match a.get(2) {
+                Some(v) => {
+                    let i = expr(v)?.int().filter(|i| (1..=k).contains(i)).ok_or_else(|| MError::new("", "The number of the root must be an integer from 1 to the degree."))?;
+                    ok(scalar(raw("root", vec![e, x, n(i)])))
+                }
+                None => ok(col((1..=k).map(|i| raw("root", vec![e.clone(), x.clone(), n(i)])).collect())),
+            }
+        }
         "children" => {
             let m = first(&a)?;
             let k = |e: &S| -> Value {
@@ -1623,7 +1659,7 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
         }
 
         // ---- arrays and linear algebra ----
-        "mod" | "rem" | "atan2" | "nchoosek" | "hypot" | "power" | "bernoulli" => {
+        "mod" | "rem" | "atan2" | "nchoosek" | "hypot" | "power" => {
             need(2)?;
             let (p, r) = (mat(&a[0])?, mat(&a[1])?);
             let (d, v) = crate::ops::broadcast(&p.dims, &r.dims, |i, j| {
@@ -1676,7 +1712,7 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
                 nd[d] = 1;
             }
             if name == "any" || name == "all" {
-                let v = fs.iter().map(|x| { let b = get(x).iter().map(|e| decide(e).map_or_else(|| unproven(e), Ok)).collect::<R<Vec<_>>>()?; Ok(if name == "any" { b.contains(&true) } else { !b.contains(&false) }) }).collect::<R<Vec<_>>>()?;
+                let v = fs.iter().map(|x| { let b = get(x).iter().map(literal).collect::<R<Vec<_>>>()?; Ok(if name == "any" { b.contains(&true) } else { !b.contains(&false) }) }).collect::<R<Vec<_>>>()?;
                 return ok(Value::logical(nd, v));
             }
             let mut at = vec![];
@@ -1729,7 +1765,7 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
             let vector = is_vector(&m.dims);
             let kind = a.get(1).map(|v| v.str_opt().unwrap_or_else(|| expr(v).map_or(String::new(), |e| text(&e)))).unwrap_or("2".into());
             let list = match &*kind { "1" if vector => return ok(scalar(add(m.data.iter().map(|x| f("abs", x)).collect()))), "2" if vector => return ok(scalar(sqrt(&sq(&m.data)))), "fro" => return ok(scalar(sqrt(&sq(&m.data)))), _ => m };
-            it.call_builtin("norm", { let mut v = a.clone(); v[0] = to_double(&list)?.into(); v }, nargout).map(Some)
+            plain(it, "norm", { let mut v = a.clone(); v[0] = to_double(&list)?.into(); v }, nargout).map(Some)
         }
         "det" => ok(scalar(matrix::det(&first(&a)?)?)),
         "inv" | "pinv" => {
@@ -1760,7 +1796,7 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
         "eig" => {
             let m = first(&a)?;
             if m.data.iter().any(|e| e.any(&mut |k| matches!(&**k, Sx::Num(c) if !c.exact()))) {
-                return it.call_builtin(name, vec![to_double(&m)?.into()], nargout).map(|v| Some(v.iter().map(|v| to_sym(v).unwrap_or_else(|_| v.clone())).collect()));
+                return plain(it, name, vec![to_double(&m)?.into()], nargout).map(|v| Some(v.iter().map(|v| to_sym(v).unwrap_or_else(|_| v.clone())).collect()));
             }
             if nargout < 2 {
                 return ok(col(matrix::eigenvalues(&m)?));
@@ -1808,7 +1844,7 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
             }
             if name == "find" || name == "nonzeros" {
                 v[0] = Tensor::new(m.dims.clone(), m.data.iter().map(|e| (!e.is_zero()) as u8 as f64).collect()).into();
-                let r = it.call_builtin("find", v, if name == "find" { nargout } else { 1 })?;
+                let r = plain(it, "find", v, if name == "find" { nargout } else { 1 })?;
                 if name == "find" {
                     return Ok(Some(r));
                 }
@@ -1816,12 +1852,17 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
                 return ok(col(t.re.iter().map(|i| m.data[*i as usize - 1].clone()).collect()));
             }
             v[0] = Tensor::new(m.dims.clone(), (1..=m.data.len()).map(|i| i as f64).collect()).into();
-            let r = it.call_builtin(name, v, 1)?;
+            let r = plain(it, name, v, 1)?;
             let t = r[0].tensor()?;
             ok(Arr::new(t.dims.clone(), t.re.iter().map(|i| if *i == 0.0 { n(0) } else { m.data[*i as usize - 1].clone() }).collect()).into())
         }
         _ => Ok(None),
     }
+}
+/// The ordinary version of a function; symbolic numbers left among the arguments become doubles.
+fn plain(it: &mut Interp, name: &str, a: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
+    let a = a.into_iter().map(|v| if let Value::Sym(m) = &v { Ok(to_double(&body(m))?.into()) } else { Ok(v) }).collect::<R<Vec<_>>>()?;
+    it.call_builtin(name, a, nargout)
 }
 fn two_d(m: Mat) -> R<Mat> {
     if m.dims.len() == 2 { Ok(m) } else { err("The input must be a matrix.") }

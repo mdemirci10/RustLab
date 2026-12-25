@@ -21,7 +21,7 @@ fn without(v: &[S], i: usize) -> S {
 }
 
 pub fn laplace(e: &S, t: &S, s: &S) -> S {
-    let r = lap(&simplify::rewrite(&expand(e), "none"), t, s, 8);
+    let r = lap(&expand(e), t, s, 8).map(|r| { let l = simplify::light(&r); if l.size() + 3 < r.size() { l } else { r } });
     r.unwrap_or_else(|| raw("laplace", vec![e.clone(), t.clone(), s.clone()]))
 }
 fn lap(e: &S, t: &S, s: &S, d: u32) -> Option<S> {
@@ -190,11 +190,14 @@ fn ilap(e: &S, s: &S, t: &S) -> Option<S> {
                 let wt = &w * t;
                 let (sn, cs) = if neg { ("sinh", "cosh") } else { ("sin", "cos") };
                 let (sn, cs) = (f(sn, &wt), f(cs, &wt));
-                let r = match k {
-                    1 => &a1 * &cs + c0 / &w * &sn,
-                    2 if !neg => &a1 * t * &sn / (n(2) * &w) + c0 * (&sn - &wt * &cs) / (n(2) * w.powi(3)),
-                    _ => return None,
-                };
+                // g, h: transforms back of 1/q^k and s/q^k for q = s^2 + w^2
+                let (mut g, mut h) = (sn / &w, cs);
+                for j in 2..=k {
+                    let g1 = (n(2 * j - 3) * &g - t * h) / (n(2 * (j - 1)) * &w2);
+                    h = t * g * q(1, 2 * (j - 1));
+                    g = expand(&g1);
+                }
+                let r = &a1 * h + c0 * g;
                 o.push(expand(&(r / b[2].powi(k))) * f("exp", &(al * t)));
             }
             _ => return None,
@@ -231,6 +234,13 @@ fn four(e: &S, x: &S, w: &S, d: u32) -> Option<S> {
     }
     if !c.is_empty() {
         return Some(mul(c) * four(&mul(v), x, w, d)?);
+    }
+    if let [t] = &v[..] {
+        if let Sx::Fun(g, a) = &**t {
+            if &**g == "diff" && a[1..].iter().all(|y| y == x) {
+                return Some((im() * w).powi(a.len() as i64 - 1) * fourier(&a[0], x, w));
+            }
+        }
     }
     let i = im();
     let shift = |g: &S, by: &S| put(g, w, by);

@@ -595,6 +595,9 @@ fn sym_rows(s: &Arr<crate::sym::S>) -> Vec<String> {
     }
     let (r, c) = (s.dims[0], s.dims[1..].iter().product::<usize>());
     let w: Vec<usize> = (0..c).map(|j| (0..r).map(|i| t[i + j * r].chars().count()).max().unwrap_or(0)).collect();
+    if c == 1 {
+        return t.iter().map(|t| format!("{t:>0$}", w[0])).collect();
+    }
     (0..r).map(|i| format!("[{}]", (0..c).map(|j| format!("{:>1$}", t[i + j * r], w[j])).collect::<Vec<_>>().join(", "))).collect()
 }
 fn text_table(dims: &[usize], cells: Vec<String>) -> String {

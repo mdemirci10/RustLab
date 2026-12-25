@@ -1721,6 +1721,10 @@ fn repeat(fr: &mut Frame, d: &FuncDef, args: Vec<Value>) -> R<()> {
     Ok(())
 }
 fn make_range(a: &Value, s: &Value, b: &Value) -> R<Value> {
+    if [a, s, b].iter().any(|v| matches!(v, Value::Sym(_))) {
+        let num = |v: &Value| if let Value::Sym(m) = v { crate::sym::subs_index(m) } else { Ok(v.clone()) };
+        return crate::sym::to_sym(&make_range(&num(a)?, &num(s)?, &num(b)?)?);
+    }
     let mut class = Class::Double;
     for v in [a, s, b] {
         let t = v.tensor()?;

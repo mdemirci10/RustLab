@@ -644,6 +644,9 @@ impl Flt {
     }
     /// Logarithm of a positive number.
     pub fn ln(&self) -> Flt {
+        if *self == Flt::int(1, self.p) {
+            return Flt::int(0, self.p);
+        }
         let w = bits(self.p) + 40;
         let k = self.mag();
         let mut y = Flt { e: self.e - k, ..self.clone() }.fix(w);

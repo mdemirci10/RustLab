@@ -236,9 +236,9 @@ fn tame(e: &S, x: &S, d: u32) -> Option<S> {
                 "heaviside" => q(sign(u, x, d)? as i64 + 1, 2),
                 "asinh" => f("log", &(u + sqrt(&(u.powi(2) + n(1))))),
                 "acosh" => f("log", &(u + sqrt(&(u.powi(2) - n(1))))),
-                "sin" | "cos" | "tan" | "erf" | "erfc" | "gamma" | "factorial" | "sinint" | "ei" | "floor" | "ceil" | "round" | "fresnels" | "fresnelc" | "cosint" | "psi" => {
+                "sin" | "cos" | "tan" | "cot" | "erf" | "erfc" | "gamma" | "factorial" | "sinint" | "ei" | "floor" | "ceil" | "round" | "fresnels" | "fresnelc" | "cosint" | "psi" => {
                     let l = limit_inf(u, x, d + 1)?;
-                    let Some(s) = l.as_inf() else { return if matches!(&**name, "floor" | "ceil" | "round") { None } else { Some(e) } };
+                    let Some(s) = l.as_inf() else { return finite(name, u, &l, x, d, &e) };
                     let one = |g: &str| {
                         // Leading behaviour far away from zero
                         let r = f_exp(&-u.powi(2)) / (sqrt(&pi()) * u) * (n(1) - n(1) / (n(2) * u.powi(2)));
@@ -264,6 +264,35 @@ fn tame(e: &S, x: &S, d: u32) -> Option<S> {
         }
         Sx::Fun(..) | Sx::Rel(..) => return None,
         _ => e,
+    })
+}
+/// f(u) where u has the finite limit l
+fn finite(name: &str, u: &S, l: &S, x: &S, d: u32, e: &S) -> Option<S> {
+    Some(match name {
+        "tan" => f("sin", u) / f("cos", u),
+        "cot" => f("cos", u) / f("sin", u),
+        "floor" | "ceil" | "round" => {
+            let at = if name == "round" { l + q(1, 2) } else { l.clone() };
+            let v = f(name, l);
+            if at.int().is_none() {
+                return v.cx().map(|_| v.clone());
+            }
+            match (name, sign(&(u - l), x, d + 1)?) {
+                ("floor", -1) => v - n(1),
+                ("ceil", 1) => v + n(1),
+                // Halves round away from zero.
+                ("round", s) if s as i64 * sign_of(l)? as i64 == -1 => v - n(sign_of(l)? as i64),
+                _ => v,
+            }
+        }
+        "gamma" | "factorial" => {
+            let (u, l) = if name == "gamma" { (u.clone(), l.clone()) } else { (u + n(1), l + n(1)) };
+            match l.int() {
+                Some(k) if (-50..=0).contains(&k) => f("gamma", &(&u + n(1 - k))) / mul((0..=-k).map(|j| &u + n(j)).collect()),
+                _ => e.clone(),
+            }
+        }
+        _ => e.clone(),
     })
 }
 fn has_osc(e: &S) -> bool {
@@ -384,6 +413,9 @@ fn limit_inf(e: &S, x: &S, d: u32) -> Option<S> {
         return Some(inf());
     }
     let e = tame(e, x, d)?;
+    if !depends(&e, x) {
+        return Some(e);
+    }
     let (c, k) = lead(&e, x, d)?;
     if k.is_zero() {
         return if c == e { None } else { limit_inf(&c, x, d + 1) };

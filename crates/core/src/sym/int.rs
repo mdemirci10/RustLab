@@ -35,10 +35,24 @@ fn whole(e: &S, x: &S) -> Option<S> {
 }
 /// Collect the pieces of a result the way MATLAB shows them.
 fn tidy(r: &S, x: &S) -> S {
-    let r = drop_constant(&expand_light(r), x);
+    let r = drop_constant(&expand_light(&neater(r, x)), x);
     // exp(x)*x^2 - 2*x*exp(x) + 2*exp(x) = exp(x)*(x^2 - 2*x + 2)
     let c = common_factor(&r);
     if c.size() < r.size() { c } else { r }
+}
+/// atan(tan(u)) = u up to a constant, exp(x*log(2)) = 2^x, and shorter fractions.
+fn neater(e: &S, x: &S) -> S {
+    if let Some(u) = e.arg("atan").and_then(|u| u.arg("tan")).filter(|u| linear(u, x).is_some()) {
+        return u.clone();
+    }
+    if let Some(b) = e.arg("exp").and_then(|u| (u / x).arg("log").cloned()) {
+        return pow(&b, x);
+    }
+    let r = e.map(&mut |k| neater(k, x));
+    if let Sx::Add(v) = &*r {
+        return add(v.iter().map(|t| { let m = if rational_in(t, x) && depends(t, x) { simplify::factored(t, false) } else { t.clone() }; if m.size() <= t.size() + 1 { m } else { t.clone() } }).collect());
+    }
+    r
 }
 fn expand_light(r: &S) -> S {
     let e = expand(r);
@@ -64,7 +78,11 @@ fn common_factor(e: &S) -> S {
         });
     }
     let g = mul(g.unwrap().iter().filter(|x| !x.0.is_one()).map(|(b, e)| pow(b, e)).collect());
-    if g.is_one() { e.clone() } else { &g * add(v.iter().map(|t| t / &g).collect()) }
+    if g.is_one() {
+        return e.clone();
+    }
+    let s = n(if v.iter().all(|t| split(t).0.is_neg()) { -1 } else { 1 });
+    mul(vec![s.clone(), g.clone(), add(v.iter().map(|t| &s * t / &g).collect())])
 }
 fn put(e: &S, x: &S, v: &S) -> S {
     subs(e, &[(x.clone(), v.clone())])
@@ -93,7 +111,11 @@ fn go(e: &S, x: &S, d: u32) -> Option<S> {
     // Constant factors
     let (c, r): (Vec<S>, Vec<S>) = e.factors().into_iter().partition(|t| !depends(t, x));
     if !c.is_empty() {
-        return Some(mul(c) * go(&mul(r), x, d)?);
+        let (c, r) = (mul(c), go(&mul(r), x, d)?);
+        return Some(match &*r {
+            Sx::Fun(g, v) if &**g == "piecewise" => fun("piecewise", v.iter().enumerate().map(|(i, t)| if i % 2 == 1 || i + 1 == v.len() { &c * t } else { t.clone() }).collect()),
+            _ => c * r,
+        });
     }
     if let Some(r) = table(e, x) {
         return Some(r);
@@ -124,6 +146,33 @@ fn go(e: &S, x: &S, d: u32) -> Option<S> {
         .or_else(|| roots(e, x, d))
         .or_else(|| parts(e, x, d))
         .or_else(|| functions(e, x, d))
+        .or_else(|| by_log(e, x, d))
+        .or_else(|| by_sign(e, x, d))
+}
+/// abs(u) = s*u with the sign s of a linear u; both parts must fit together where u = 0.
+fn by_sign(e: &S, x: &S, d: u32) -> Option<S> {
+    let mut u = None;
+    e.any(&mut |k| { if let Some(a) = k.arg("abs").filter(|a| depends(a, x)) { u = Some(a.clone()) } false });
+    let u = u?;
+    let (a, b) = linear(&u, x)?;
+    let s = hidden(&format!("s{d}"));
+    let c = coeffs_in(&subs(e, &[(f("abs", &u), &s * &u)]), &s)?;
+    let (mut even, mut odd) = (vec![], vec![]);
+    c.into_iter().enumerate().for_each(|(i, c)| if i % 2 == 0 { even.push(c) } else { odd.push(c) });
+    let (even, odd) = (go(&add(even), x, d - 1)?, go(&add(odd), x, d - 1)?);
+    let odd = simplify::factored(&(&odd - put(&odd, x, &(-b / a))), false);
+    Some(even + f("abs", &u) * simplify::light(&(odd / &u)))
+}
+/// x = exp(t) for functions of log(x)
+fn by_log(e: &S, x: &S, d: u32) -> Option<S> {
+    let l = f("log", x);
+    let t = fresh(&hidden("l"), &[e.clone()]);
+    if !e.has(&l) {
+        return None;
+    }
+    let g = subs(&subs(e, &[(l.clone(), t.clone())]), &[(x.clone(), f("exp", &t))]);
+    let r = go(&(g * f("exp", &t)), &t, d - 1)?;
+    Some(subs(&r, &[(t, l)]))
 }
 fn sum(v: &[S], x: &S, d: u32) -> Option<S> {
     v.iter().map(|t| go(t, x, d)).collect::<Option<Vec<_>>>().map(add)
@@ -134,8 +183,7 @@ fn table(e: &S, x: &S) -> Option<S> {
         return Some(x.powi(2) * q(1, 2));
     }
     if let Sx::Pow(b, k) = &**e {
-        if !depends(k, x) {
-            let (a, _) = linear(b, x)?;
+        if let Some((a, _)) = linear(b, x).filter(|_| !depends(k, x)) {
             if k.int() == Some(-1) {
                 return Some(f("log", b) / a);
             }
@@ -929,7 +977,8 @@ pub fn definite(e: &S, x: &S, a: &S, b: &S) -> Option<S> {
         if free {
             return true;
         }
-        let Some(v) = eval::quad(e, x, a, b) else { return true };
+        // Slowly converging integrals over an infinite range cannot be checked this way.
+        let Some(v) = eval::quad(e, x, a, b) else { return a.as_inf().or(b.as_inf()).is_some() || r.as_inf().is_some() };
         match eval::number(r, 20) {
             Some(c) => { let c = c.c64(); (c.0 - v.0).hypot(c.1 - v.1) < 1e-6 * (1.0 + v.0.hypot(v.1)) }
             None => false,
@@ -984,7 +1033,7 @@ fn breaks(e: &S, x: &S, a: &S, b: &S) -> Vec<S> {
     let mut take = |u: &S| {
         if let Some(v) = solve::roots_of(u, x) {
             for r in v {
-                if decide(&rel(Rl::Lt, a, &r)) == Some(true) && decide(&rel(Rl::Lt, &r, b)) == Some(true) && !o.contains(&r) {
+                if inside(&r, a, b) && !o.contains(&r) {
                     o.push(r);
                 }
             }
@@ -1040,9 +1089,12 @@ fn resolve(e: &S, x: &S, m: &S) -> S {
         _ => e.clone(),
     }
 }
+fn inside(r: &S, a: &S, b: &S) -> bool {
+    (is_real(r) || eval::number(r, 20).is_some_and(|c| c.is_real())) && decide(&rel(Rl::Lt, a, r)) == Some(true) && decide(&rel(Rl::Lt, r, b)) == Some(true)
+}
 fn pole_inside(e: &S, x: &S, a: &S, b: &S) -> bool {
-    let (_, d) = poly::numden(e);
-    depends(&d, x) && solve::roots_of(&d, x).is_some_and(|v| v.iter().any(|r| decide(&rel(Rl::Lt, a, r)) == Some(true) && decide(&rel(Rl::Lt, r, b)) == Some(true)))
+    let (_, d) = poly::numden(&simplify::rewrite(e, "sincos"));
+    depends(&d, x) && solve::roots_of(&d, x).is_some_and(|v| v.iter().any(|r| inside(r, a, b)))
 }
 /// A divergent integral is infinite if the integrand keeps its sign.
 fn one_signed(e: &S, x: &S, a: &S, b: &S) -> Option<S> {

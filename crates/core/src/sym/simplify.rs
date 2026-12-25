@@ -97,6 +97,17 @@ pub fn expand_fun(e: &S) -> S {
             let (s, c) = angle(u, hyp, sn, cs);
             poly::expand(&if name.starts_with('s') { s } else { c })
         }
+        // factorial(n + 2) = factorial(n)*(n + 1)*(n + 2)
+        "factorial" | "gamma" if has_var(u) => {
+            let k = u.terms().iter().find_map(|t| t.int()).unwrap_or(0);
+            if k == 0 || k.abs() > 20 {
+                return e.clone();
+            }
+            let w = u - n(k);
+            let s = if &**name == "gamma" { 0 } else { 1 };
+            let p = |a: i64, b: i64| mul((a..b).map(|j| &w + n(j + s)).collect());
+            f(name, &w) * if k > 0 { p(0, k) } else { n(1) / p(k, 0) }
+        }
         "exp" => mul(u.terms().iter().map(|t| f("exp", t)).collect()),
         "log" => {
             if let Some(r) = u.rat().filter(|r| !r.is_neg()) {
@@ -239,24 +250,29 @@ fn candidates(e: &S) -> Vec<S> {
         let sc = to_sincos(&expand_fun(e));
         push(factored(&sc, true));
         // The same with cosines expressed by sines
-        let s = sines(&normal(&sc));
+        let s = squares(&normal(&sc), "cos", "sin");
         push(s.clone());
+        push(squares(&normal(&sc), "sin", "cos"));
         push(factored(&s, false));
         push(trig_sum(&normal(&sc)));
     }
     if has(&["exp", "sinh", "cosh", "tanh"]) {
         push(normal(&expand_fun(e)));
         push(factored(&expand_fun(e), true));
+        push(poly::expand(&hyperbolic(e)));
         if has(&["sinh", "cosh", "tanh"]) {
             push(normal(&rewrite(e, "exp")));
         }
     }
-    if has(&["log"]) {
+    if has(&["factorial", "gamma", "log"]) {
         push(normal(&expand_fun(e)));
     }
     if e.any(&mut |k| matches!(&**k, Sx::Num(c) if !c.is_real())) {
         if let Some((a, b)) = calc::re_im(e) {
             push(a + im() * b);
+        }
+        if has(&["exp"]) && has(&["sin", "cos"]) {
+            push(poly::expand(&rewrite(e, "exp")));
         }
     }
     push(x);
@@ -274,15 +290,23 @@ fn to_sincos(e: &S) -> S {
     }
     e
 }
-/// cos^2 -> 1 - sin^2
-fn sines(e: &S) -> S {
-    let g = e.map(&mut sines);
+/// cos^2 -> 1 - sin^2, or the other way round
+fn squares(e: &S, from: &str, to: &str) -> S {
+    let g = e.map(&mut |k| squares(k, from, to));
     if let Sx::Pow(b, k) = &*g {
-        if let (Some(u), Some(k)) = (b.arg("cos"), k.int().filter(|k| *k > 1)) {
-            return (n(1) - f("sin", u).powi(2)).powi(k / 2) * f("cos", u).powi(k % 2);
+        if let (Some(u), Some(k)) = (b.arg(from), k.int().filter(|k| *k > 1)) {
+            return (n(1) - f(to, u).powi(2)).powi(k / 2) * f(from, u).powi(k % 2);
         }
     }
     g
+}
+/// exp(u) = cosh(u) + sinh(u)
+fn hyperbolic(e: &S) -> S {
+    let g = e.map(&mut hyperbolic);
+    match g.arg("exp") {
+        Some(u) if has_var(u) => f("cosh", u) + f("sinh", u),
+        _ => g,
+    }
 }
 pub fn simplify(e: &S) -> S {
     match &**e {

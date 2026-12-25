@@ -10,7 +10,7 @@ pub fn register(t: &mut Table) {
         "int", "limit", "taylor", "hessian", "laplacian", "jacobian", "divergence", "curl", "laplace", "ilaplace", "fourier", "ifourier",
         "ztrans", "iztrans", "symsum", "symprod", "solve", "vpasolve", "dsolve", "isAlways", "assume", "assumeAlso", "assumptions", "in",
         "simplify", "expand", "simplifyFraction", "combine", "rewrite", "collect", "horner", "subs", "numden", "partfrac", "coeffs", "sym2poly",
-        "poly2sym", "polynomialDegree", "symvar", "children", "lhs", "rhs", "has", "piecewise", "finverse", "resultant", "charpoly", "adjoint",
+        "poly2sym", "polynomialDegree", "symvar", "children", "lhs", "rhs", "has", "piecewise", "finverse", "resultant", "charpoly", "adjoint", "root",
         "heaviside", "dirac", "sinint", "cosint", "ei", "logint", "fresnels", "fresnelc", "lambertw", "zeta", "psi", "erfi", "kroneckerDelta",
     );
 }

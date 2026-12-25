@@ -108,12 +108,26 @@ fn unify(e: &S, x: &S) -> S {
         }
         false
     });
-    let mut e = e.clone();
+    let mut e = bases(e, x);
     if hyp {
         e = simplify::rewrite(&e, "exp");
     }
     if trig.len() > 1 {
         e = simplify::expand_fun(&e);
+    }
+    e
+}
+/// 9^x -> 3^(2*x)
+fn bases(e: &S, x: &S) -> S {
+    let e = e.map(&mut |k| bases(k, x));
+    if let Sx::Pow(b, k) = &*e {
+        if let Some(Rat { n: m, d }) = b.rat().filter(|r| depends(k, x) && !r.is_neg()) {
+            let p: Vec<(Int, i64)> = small_primes(m).into_iter().chain(small_primes(d).into_iter().map(|(p, k)| (p, -k))).collect();
+            let g = p.iter().fold(0, |g, x| Int::S(g).gcd(&Int::S(x.1)).small().unwrap_or(1));
+            if g > 1 {
+                return pow(&rat(p.iter().fold(Rat::one(), |a, (p, k)| &a * &Rat::int(p.clone()).pow(k / g))), &(k * n(g)));
+            }
+        }
     }
     e
 }
@@ -130,6 +144,17 @@ fn factor_zero(g: &S, x: &S, d: u32) -> Option<Vec<S>> {
         let u = c.gens[i].clone();
         let h = rename_kernel(g, &c, i, &t)?;
         let mut o = vec![];
+        // exp(m*u) alone is one function, not a power.
+        if let (Some(a), Some(p)) = (u.arg("exp"), coeffs_in(&h, &t)) {
+            let m = p.iter().enumerate().filter(|(_, c)| !c.is_zero()).fold(Int::ZERO, |m, (i, _)| m.gcd(&Int::S(i as i64))).small().unwrap_or(1);
+            if m > 1 {
+                let h = poly::from_coeffs(&p.iter().step_by(m as usize).cloned().collect::<Vec<_>>(), &t);
+                for r in polynomial(&h, &t)? {
+                    o.extend(invert(&f("exp", &(n(m) * a)), &r, x, d)?);
+                }
+                return Some(o);
+            }
+        }
         for r in polynomial(&h, &t)? {
             o.extend(invert(&u, &r, x, d)?);
         }
@@ -180,6 +205,10 @@ fn factor_zero(g: &S, x: &S, d: u32) -> Option<Vec<S>> {
             }
             let (bp, bd) = c.conv(b)?;
             let q = poly::Poly::gen(p.n, *i, l as u32).mul_lim(&bd)?.sub(&bp);
+            // sqrt(x) stands for x as well.
+            if q.is_zero() {
+                continue;
+            }
             p = poly::resultant(&p, &q, *i)?;
         }
         let h = c.back(&p);
@@ -192,12 +221,15 @@ fn factor_zero(g: &S, x: &S, d: u32) -> Option<Vec<S>> {
         for t in expand(g).terms() {
             let (k, r) = split(&t);
             match (r.arg("log"), cx(k).int()) {
-                (Some(u), Some(k)) => p.push(u.powi(k)),
+                (Some(u), Some(k)) => p.push((u.clone(), k)),
                 _ if depends(&t, x) => return None,
                 _ => rest.push(t),
             }
         }
-        return general(&(mul(p) - f("exp", &-add(rest))), x, d - 1);
+        // Common factors of the exponents only add false solutions.
+        let g = p.iter().fold(0, |g, k| Int::S(g).gcd(&Int::S(k.1)).small().unwrap_or(1)).max(1);
+        let p = p.into_iter().map(|(u, k)| u.powi(k / g)).collect();
+        return general(&(mul(p) - f("exp", &(add(rest) * q(-1, g)))), x, d - 1);
     }
     lambert(g, x, &gens)
 }
@@ -342,7 +374,7 @@ fn irreducible(c: &[S]) -> Vec<S> {
         3 => {
             let d = simplify::light(&expand(&(c[1].powi(2) - n(4) * &c[2] * &c[0])));
             let s = int::root_any(&d);
-            let r = |k: i64| { let v = n(-1) * (&c[1] + n(k) * &s) / (n(2) * &c[2]); if has_var(&c[2]) { v } else { expand(&v) } };
+            let r = |k: i64| { let v = (&c[1] + n(k) * &s) / (n(-2) * &c[2]); if has_var(&c[2]) { v } else { expand(&v) } };
             return vec![r(1), r(-1)];
         }
         _ => {}

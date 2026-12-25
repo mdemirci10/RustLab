@@ -167,6 +167,41 @@ fn erf(z: &Cx, p: u32) -> Option<Cx> {
     })?;
     Some(s.mul(&re(&Flt::int(2, w) / &Flt::pi(w).sqrt())))
 }
+/// Digamma function: shifted to the right, then the asymptotic series.
+fn psi(z: &Cx, p: u32) -> Option<Cx> {
+    let w = p + 10;
+    let (mut z, mut d) = (is_flt(z, w), fl(0, w));
+    let mut k = 0;
+    while z.re.to_f64() < w as f64 {
+        if z.is_zero() || k > 5000 {
+            return None;
+        }
+        d = sub(&d, &z.inv());
+        z = z.add(&fl(1, w));
+        k += 1;
+    }
+    let mut s = sub(&log(&z, w)?, &z.mul(&fl(2, w)).inv());
+    let z2 = z.mul(&z).inv();
+    let (mut t, mut b) = (fl(1, w), vec![Rat::one()]);
+    for m in 1..w as i64 {
+        // Bernoulli numbers
+        let (mut c, mut a) = (Rat::one(), Rat::zero());
+        for (k, x) in b.iter().enumerate() {
+            a = &a + &(&c * x);
+            c = &c * &Rat::of(m + 1 - k as i64, k as i64 + 1);
+        }
+        b.push(&a * &Rat::of(-1, m + 1));
+        if m % 2 == 0 {
+            t = t.mul(&z2);
+            let x = t.mul(&Cx::real(&b[m as usize] * &Rat::of(1, m)));
+            s = sub(&s, &x);
+            if abs(&x, 20).mag() < -(w as i64) * 10 / 3 {
+                break;
+            }
+        }
+    }
+    Some(s.add(&d))
+}
 /// Sum of z^k/(k k!), the common part of the exponential integrals.
 fn ein(z: &Cx, w: u32) -> Option<Cx> {
     series(fl(1, w), fl(0, w), w, |k, t| {
@@ -294,6 +329,7 @@ pub fn fun_num(name: &str, z: &Cx, p: u32) -> Option<Cx> {
                 (t, a)
             })?
         }
+        "psi" => psi(&zf, w)?,
         "lambertw" => lambert(0, &zf, w)?,
         "zeta" if real && zf.re.to_f64() > 0.0 => {
             // Borwein's alternating series

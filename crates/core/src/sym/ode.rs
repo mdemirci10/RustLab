@@ -129,9 +129,14 @@ fn neat(e: &S) -> S {
     if e.any(&mut |k| k.as_var().is_some_and(|v| v.starts_with('C') && v[1..].parse::<u32>().is_ok())) {
         return e.clone();
     }
-    let s = simplify::light(e);
+    let s = spread(e);
     let z = simplify::simplify(&s);
-    if z.size() + 1 < s.size() { z } else { s }
+    if z.size() + 1 < s.size() && !matches!(*s, Sx::Add(_)) { z } else { s }
+}
+/// Sums of exponentials and waves read best expanded.
+fn spread(e: &S) -> S {
+    let (s, x) = (simplify::light(e), poly::expand(e));
+    if matches!(*x, Sx::Add(_)) && x.size() <= s.size() * 3 / 2 + 4 { x } else { s }
 }
 /// c0 y + c1 y' + ... = rhs
 fn linear(co: &[S], rhs: &S, t: &S) -> Option<S> {
@@ -152,7 +157,7 @@ fn linear(co: &[S], rhs: &S, t: &S) -> Option<S> {
     } else {
         // Euler's equation: c_k t^k y^(k)
         let e: Vec<S> = co.iter().enumerate().map(|(k, c)| simplify::normal(&(c / t.powi(k as i64)))).collect();
-        let scale = simplify::normal(&(&e[k] / lead * t.powi(k as i64) * lead));
+        let scale = e[k].clone();
         let e: Vec<S> = e.iter().map(|c| simplify::normal(&(c / &scale))).collect();
         if e.iter().any(|c| depends(c, t)) {
             return None;
@@ -187,8 +192,7 @@ fn exponents(p: &S, r: &S) -> Option<Vec<(S, Option<(S, bool)>, usize)>> {
     for x in v {
         let m = seen.iter().filter(|y| **y == x).count();
         seen.push(x.clone());
-        let part = |g: fn(Cx) -> Re| add(poly::expand(&x).terms().iter().map(|t| { let (c, r) = split(t); cx(Cx { re: g(c), im: Re::Q(Rat::zero()) }) * r }).collect());
-        let (a, b) = (part(|c| c.re), part(|c| c.im));
+        let (a, b) = parts(&x);
         if b.is_zero() {
             o.push((x, None, m));
         } else if !split(&b.terms()[0]).0.is_neg() && sign_of(&b) != Some(-1) {
@@ -291,15 +295,15 @@ fn linear_system(eq: &[S], cond: &[S], fs: &[S], t: &S) -> R<Vec<S>> {
     let zero: Vec<(S, S)> = v.iter().map(|x| (x.clone(), n(0))).collect();
     let b: Vec<S> = s.iter().map(|e| subs(e, &zero)).collect();
     let a = Arr::new(vec![k, k], a);
-    let ex = matrix_exp(&a, t).ok_or_else(fail)?;
+    let ex = fundamental(&a, t).or_else(|| matrix_exp(&a, t)).ok_or_else(fail)?;
     let mut c: Vec<S> = (1..=k).map(constant).collect();
     if b.iter().any(|x| !x.is_zero()) {
-        let minus = matrix::times(&Arr::new(vec![k, k], ex.data.iter().map(|x| subs(x, &[(t.clone(), -t)])).collect()), &Arr::new(vec![k, 1], b))?;
-        for (c, e) in c.iter_mut().zip(&minus.data) {
-            *c = &*c + int::integrate(&simplify::light(&poly::expand(e)), t).ok_or_else(fail)?;
+        let m = (0..k).map(|i| (0..k).map(|j| ex.data[i + j * k].clone()).collect()).collect();
+        for (c, e) in c.iter_mut().zip(matrix::solve_unique(m, b).ok_or_else(fail)?) {
+            *c = &*c + int::integrate(&simplify::simplify(&e), t).ok_or_else(fail)?;
         }
     }
-    let sol: Vec<S> = matrix::times(&ex, &Arr::new(vec![k, 1], c))?.data.iter().map(|e| simplify::light(&poly::expand(e))).collect();
+    let sol: Vec<S> = matrix::times(&ex, &Arr::new(vec![k, 1], c))?.data.iter().map(spread).collect();
     if cond.is_empty() {
         return Ok(sol);
     }
@@ -309,9 +313,45 @@ fn linear_system(eq: &[S], cond: &[S], fs: &[S], t: &S) -> R<Vec<S>> {
     let m: Vec<(S, S)> = cs.into_iter().zip(v).collect();
     Ok(sol.iter().map(|e| neat(&subs(e, &m))).collect())
 }
+/// Solutions v*exp(l*t) of x' = A*x as columns, real ones for real A; None without enough eigenvectors.
+fn fundamental(a: &matrix::Mat, t: &S) -> Option<matrix::Mat> {
+    let k = matrix::square(a).ok()?;
+    let (v, d) = matrix::eigenvectors(a).ok()?;
+    if d.len() != k {
+        return None;
+    }
+    let mut o = vec![];
+    for (j, l) in d.iter().enumerate() {
+        let w = &v.data[j * k..(j + 1) * k];
+        let (p, r) = parts(l);
+        if r.is_zero() {
+            let e = f("exp", &(l * t));
+            o.extend(w.iter().map(|x| x * &e));
+        } else if !split(&r.terms()[0]).0.is_neg() {
+            let (e, wt) = (f("exp", &(p * t)), r * t);
+            let (cs, sn) = (f("cos", &wt), f("sin", &wt));
+            let uv: Vec<(S, S)> = w.iter().map(parts).collect();
+            o.extend(uv.iter().map(|(x, y)| poly::expand(&(&e * (x * &cs - y * &sn)))));
+            o.extend(uv.iter().map(|(x, y)| poly::expand(&(&e * (x * &sn + y * &cs)))));
+        }
+    }
+    (o.len() == k * k).then(|| Arr::new(vec![k, k], o))
+}
+/// Real and imaginary part, taking all symbols for real.
+fn parts(e: &S) -> (S, S) {
+    let part = |g: fn(Cx) -> Re| add(poly::expand(e).terms().iter().map(|t| { let (c, r) = split(t); cx(Cx { re: g(c), im: Re::Q(Rat::zero()) }) * r }).collect());
+    (part(|c| c.re), part(|c| c.im))
+}
 /// exp(A*t)
 pub fn matrix_exp(a: &matrix::Mat, t: &S) -> Option<matrix::Mat> {
     let k = matrix::square(a).ok()?;
+    // F(t)*F(0)^-1
+    if let Some(m) = fundamental(a, t) {
+        let zero = [(t.clone(), n(0))];
+        let i = matrix::inv(&Arr::new(m.dims.clone(), m.data.iter().map(|e| subs(e, &zero)).collect())).ok()?;
+        let r = matrix::times(&m, &i).ok()?;
+        return Some(Arr::new(r.dims, r.data.iter().map(|e| simplify::light(&poly::expand(e))).collect()));
+    }
     let ev = matrix::eigenvalues(a).ok()?;
     let mut sum = vec![n(0); k * k];
     let mut p = matrix::eye(k);
