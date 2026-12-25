@@ -165,7 +165,7 @@ pub fn erf(x: f64) -> f64 {
     }
     x.signum() * gammainc(x * x, 0.5)
 }
-fn erfc(x: f64) -> f64 {
+pub fn erfc(x: f64) -> f64 {
     if x < 0.5 {
         return 1.0 - erf(x);
     }
@@ -191,7 +191,7 @@ fn erfc(x: f64) -> f64 {
     }
     (a * z.ln() - z).exp() * h / std::f64::consts::PI.sqrt()
 }
-fn erfinv(y: f64) -> f64 {
+pub fn erfinv(y: f64) -> f64 {
     if y.abs() >= 1.0 {
         return if y.abs() == 1.0 { y * f64::INFINITY } else { f64::NAN };
     }
@@ -359,7 +359,6 @@ pub fn register(t: &mut Table) {
         })
     });
     def!(t, "beta", 2, 2, |it, a, n| zip(&a[0], &a[1], |x, y| (lgamma(x) + lgamma(y) - lgamma(x + y)).exp()));
-    def!(t, "gammainc", 2, 2, |it, a, n| zip(&a[0], &a[1], gammainc));
     def!(t, "factorial", 1, 1, |it, a, n| {
         if num(&a[0])?.re.iter().any(|x| *x < 0.0 || x.fract() != 0.0) {
             return err("N must be an array of real non-negative integers.");

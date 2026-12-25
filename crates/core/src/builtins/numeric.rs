@@ -890,19 +890,6 @@ pub fn register(t: &mut Table) {
         d.push(a.get(1).map_or(Ok(0.0), |v| v.scalar())?);
         one(Tensor::row(d))
     });
-    def!(t, "conv", 2, 3, |it, a, n| {
-        let (x, y) = (num(&a[0])?, num(&a[1])?);
-        let mut r = conv(&x.re, &y.re);
-        match a.get(2).and_then(|v| v.str_opt()).as_deref() {
-            Some("same") => {
-                let s = y.re.len() / 2;
-                r = r[s..s + x.re.len()].to_vec();
-            }
-            Some("valid") => r = if x.re.len() >= y.re.len() { r[y.re.len() - 1..x.re.len()].to_vec() } else { vec![] },
-            _ => {}
-        }
-        one(if x.dims[1] == 1 && x.re.len() > 1 || x.re.len() == 1 && y.dims[1] == 1 { Tensor::col(r) } else { Tensor::row(r) })
-    });
     def!(t, "conv2", 2, 3, |it, a, n| {
         let (x, y) = (num(&a[0])?, num(&a[1])?);
         let (m, c, p, q) = (x.rows(), x.cols(), y.rows(), y.cols());
@@ -944,24 +931,6 @@ pub fn register(t: &mut Table) {
             (0..d.len()).for_each(|k| r[i + k] -= c * d[k]);
         }
         Ok(vec![Tensor::row(q).into(), Tensor::row(r).into()])
-    });
-    def!(t, "filter", 3, 3, |it, a, n| {
-        let (b, c) = (num(&a[0])?.re.clone(), num(&a[1])?.re.clone());
-        if c.first().map_or(true, |x| *x == 0.0) {
-            return err("First denominator filter coefficient must be non-zero.");
-        }
-        let l = b.len().max(c.len());
-        let g = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0) / c[0];
-        one(along(num(&a[2])?, None, |x| {
-            let mut z = vec![0.0; l];
-            x.iter().map(|x| {
-                let y = g(&b, 0) * x + z[0];
-                for i in 1..l {
-                    z[i - 1] = g(&b, i) * x + z.get(i).copied().unwrap_or(0.0) - g(&c, i) * y;
-                }
-                y
-            }).collect()
-        }))
     });
     fn dofft(a: &[Value], inv: bool) -> R<Vec<Value>> {
         let n = a.get(1).filter(|v| !v.is_empty()).map(|v| v.index_size()).transpose()?;
@@ -1103,11 +1072,6 @@ pub fn register(t: &mut Table) {
     def!(t, "quantile", 2, 3, |it, a, n| quant(&a, 1.0));
     def!(t, "prctile", 2, 3, |it, a, n| quant(&a, 100.0));
     def!(t, "zscore" | "normalize", 1, 1, |it, a, n| one(along(num(&a[0])?, None, |v| { let (m, s) = (mean(v), variance(v, 0.0).sqrt()); v.iter().map(|x| if s == 0.0 { 0.0 } else { (x - m) / s }).collect() })));
-    def!(t, "movmean", 2, 2, |it, a, n| {
-        let k = a[1].index_size()?;
-        let (b, f) = (k / 2, (k.max(1) - 1) / 2);
-        one(along(num(&a[0])?, None, |v| (0..v.len()).map(|i| mean(&v[i.saturating_sub(b)..(i + f + 1).min(v.len())])).collect()))
-    });
     def!(t, "interp1", 2, 5, |it, a, n| {
         let mut ex = false;
         let mut val = None;

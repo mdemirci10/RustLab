@@ -159,13 +159,6 @@ function y = detrend(x, n)
     y = c - a * (a \ c);
     if isrow(x), y = y.'; end
 end
-function y = movsum(x, k)
-    y = movmean(x, k);
-    n = numel(x);
-    if isscalar(k), b = floor(k / 2); f = k - 1 - b; else, b = k(1); f = k(2); end
-    c = min((1:n) + f, n) - max((1:n) - b, 1) + 1;
-    y = y .* reshape(c, size(y));
-end
 function y = medfilt1(x, n)
     if nargin < 2, n = 3; end
     b = floor(n / 2); f = n - 1 - b;
@@ -207,7 +200,6 @@ function x = norminv(p, m, s)
     if nargin < 3, s = 1; end
     x = m + s * sqrt(2) * erfinv(2 * p - 1);
 end
-function x = erfcinv(y), x = erfinv(1 - y); end
 function [p, l] = findpeaks(x)
     v = x(:);
     l = find(v(2:end-1) > v(1:end-2) & v(2:end-1) >= v(3:end)) + 1;

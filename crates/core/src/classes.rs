@@ -336,6 +336,11 @@ const LIB: &[(&str, &str)] = &[
     ("onCleanup", include_str!("builtins/classes/onCleanup.m")),
     ("event.EventData", include_str!("builtins/classes/EventData.m")),
     ("event.listener", include_str!("builtins/classes/listener.m")),
+    ("lti", include_str!("builtins/classes/lti.m")),
+    ("tf", include_str!("builtins/classes/tf.m")),
+    ("zpk", include_str!("builtins/classes/zpk.m")),
+    ("ss", include_str!("builtins/classes/ss.m")),
+    ("pid", include_str!("builtins/classes/pid.m")),
 ];
 
 /// Names of the classes provided by the program.

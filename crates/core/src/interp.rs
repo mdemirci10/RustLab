@@ -236,7 +236,7 @@ impl Interp {
         }
     }
     pub fn builtin_names(&self) -> Vec<&'static str> {
-        let mut v: Vec<_> = self.builtins.keys().copied().collect();
+        let mut v: Vec<_> = self.builtins.keys().copied().filter(|n| !n.ends_with('_')).collect();
         v.extend(self.lib.names());
         v.extend(crate::classes::lib_names().filter(|n| !n.contains('.')));
         v.sort_unstable();
