@@ -347,6 +347,7 @@ fn super_calls(b: &Block, out: &str, v: &mut Vec<Rc<str>>) {
 /// Classes provided by the program itself: name and definition.
 const LIB: &[(&str, &str)] = &[
     ("onCleanup", include_str!("builtins/classes/onCleanup.m")),
+    ("Simulink.NumericType", include_str!("builtins/classes/NumericType.m")),
     ("event.EventData", include_str!("builtins/classes/EventData.m")),
     ("event.listener", include_str!("builtins/classes/listener.m")),
     ("mstime_", include_str!("builtins/classes/mstime_.m")),

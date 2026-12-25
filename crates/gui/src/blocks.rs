@@ -749,7 +749,37 @@ fn picture(p: &Painter, r: Rect, b: &Block, k: f32, line: Color32, paper: Color3
             }
         }
         "EnablePort" | "TriggerPort" => control(&d, b.kind == "EnablePort"),
-        k => d.text(k),
+        "LTISystem" => d.text(g("sys")),
+        "KalmanFilter" => {
+            d.text("Kalman");
+            d.ports(b, &["u", "y"], &["xhat"]);
+        }
+        "LMSFilter" => {
+            d.text("LMS");
+            d.ports(b, &["x", "d"], &["y", "e", "w"]);
+        }
+        "ErrorRateCalculation" => {
+            d.text("Errors");
+            d.ports(b, &["Tx", "Rx"], &[]);
+        }
+        "DFlipFlop" => d.ports(b, &["D", "CLK", "CLR"], &["Q", "!Q"]),
+        "DLatch" => d.ports(b, &["D", "C"], &["Q", "!Q"]),
+        "SRFlipFlop" => d.ports(b, &["S", "R"], &["Q", "!Q"]),
+        "JKFlipFlop" => d.ports(b, &["J", "CLK", "K"], &["Q", "!Q"]),
+        "Downsample" => d.text(&format!("{}:1", g("N"))),
+        "Upsample" => d.text(&format!("1:{}", g("N"))),
+        "FIRDecimation" => d.text(&format!("FIR {}:1", g("D"))),
+        "FIRInterpolation" => d.text(&format!("FIR 1:{}", g("L"))),
+        "SpectrumAnalyzer" => d.curve(None, &[(0.0, 0.1), (0.25, 0.12), (0.32, 0.9), (0.39, 0.12), (0.6, 0.1), (0.66, 0.5), (0.72, 0.1), (1.0, 0.1)]),
+        "ArrayPlot" => [0.3, 0.7, 0.9, 0.5, 0.35].iter().enumerate().for_each(|(i, y)| d.seg((0.15 + 0.17 * i as f32, 0.1), (0.15 + 0.17 * i as f32, *y))),
+        "AnalogFilterDesign" | "BiquadFilter" => d.curve(None, &[(0.0, 0.85), (0.45, 0.85), (0.65, 0.15), (1.0, 0.1)]),
+        "MPSKModulator" | "RectangularQAMModulator" => d.text(&format!("{}-{}", g("M"), if b.kind.starts_with("MPSK") { "PSK" } else { "QAM" })),
+        "MPSKDemodulator" | "RectangularQAMDemodulator" => d.two(&format!("{}-{}", g("M"), if b.kind.starts_with("MPSK") { "PSK" } else { "QAM" }), "demod"),
+        // Short names speak for themselves; long ones take two lines.
+        k => match rustlab_core::sim::spec(k).map_or(k, |s| s.name).split_once(' ') {
+            Some((x, y)) => d.two(x, y),
+            None => d.text(k),
+        },
     }
 }
 /// A small picture of the first states of a chart, with the names of its ports.

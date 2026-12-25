@@ -34,6 +34,33 @@ impl Edge {
     }
 }
 
+/// A fixed-point type. Signals hold the real values, which are multiples of the slope plus the bias.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fix {
+    pub signed: bool,
+    pub bits: u32,
+    pub slope: f64,
+    pub bias: f64,
+}
+impl Fix {
+    /// The integers it can store.
+    pub fn range(&self) -> (f64, f64) {
+        let half = 2f64.powi(self.bits as i32 - 1);
+        if self.signed { (-half, half - 1.0) } else { (0.0, 2.0 * half - 1.0) }
+    }
+    pub fn text(&self) -> String {
+        let num = |x: f64| crate::format::g(x, 6).replace('-', "n").replace('.', "p");
+        let e = self.slope.log2();
+        let mut s = format!("{}fix{}", if self.signed { 's' } else { 'u' }, self.bits);
+        if e != 0.0 {
+            s += &if e.fract() != 0.0 { format!("_S{}", num(self.slope)) } else if e < 0.0 { format!("_En{}", -e) } else { format!("_E{e}") };
+        }
+        if self.bias != 0.0 {
+            s += &format!("_B{}", num(self.bias));
+        }
+        s
+    }
+}
 /// Dimensions and class of a signal. Its values are kept in one flat list: complex
 /// signals as all real parts, then all imaginary ones; buses as their elements in turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,12 +68,14 @@ pub struct Ty {
     /// One entry for a vector without direction, else rows, columns and so on.
     pub dims: Vec<usize>,
     pub class: Class,
+    /// Its class is double then.
+    pub fix: Option<Fix>,
     pub complex: bool,
     pub bus: Option<Rc<Vec<(String, Ty)>>>,
 }
 impl Ty {
     pub fn new(dims: Vec<usize>, class: Class) -> Ty {
-        Ty { dims, class, complex: false, bus: None }
+        Ty { dims, class, fix: None, complex: false, bus: None }
     }
     pub fn wide(n: usize) -> Ty {
         Ty::new(vec![n], Class::Double)
@@ -97,7 +126,7 @@ impl Ty {
             return err("A signal must not be empty.");
         }
         let dims = if t.dims.len() == 2 && t.dims[1] == 1 { vec![t.dims[0]] } else { t.dims.clone() };
-        Ok(Ty { dims, class: if t.class == Class::Char { Class::Double } else { t.class }, complex: t.im.is_some(), bus: None })
+        Ok(Ty { dims, class: if t.class == Class::Char { Class::Double } else { t.class }, fix: None, complex: t.im.is_some(), bus: None })
     }
     /// The signal as a value programs can work with.
     pub fn value(&self, d: &[f64]) -> Value {
@@ -154,7 +183,11 @@ impl Ty {
         if self.bus.is_some() {
             return "bus".into();
         }
-        let n = if self.class == Class::Logical { "boolean" } else { self.class.name() };
+        let n = match self.fix {
+            Some(f) => f.text(),
+            None if self.class == Class::Logical => "boolean".into(),
+            None => self.class.name().to_string(),
+        };
         format!("{n}{}", if self.complex { " (c)" } else { "" })
     }
 }
@@ -274,6 +307,10 @@ pub trait Kernel {
     /// Works on samples and therefore needs a sample time.
     fn sampled(&self) -> bool {
         false
+    }
+    /// Time between outputs, as a multiple of that between inputs.
+    fn pace(&self) -> f64 {
+        1.0
     }
     /// Compute the output. May run several times for one step, so it must not change states for good.
     fn output(&mut self, c: &mut Ctx, u: &In, x: &mut [f64], o: &mut [f64]) -> R<()>;
@@ -401,13 +438,19 @@ pub struct Disc {
     sampled: bool,
     held: Held,
     marks: Option<Marks>,
+    pace: f64,
 }
 impl Disc {
     pub fn new(shape: impl Fn(&[&Ty]) -> R<Ty> + 'static, start: impl Fn(&Ty, &[&Ty]) -> R<Vec<f64>> + 'static, out: impl Fn(&Ctx, &In, &[f64], &mut [f64]) + 'static, next: impl Fn(&Ctx, &In, &mut Vec<f64>, &[f64]) + 'static) -> Disc {
-        Disc { shape: Box::new(shape), start: Box::new(start), first: vec![], d: vec![], out: Box::new(out), next: Box::new(next), feeds: true, sampled: true, held: Held::Jumps, marks: None }
+        Disc { shape: Box::new(shape), start: Box::new(start), first: vec![], d: vec![], out: Box::new(out), next: Box::new(next), feeds: true, sampled: true, held: Held::Jumps, marks: None, pace: 1.0 }
     }
     pub fn feeds(mut self, f: bool) -> Disc {
         self.feeds = f;
+        self
+    }
+    /// Gives outputs faster or slower than inputs come.
+    pub fn pace(mut self, r: f64) -> Disc {
+        self.pace = r;
         self
     }
     /// Runs at every step rather than on samples.
@@ -439,6 +482,9 @@ impl Kernel for Disc {
     }
     fn sampled(&self) -> bool {
         self.sampled
+    }
+    fn pace(&self) -> f64 {
+        self.pace
     }
     fn output(&mut self, c: &mut Ctx, u: &In, _: &mut [f64], o: &mut [f64]) -> R<()> {
         (self.out)(c, u, &self.d, o);

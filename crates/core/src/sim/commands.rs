@@ -114,7 +114,7 @@ fn set_block(b: &mut Block, n: &str, v: &Value) -> R<()> {
             let s = text(v)?;
             if let Some(p) = param(&b.kind, n) {
                 let hit = p.choices.iter().find(|c| c.eq_ignore_ascii_case(&s));
-                if !p.choices.is_empty() && hit.is_none() {
+                if !p.choices.is_empty() && !p.open() && hit.is_none() {
                     return err_id("Simulink:Commands:SetParamInvArg", format!("Invalid setting '{s}' for parameter '{}'. Use one of: {}.", p.name, p.choices.join(", ")));
                 }
                 b.set(n, hit.copied().unwrap_or(&s));
@@ -896,6 +896,16 @@ pub fn register(t: &mut Table) {
     });
     def!(t, "add_line", 2, 5, |it, a, n| line(it, a, true));
     t.insert("delete_line", |it, a, _| {
+        if a.len() == 1 && !a[0].is_text() {
+            for h in a[0].tensor()?.re.clone() {
+                let (p, Some((side, k))) = target(it, &h.into())? else { return err("The handle must belong to a line.") };
+                let (_, at) = locate(it, &p)?;
+                let id = *at.last().unwrap_or(&0);
+                let s = system(it, &split_parent(&p)?.0)?;
+                s.lines.retain(|l| if side == 'o' { l.from != (id, k) } else { l.to != (id, k) });
+            }
+            return Ok(vec![]);
+        }
         if a.len() < 3 {
             return err_id("MATLAB:minrhs", "Not enough input arguments.");
         }
@@ -973,6 +983,17 @@ pub fn register(t: &mut Table) {
         let low = k.to_lowercase();
         if low == "handle" {
             return one(if port.is_some() { a[0].clone() } else { handle(it, &p).into() });
+        }
+        // Where a line begins and ends.
+        if let (Some((side, i)), Some((id, up))) = (port, at.split_last()) {
+            if ["srcblockhandle", "srcporthandle", "dstblockhandle", "dstporthandle"].contains(&low.as_str()) {
+                let s = it.sim.models[&m].system(up).unwrap();
+                let from = if side == 'o' { Some((*id, i)) } else { s.lines.iter().find(|l| l.to == (*id, i)).map(|l| l.from) };
+                let ends: Vec<(u32, String)> = if low.starts_with("src") { from.iter().map(|f| (f.0, format!("o{}", f.1))).collect() } else { s.lines.iter().filter(|l| Some(l.from) == from).map(|l| (l.to.0, format!("i{}", l.to.1))).collect() };
+                let up = split_parent(&p)?.0;
+                let names: Vec<String> = ends.iter().map(|(b, q)| format!("{up}/{}{}", s.blocks[b].name.replace('/', "//"), if low.ends_with("porthandle") { format!("\u{1}{q}") } else { String::new() })).collect();
+                return one(Tensor::col(names.iter().map(|n| handle(it, n)).collect()));
+            }
         }
         let model = &it.sim.models[&m];
         let Some((id, up)) = at.split_last() else {
@@ -1352,6 +1373,7 @@ fn line(it: &mut Interp, mut a: Vec<Value>, add: bool) -> R<Vec<Value>> {
         return err("The lists of ports must have the same length.");
     }
     let s = system(it, &sys)?;
+    let mut made = vec![];
     for (f, t) in from.iter().zip(&to) {
         let port = |p: &str, out: bool| -> R<(u32, usize)> {
             let bad = || MError::new("Simulink:Commands:AddLineInvPort", format!("Invalid port '{p}'. Use 'block/number'."));
@@ -1371,6 +1393,8 @@ fn line(it: &mut Interp, mut a: Vec<Value>, add: bool) -> R<Vec<Value>> {
             if s.lines.iter().any(|x| x.to == l.to) {
                 return err_id("Simulink:Commands:AddLineDstAlreadyConnected", format!("The input '{t}' is already connected."));
             }
+            // A line is known by the output it comes from.
+            made.push(format!("{sys}/{}\u{1}o{}", s.blocks[&l.from.0].name.replace('/', "//"), l.from.1));
             s.connect(l)?;
         } else {
             let n = s.lines.len();
@@ -1379,6 +1403,10 @@ fn line(it: &mut Interp, mut a: Vec<Value>, add: bool) -> R<Vec<Value>> {
                 return err(format!("There is no line from '{f}' to '{t}'."));
             }
         }
+    }
+    if add {
+        let v: Vec<f64> = made.iter().map(|p| handle(it, p)).collect();
+        return one(Tensor::row(v));
     }
     Ok(vec![])
 }

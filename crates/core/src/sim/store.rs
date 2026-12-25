@@ -258,7 +258,7 @@ fn corners(path: &[[f64; 2]], end: (f64, f64)) -> Vec<[f64; 2]> {
 }
 /// Settings that other versions of the format write in another way.
 fn choice<'a>(kind: &str, k: &str, v: &'a str) -> &'a str {
-    let Some(p) = param(kind, k).filter(|p| !p.choices.is_empty()) else { return v };
+    let Some(p) = param(kind, k).filter(|p| !p.choices.is_empty() && !p.open()) else { return v };
     if let Some(c) = p.choices.iter().find(|c| c.eq_ignore_ascii_case(v)) {
         return c;
     }
