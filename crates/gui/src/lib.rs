@@ -8,6 +8,7 @@ mod highlight;
 mod icons;
 mod panels;
 mod ribbon;
+mod wires;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustlab_core::controls::{Action, FileAsk, FileKind, UiEvent};
 use rustlab_core::sim::{commands, mdl, Model};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -368,7 +369,7 @@ impl App {
     }
     fn open_doc(&mut self, p: &Path) {
         let p = std::path::absolute(p).unwrap_or(p.into());
-        if p.extension().is_some_and(|e| e == "mdl") {
+        if p.extension().is_some_and(|e| e == "mdl" || e == "slx") {
             self.busy = true;
             self.engine.open_model(p);
             return;
@@ -396,7 +397,7 @@ impl App {
         self.cur = self.docs.len() - 1;
     }
     fn open_dialog(&mut self) {
-        if let Some(v) = rfd::FileDialog::new().set_directory(&self.cwd).add_filter("MATLAB code and models", &["m", "mdl"]).add_filter("All files", &["*"]).pick_files() {
+        if let Some(v) = rfd::FileDialog::new().set_directory(&self.cwd).add_filter("MATLAB code and models", &["m", "slx", "mdl"]).add_filter("All files", &["*"]).pick_files() {
             for p in v {
                 self.open_doc(&p);
             }
@@ -508,7 +509,7 @@ impl App {
                     Icon::Folder
                 } else if code {
                     Icon::File
-                } else if n.ends_with(".mdl") {
+                } else if n.ends_with(".mdl") || n.ends_with(".slx") {
                     Icon::Model
                 } else if n.ends_with(".mat") || n.ends_with(".csv") {
                     Icon::Table
@@ -869,7 +870,7 @@ impl App {
         self.send_model(self.diagrams.len() - 1);
     }
     fn open_model_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().set_directory(&self.cwd).add_filter("Model", &["mdl"]).pick_file() {
+        if let Some(p) = rfd::FileDialog::new().set_directory(&self.cwd).add_filter("Model", &["slx", "mdl"]).pick_file() {
             self.open_doc(&p);
         }
     }
@@ -909,7 +910,7 @@ impl App {
         let m = &self.diagrams[i].model;
         let path = match (&m.path, ask_name) {
             (Some(p), false) => p.clone(),
-            _ => match rfd::FileDialog::new().set_directory(&self.cwd).set_file_name(format!("{}.mdl", m.name)).add_filter("Model", &["mdl"]).save_file() {
+            _ => match rfd::FileDialog::new().set_directory(&self.cwd).set_file_name(format!("{}.slx", m.name)).add_filter("Simulink model", &["slx"]).add_filter("Text model", &["mdl"]).save_file() {
                 Some(p) => p,
                 None => return false,
             },
@@ -947,6 +948,7 @@ impl App {
     fn model_windows(&mut self, ctx: &egui::Context) {
         let mut acts = vec![];
         for d in &mut self.diagrams {
+            d.control = self.engine.control.clone();
             let id = egui::ViewportId::from_hash_of(("model", d.uid));
             let b = egui::ViewportBuilder::default().with_title(d.title()).with_inner_size([1040.0, 700.0]).with_min_inner_size([480.0, 320.0]);
             let busy = self.busy;
@@ -981,7 +983,19 @@ impl App {
                     self.engine.scope(p);
                 }
                 Act::Run => {}
-                Act::Stop => self.stop(),
+                Act::Stop => {
+                    // The simulation ends at its next step and keeps its results; a second click breaks it off.
+                    let c = &self.engine.control;
+                    if !c.running.load(Ordering::Relaxed) || c.stop.swap(true, Ordering::Relaxed) {
+                        self.stop();
+                    }
+                }
+                Act::Command(s) if !self.busy => {
+                    self.busy = true;
+                    self.simulating = Some(self.diagrams[i].known.clone());
+                    self.engine.run(s);
+                }
+                Act::Command(_) => {}
                 Act::New => self.new_model(),
                 Act::Open => self.open_model_dialog(),
                 Act::Save(ask) => {

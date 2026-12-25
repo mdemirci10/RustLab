@@ -429,6 +429,12 @@ fn every_block_draws() {
     click(&mut h, "Hide Library Browser");
     click(&mut h, "Fit View");
     shot(&mut h, "model-blocks");
+    if std::env::var_os("RUSTLAB_SHOTS").is_some() {
+        for (i, c) in [(300.0, 200.0), (850.0, 200.0), (300.0, 560.0), (850.0, 560.0), (300.0, 920.0), (850.0, 920.0)].iter().enumerate() {
+            h.state_mut().diagrams[0].look_at(egui::pos2(c.0, c.1), 1.7);
+            shot(&mut h, &format!("blocks-{i}"));
+        }
+    }
     click(&mut h, "Model Settings");
     shot(&mut h, "model-settings");
 }
@@ -532,4 +538,324 @@ uibutton(t1, 'Text', 'On first'); uibutton(t2, 'Text', 'On second', 'ButtonPushe
     wait(&mut h, "example", |a| a.figs.len() == 1);
     h.run_steps(5);
     shot(&mut h, "interface");
+}
+/// Every sign that pictures and labels use has a glyph in the fonts.
+#[test]
+fn signs_have_glyphs() {
+    let h = start();
+    let mut bad = std::collections::BTreeSet::new();
+    h.ctx.fonts_mut(|f| {
+        for c in [include_str!("blocks.rs"), include_str!("diagram.rs"), include_str!("chart.rs"), include_str!("forms.rs")].concat().chars().filter(|c| !c.is_ascii()) {
+            if !f.has_glyph(&FontId::proportional(12.0), c) {
+                bad.insert(c);
+            }
+        }
+    });
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+const TOUR: &str = "new_system('tour'); add_block('built-in/Sin','tour/Wave','Position',[40 60 70 90]); add_block('built-in/Constant','tour/Set','Value','[1 2 3]','Position',[40 140 70 170]); \
+    add_block('built-in/Gain','tour/K','Gain','4','Position',[150 60 180 90]); add_block('built-in/ZeroOrderHold','tour/Hold','SampleTime','0.5','Position',[240 60 275 90]); add_block('built-in/BusCreator','tour/Bus','Position',[330 70 335 160]); \
+    add_block('built-in/Scope','tour/Scope','Position',[420 100 450 132]); add_block('built-in/SubSystem','tour/Drive','Position',[150 210 250 260]); add_block('built-in/Gain','tour/Drive/g','Gain','r*2'); \
+    delete_line('tour/Drive','In1/1','Out1/1'); add_line('tour/Drive',{'In1/1','g/1'},{'g/1','Out1/1'}); set_param('tour/Drive','Mask','on','MaskType','Drive','MaskDescription','A motor','MaskPrompts',{'Resistance','Mode'},'MaskVariables','r=@1;m=&2;','MaskStyles',{'edit','popup(slow|fast)'},'MaskValues',{'2','fast'},'MaskDisplay','plot([0 1 2 3],[0 2 1 3]); port_label(''input'',1,''V'')'); \
+    add_block('built-in/Display','tour/Out','Position',[320 220 410 250]); add_line('tour',{'Wave/1','K/1','Hold/1','Set/1','Bus/1','Wave/1','Drive/1'},{'K/1','Hold/1','Bus/1','Bus/2','Scope/1','Drive/1','Out/1'}); \
+    h = get_param('tour/Wave','PortHandles'); set_param(h.Outport,'Name','speed','DataLogging','on'); add_note('tour','A few blocks to try',[40 20]); open_system('tour');";
+
+fn root(h: &H) -> rustlab_core::sim::System {
+    h.state().diagrams[0].model.root.clone()
+}
+fn chord(h: &mut H, m: Modifiers, k: Key) {
+    h.key_press_modifiers(m, k);
+    h.run_steps(2);
+}
+#[test]
+fn model_lines_notes_and_turns() {
+    let mut h = start();
+    console(&mut h, TOUR);
+    h.run_steps(3);
+    assert_eq!((root(&h).lines.len(), root(&h).notes.len()), (7, 1), "{}", text(&h));
+    shot(&mut h, "tour");
+    // Dragging the piece of a line moves it and keeps the ends; undo takes it back.
+    let (a, b) = (spot(&h, "Drive", Some((true, 0))), spot(&h, "Out", Some((false, 0))));
+    let m = a + (b - a) / 2.0;
+    drag(&mut h, m, m + egui::vec2(0.0, 40.0));
+    assert_eq!((root(&h).routes.len(), root(&h).lines.len()), (1, 7), "{:?}", root(&h).routes);
+    let bends = root(&h).routes.values().next().unwrap().clone();
+    assert_eq!(bends.len(), 4);
+    shot(&mut h, "tour-pulled");
+    // Corners stay when the model goes to a file and back.
+    let dir = std::env::temp_dir().join(format!("rl_tour_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(h.state_mut().write_model(0, dir.join("tour.slx")));
+    let (m, _) = commands::read_file(&dir.join("tour.slx")).map_err(|e| e.msg).unwrap();
+    assert_eq!(m.root.routes.values().next().unwrap(), &bends);
+    // Saving numbers the blocks and sorts the lines; the rest is the same.
+    let same = |mut s: rustlab_core::sim::System| {
+        s.lines.sort_by_key(|l| l.to);
+        for b in s.blocks.values_mut() {
+            b.sid = None;
+            b.sub.iter_mut().flat_map(|q| q.blocks.values_mut()).for_each(|b| b.sid = None);
+        }
+        s
+    };
+    assert_eq!(same(m.root), same(root(&h)));
+    std::fs::remove_dir_all(&dir).unwrap();
+    chord(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(root(&h).routes.is_empty());
+    // Turn, comment out and through.
+    let k = root(&h).find("K").unwrap();
+    let p = spot(&h, "K", None);
+    click_at(&mut h, p, 1);
+    chord(&mut h, Modifiers::COMMAND, Key::R);
+    assert_eq!(root(&h).blocks[&k].rot, 1);
+    shot(&mut h, "tour-turned");
+    for _ in 0..3 {
+        chord(&mut h, Modifiers::COMMAND, Key::R);
+    }
+    assert_eq!(root(&h).blocks[&k].rot, 0);
+    chord(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Y);
+    assert_eq!(root(&h).blocks[&k].get("Commented"), "through");
+    chord(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::X);
+    assert_eq!(root(&h).blocks[&k].get("Commented"), "on");
+    shot(&mut h, "tour-out");
+    chord(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::X);
+    assert_eq!(root(&h).blocks[&k].get("Commented"), "off");
+    // Name a signal by double-clicking its line.
+    let (a, b) = (spot(&h, "K", Some((true, 0))), spot(&h, "Hold", Some((false, 0))));
+    click_at(&mut h, a + (b - a) / 2.0, 2);
+    h.event(egui::Event::Text("torque".into()));
+    h.run_steps(1);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(root(&h).signals[&(k, 0)].name, "torque");
+    // An area around the chosen blocks takes them along.
+    let e = spot(&h, "Out", None) + egui::vec2(0.0, 60.0);
+    click_at(&mut h, e, 1);
+    chord(&mut h, Modifiers::COMMAND, Key::A);
+    let before = root(&h).blocks[&k].pos;
+    click(&mut h, "Notes");
+    click(&mut h, "Add area");
+    assert!(root(&h).notes[1].area);
+    click(&mut h, "Fit View");
+    shot(&mut h, "tour-area");
+    h.get_all_by_label("Diagram").next().unwrap().focus();
+    h.run_steps(1);
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    assert_eq!(root(&h).blocks[&k].pos, before);
+    // What the lines carry.
+    for t in ["Signal dimensions", "Port data types", "Sample times and their colours", "Grid"] {
+        click(&mut h, "Display");
+        click(&mut h, t);
+        idle(&mut h);
+    }
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    let ports = h.state().engine.control.ports.lock().unwrap().clone();
+    assert_eq!((ports["tour/Hold"][0].step, ports["tour/Set"][0].dims.as_str(), ports["tour/Bus"][0].kind.as_str()), (0.5, "3", "bus"));
+    shot(&mut h, "tour-display");
+}
+#[test]
+fn model_masks_settings_and_explorer() {
+    let mut h = start();
+    console(&mut h, TOUR);
+    h.run_steps(3);
+    let d = spot(&h, "Drive", None);
+    click_at(&mut h, d, 2);
+    shot(&mut h, "mask-dialog");
+    let f = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Resistance");
+    f.focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Text("5".into()));
+    h.run_steps(2);
+    click(&mut h, "OK");
+    let drive = root(&h).find("Drive").unwrap();
+    assert_eq!(root(&h).blocks[&drive].mask.as_ref().unwrap().param("r").unwrap().value, "5");
+    console(&mut h, "o = sim('tour', 'StopTime', '0'); v = get_param('tour/Drive', 'r');");
+    assert!(h.state().vars.iter().any(|v| v.name == "v" && v.value == "'5'"), "{}", text(&h));
+    click_at(&mut h, d, 1);
+    chord(&mut h, Modifiers::COMMAND, Key::M);
+    shot(&mut h, "mask-editor");
+    click(&mut h, "Cancel");
+    chord(&mut h, Modifiers::COMMAND, Key::U);
+    // The dialog took the focus; the menu does the same.
+    if h.state().diagrams[0].at.is_empty() {
+        click_at(&mut h, d, 1);
+        chord(&mut h, Modifiers::COMMAND, Key::U);
+    }
+    assert_eq!(h.state().diagrams[0].at, [drive]);
+    click(&mut h, "Model Settings");
+    for t in ["Data Import/Export", "Diagnostics", "Callbacks", "Solver"] {
+        click(&mut h, t);
+    }
+    shot(&mut h, "settings-solver");
+    click(&mut h, "Cancel");
+    click(&mut h, "Model Explorer");
+    shot(&mut h, "explorer");
+    click(&mut h, "Scope");
+    assert!(h.state().diagrams[0].at.is_empty());
+    chord(&mut h, Modifiers::COMMAND, Key::F);
+    h.event(egui::Event::Text("r*2".into()));
+    h.run_steps(3);
+    click(&mut h, "tour/Drive/g");
+    assert_eq!(h.state().diagrams[0].at, [drive]);
+    shot(&mut h, "explorer-find");
+}
+#[test]
+fn model_pause_and_step() {
+    let mut h = start();
+    console(&mut h, "new_system('long'); add_block('built-in/Clock','long/t'); add_block('built-in/Display','long/d'); add_block('built-in/Scope','long/s'); add_line('long',{'t/1','t/1'},{'d/1','s/1'}); set_param('long','Solver','ode4','FixedStep','1e-4','StopTime','1e3'); open_system('long');");
+    let time = |a: &App| f64::from_bits(a.engine.control.time.load(Ordering::Relaxed));
+    // The first step of a new run, then a second one.
+    click(&mut h, "Step Forward");
+    wait(&mut h, "held", |a| a.engine.control.pause.load(Ordering::Relaxed) && time(a) > 0.0);
+    assert!((time(h.state()) - 1e-4).abs() < 1e-12, "{}", time(h.state()));
+    h.run_steps(3);
+    shot(&mut h, "paused");
+    click(&mut h, "Step Forward");
+    wait(&mut h, "second step", |a| time(a) > 1.5e-4);
+    assert!((time(h.state()) - 2e-4).abs() < 1e-12);
+    h.run_steps(2);
+    click(&mut h, "Continue");
+    // Values follow while it runs, and the window answers.
+    wait(&mut h, "progress", |a| a.diagrams[0].displays.get("long/d").is_some_and(|v| v[0] > 0.05));
+    assert!(h.state().busy);
+    h.run_steps(2);
+    click(&mut h, "Pause");
+    wait(&mut h, "pause", |a| a.engine.control.pause.load(Ordering::Relaxed));
+    std::thread::sleep(Duration::from_millis(150));
+    let t = time(h.state());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(time(h.state()), t);
+    // Stopping keeps what has been computed.
+    h.get_all_by_label("Stop").last().unwrap().click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    assert!(h.state().vars.iter().any(|v| v.name == "out"), "{}", text(&h));
+}
+#[test]
+fn model_charts() {
+    let mut h = start();
+    console(&mut h, "new_system('lamp'); add_block('built-in/Constant','lamp/u'); add_block('built-in/Chart','lamp/Light','Chart','input u'); add_block('built-in/Display','lamp/d'); open_system('lamp');");
+    let c = spot(&h, "Light", None);
+    click_at(&mut h, c, 2);
+    let to = h.get_by_label("Chart").rect().center();
+    // Two states, their code, and transitions drawn from edge to edge.
+    click_at(&mut h, to - egui::vec2(170.0, 40.0), 2);
+    click_at(&mut h, to + egui::vec2(120.0, 40.0), 2);
+    let chart = |h: &H| { let r = root(h); r.blocks[&r.find("Light").unwrap()].get("Chart").to_string() };
+    assert_eq!(chart(&h).matches("state ").count(), 2, "{}", chart(&h));
+    click(&mut h, "Data…");
+    let f = h.get_by_label("Chart data");
+    f.focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Text("input u\noutput y = 0".into()));
+    h.run_steps(2);
+    click(&mut h, "OK");
+    assert!(chart(&h).contains("output y = 0"), "{}", chart(&h));
+    let state = |h: &H, n: &str| h.state().diagrams[0].chart_spot(n);
+    for (n, t) in [("State1", "Off\nentry: y = 1;"), ("State2", "On\nentry: y = 2;")] {
+        let p = state(&h, n).center();
+        click_at(&mut h, p, 2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.event(egui::Event::Text(t.into()));
+        h.run_steps(2);
+        click(&mut h, "OK");
+    }
+    let (a, b) = (state(&h, "Off"), state(&h, "On"));
+    drag(&mut h, a.right_center(), b.center());
+    h.event(egui::Event::Text("after(3,sec)".into()));
+    h.run_steps(2);
+    shot(&mut h, "chart-edit");
+    click(&mut h, "OK");
+    assert!(chart(&h).contains("Off -> On after(3,sec)") && chart(&h).contains("-> Off"), "{}", chart(&h));
+    click(&mut h, "Fit");
+    click(&mut h, "Go to the diagram around this one");
+    console(&mut h, "add_line('lamp',{'u/1','Light/1'},{'Light/1','d/1'}); set_param('lamp','StopTime','5');");
+    h.get_all_by_label("Run").last().unwrap().click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert_eq!(h.state().diagrams[0].displays["lamp/d"], [2.0], "{}", h.state().diagrams[0].error);
+    shot(&mut h, "chart-block");
+    let c = spot(&h, "Light", None);
+    click_at(&mut h, c, 2);
+    // The state that is active stands out.
+    assert_eq!(h.state().engine.control.values.lock().unwrap().1["lamp/Light"], ["On"]);
+    shot(&mut h, "chart-active");
+    click(&mut h, "As text");
+    shot(&mut h, "chart-text");
+}
+#[test]
+fn model_scopes_follow_the_run() {
+    let mut h = start();
+    console(&mut h, "new_system('live'); add_block('built-in/Clock','live/t'); add_block('built-in/Scope','live/s'); add_line('live','t/1','s/1'); set_param('live','Solver','ode4','FixedStep','1e-3','StopTime','2e3'); open_system('live');");
+    // An empty window before the run; closed, it can be opened again while the simulation is held.
+    let s = spot(&h, "s", None);
+    click_at(&mut h, s, 2);
+    idle(&mut h);
+    assert_eq!(h.state().figs.len(), 1, "{}", text(&h));
+    console(&mut h, "close all");
+    assert!(h.state().figs.is_empty());
+    click(&mut h, "Step Forward");
+    wait(&mut h, "the first step", |a| a.engine.control.pause.load(Ordering::Relaxed) && a.engine.control.time.load(Ordering::Relaxed) > 0);
+    click_at(&mut h, s, 2);
+    wait(&mut h, "a scope", |a| !a.figs.is_empty());
+    // How far the curve reaches.
+    let last = |a: &App| a.figs.values().flat_map(|f| &f.fig.axes).flat_map(|x| &x.items).filter_map(|i| if let rustlab_core::plot::Kind::Line(l) = &i.kind { l.x.last().copied() } else { None }).fold(0.0, f64::max);
+    let first = last(h.state());
+    // The scope's window lies over the button here.
+    h.get_by_label("Continue").click_accesskit();
+    h.run_steps(2);
+    wait(&mut h, "a longer curve", |a| a.busy && last(a) > first + 1.0);
+    shot(&mut h, "scope-live");
+    h.get_all_by_label("Stop").last().unwrap().click_accesskit();
+    h.run_steps(2);
+    idle(&mut h);
+}
+#[test]
+fn model_links_and_files() {
+    let mut h = start();
+    let dir = std::env::temp_dir().join(format!("rl_links_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.display();
+    console(&mut h, &format!("new_system('parts','Library'); add_block('built-in/SubSystem','parts/Twice'); save_system('parts','{d}/parts.slx'); new_system('uses'); add_block('parts/Twice','uses/tw'); add_block('built-in/Constant','uses/c'); add_line('uses','c/1','tw/1'); save_system('uses','{d}/uses.slx'); close_system('uses'); close_system('parts');"));
+    assert!(h.state().diagrams.is_empty());
+    h.state_mut().open_doc(&dir.join("uses.slx"));
+    idle(&mut h);
+    assert!(!h.state().diagrams.is_empty(), "{}", text(&h));
+    idle(&mut h);
+    assert_eq!(root(&h).blocks.len(), 2, "{}", text(&h));
+    // What comes from the library can be looked at, not changed.
+    let tw = root(&h).find("tw").unwrap();
+    let p = spot(&h, "tw", None);
+    click_at(&mut h, p, 2);
+    assert_eq!(h.state().diagrams[0].at, [tw]);
+    let p = spot(&h, "In1", None);
+    click_at(&mut h, p, 1);
+    let before = root(&h);
+    h.key_press(Key::Delete);
+    h.run_steps(2);
+    assert_eq!(root(&h), before);
+    assert!(h.state().diagrams[0].error.contains("Break the link"), "{}", h.state().diagrams[0].error);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+#[test]
+fn model_example_with_a_chart() {
+    let mut h = start();
+    h.state_mut().open_doc(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/heating.slx"));
+    wait(&mut h, "the model", |a| !a.busy && !a.diagrams.is_empty());
+    h.run_steps(3);
+    h.get_all_by_label("Run").last().unwrap().click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    assert_eq!(h.state().figs.len(), 1);
+    shot(&mut h, "heating");
+    let c = spot(&h, "Controller", None);
+    click_at(&mut h, c, 2);
+    shot(&mut h, "heating-chart");
 }

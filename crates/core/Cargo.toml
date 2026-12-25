@@ -7,12 +7,14 @@ license.workspace = true
 
 [features]
 default = ["png", "images"]
-# PNG export of figures; without this and the next feature the crate has no dependencies.
+# PNG export of figures.
 png = ["dep:resvg"]
 # imread, imwrite and imfinfo. The png, gif and tiff crates, which image itself uses, give access to colour maps and frames.
 images = ["dep:image", "dep:png", "dep:gif", "dep:tiff"]
 
 [dependencies]
+# Reads and writes the compressed parts of .slx files; pure Rust, and resvg uses it too.
+miniz_oxide = "0.9"
 resvg = { version = "0.47", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["bmp", "jpeg"] }
 png = { version = "0.18", optional = true }

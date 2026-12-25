@@ -71,6 +71,9 @@ The second command saves every figure as `out/figure_N.svg`.
 - **Windows of your own**: `uicontrol`, `uifigure` and its components, menus, tabs, grid
   layouts, dialogs, timers, and apps written as `matlab.apps.AppBase` classes; see
   [interface.m](examples/interface.m)
+- **Symbolic math**: `syms`, `solve`, `diff`, `int`, `limit`, `taylor`, `dsolve`, `laplace`,
+  `fourier`, `ztrans`, `simplify`, `factor`, matrices, `vpa`, `latex` and `matlabFunction`; see
+  [symbolic.m](examples/symbolic.m)
 - **Functions in C and C++**: `mex` compiles them with the compiler of your computer; see
   [mex_function.m](examples/mex_function.m)
 
@@ -80,32 +83,38 @@ The second command saves every figure as `out/figure_N.svg`.
 
 RustLab can build and simulate block diagrams in the style of Simulink. **Simulink** on
 the HOME tab, or the same picture at the top right of any tab, starts a new diagram, opens a
-saved one or shows an example. Opening an `.mdl` file, such as
-`examples/bouncing_ball.mdl`, from the file list works too.
+saved one or shows an example. Opening a `.slx` or `.mdl` file, such as
+`examples/heating.slx`, from the file list works too.
 
 - **Editor**: drag blocks from the library or double-click the canvas and type a name;
-  pull lines from port to port, or from a line to branch it; double-click a block for its
-  settings; undo, copy and paste, subsystems, and automatic arrangement
-- **About 70 blocks**: sources, sinks, continuous and discrete systems, PID, maths, logic,
-  lookup tables, limits and friction, switches, Goto/From, MATLAB functions, and
-  subsystems that can be enabled or triggered
-- **Simulation**: variable-step (`ode45`, `ode23`, `ode23s`) and fixed-step (`ode1` to
-  `ode4`) solvers, several sample rates, zero-crossing detection and algebraic loops
+  pull lines from port to port, bend and branch them, name and log signals; notes, colours,
+  rotation, commenting out; undo, copy and paste, subsystems, automatic arrangement, a model
+  explorer, and scopes and displays that follow a running simulation
+- **About 170 blocks**: sources, sinks, continuous and discrete systems, PID, maths, matrices,
+  logic, lookup tables, buses, data types, signal routing, MATLAB functions, S-functions
+  written in the MATLAB language, and subsystems that are enabled, triggered, called or iterated
+- **State charts** with nested states, junctions, conditions and `after`, in an editor of their
+  own that shows the active state
+- **Reuse**: masks, libraries of your own with linked blocks, and model references
+- **Simulation**: variable-step (`ode45`, `ode23`, `ode113`, `ode15s`, `ode23s`, `ode23t`,
+  `ode23tb`), fixed-step (`ode1` to `ode5`, `ode8`, `ode14x`) and discrete solvers, several
+  sample rates, zero-crossing detection and algebraic loops; pause, step and continue
 - **From programs**: `new_system`, `add_block`, `add_line`, `set_param`, `get_param`,
-  `find_system`, `sim`, `linmod`, `open_system`, `save_system` and others, with the
-  usual block and parameter names; see [models.m](examples/models.m)
+  `find_system`, `sim`, `Simulink.SimulationInput`, `linmod`, `trim`, `open_system`,
+  `save_system` and others, with the usual block and parameter names; see
+  [models.m](examples/models.m)
 
 Its limits:
 
-- Models are read and written as text `.mdl` files. The newer `.slx` format is not
-  supported, and blocks RustLab does not know are skipped with a warning.
-- Signals are real vectors: no matrices, buses, complex values or integer types.
-- `ode15s`, `ode23t` and `ode23tb` run as `ode23s`. Files that ask for `ode5`, `ode8` or
-  `ode113` run with `ode4` or `ode45`, with a warning.
-- Scopes show the finished run, not a live picture. Lines are routed automatically and
-  cannot be bent by hand.
-- State machines (Stateflow), physical modelling (Simscape), code generation, masks,
-  libraries of your own, model references, S-functions and the add-on blocksets are missing.
+- `.slx` files are written from public knowledge of the format and have **not** been tried in
+  Simulink itself. Blocks RustLab does not know stay in the model as placeholders, with a
+  warning, and are kept when saving.
+- Stateflow charts in existing files are not read, and Simulink does not see charts made here.
+  Charts have no parallel states.
+- `fixdt` types give a warning, and the block computes with the type of its inputs.
+- Scopes are plain figure windows, without cursors, triggers or measurements.
+- Physical modelling (Simscape), code generation, accelerator and external modes, compiled
+  S-functions, the MATLAB System block, model workspaces and the add-on blocksets are missing.
 
 ## What does not work yet
 

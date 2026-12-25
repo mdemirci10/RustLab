@@ -2,10 +2,20 @@
 use crate::blocks;
 use crate::icons::Icon;
 use crate::panels::{self, skin};
+use crate::wires::{corners_of, distance, facing, fork, path_of, piece, pull, route};
 use crate::ribbon::{big, big_menu, group, look, small, stack};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Modifiers, Painter, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
-use rustlab_core::sim::{self, mdl, Block, Line, Model, System, COMMON, CONFIG, GROUPS, LIBRARY};
+use rustlab_core::sim::{self, mdl, store::extent, Block, Control, Line, Model, Note, PortInfo, System, COMMON, CONFIG, GROUPS, LIBRARY, PRESETS};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
+
+#[path = "chart.rs"]
+mod chart;
+#[path = "forms.rs"]
+mod forms;
+use chart::View;
+use forms::{Form, MaskForm};
 
 /// What the window asks the program to do.
 #[derive(Debug, PartialEq)]
@@ -21,6 +31,36 @@ pub enum Act {
     Save(bool),
     /// Close the window, saving first if `true`.
     Close(bool),
+    /// Run a command.
+    Command(String),
+}
+/// A block offered in the library: a kind, or one with settings of its own.
+pub struct Entry {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub about: &'static str,
+    pub block: Block,
+}
+fn entries() -> &'static [Entry] {
+    static ALL: OnceLock<Vec<Entry>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let own = LIBRARY.iter().map(|s| Entry { name: s.name, group: s.group, about: s.about, block: Block::new(s) });
+        own.chain(PRESETS.iter().map(|p| Entry { name: p.name, group: p.group, about: sim::spec(p.kind).map_or("", |s| s.about), block: p.block() })).collect()
+    })
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Library,
+    Explorer,
+    Nothing,
+}
+/// What is written next to the lines.
+#[derive(Clone, Copy, Default)]
+struct Show {
+    dims: bool,
+    kinds: bool,
+    rates: bool,
+    grid: bool,
 }
 /// One end of a wire being drawn.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -31,7 +71,10 @@ enum End {
 enum Drag {
     None,
     Pan,
-    Move { grab: Pos2, start: Vec<(u32, [f64; 4])>, before: Before },
+    Move { grab: Pos2, start: Vec<(u32, [f64; 4])>, notes: Vec<(usize, [f64; 4])>, bends: Bends, before: Before },
+    /// Pieces of lines pulled sideways: each line, its points and the piece.
+    Piece { lines: Vec<(Line, Vec<Pos2>, usize)>, before: Before },
+    Stretch { note: usize, corner: usize, before: Before },
     Resize { id: u32, corner: usize, before: Before },
     Wire(End),
     Band(Pos2),
@@ -43,16 +86,12 @@ enum Hit {
     Block(u32),
     Name(u32),
     Line(Line),
+    Note(usize),
+    NoteCorner(usize, usize),
     Nothing,
 }
 type Before = Box<(System, Vec<(String, String)>)>;
-struct Form {
-    id: u32,
-    name: String,
-    values: Vec<String>,
-    note: String,
-}
-
+type Bends = Vec<((u32, usize), Vec<[f64; 2]>)>;
 pub struct Diagram {
     pub model: Model,
     /// Name under which the interpreter holds the model.
@@ -76,11 +115,28 @@ pub struct Diagram {
     drag: Drag,
     undo: Vec<Before>,
     redo: Vec<Before>,
-    library: bool,
+    side: Side,
+    show: Show,
     search: String,
-    placing: Option<&'static str>,
+    find: String,
+    find_now: bool,
+    placing: Option<&'static Entry>,
     form: Option<Form>,
+    mask_form: Option<MaskForm>,
     settings: Option<Vec<String>>,
+    page: usize,
+    /// The chart being shown instead of the diagram.
+    chart: Option<View>,
+    /// Chosen notes and areas.
+    noted: BTreeSet<usize>,
+    /// Text of a note being typed.
+    write: Option<(usize, String, bool)>,
+    /// Name of a signal being typed.
+    label: Option<((u32, usize), String, bool)>,
+    /// Lets this window follow and steer a running simulation.
+    pub control: Arc<Control>,
+    /// Why the last change was not made.
+    refused: Option<String>,
     rename: Option<(u32, String, bool)>,
     /// Quick insert: where, and the text typed.
     quick: Option<(Pos2, String, bool)>,
@@ -99,124 +155,6 @@ fn rect(p: [f64; 4]) -> Rect {
 fn snap(v: f64) -> f64 {
     (v / GRID).round() * GRID
 }
-/// Which way a line leaves a port on the edge of its block.
-fn facing(b: &Block, p: Pos2) -> Vec2 {
-    let r = rect(b.pos);
-    let d = [(p.x - r.min.x, vec2(-1.0, 0.0)), (r.max.x - p.x, vec2(1.0, 0.0)), (p.y - r.min.y, vec2(0.0, -1.0)), (r.max.y - p.y, vec2(0.0, 1.0))];
-    d.into_iter().min_by(|a, b| a.0.abs().total_cmp(&b.0.abs())).unwrap().1
-}
-/// Corners of a line made of level and upright pieces.
-fn route(a: Pos2, da: Vec2, b: Pos2, db: Vec2, below: f32, shift: f32) -> Vec<Pos2> {
-    const S: f32 = 14.0;
-    let (a1, b1) = (a + da * S, b + db * S);
-    let mut v = vec![a];
-    let level = |d: Vec2| d.y == 0.0;
-    if level(da) && level(db) {
-        let ahead = (b1.x - a1.x) * da.x;
-        if da.x == -db.x && ahead >= -S {
-            if (a.y - b.y).abs() > 0.5 {
-                let (lo, hi) = (a.x.min(b.x) + 5.0, a.x.max(b.x) - 5.0);
-                let x = ((a.x + b.x) / 2.0 + shift).clamp(lo.min(hi), hi.max(lo));
-                v.extend([pos2(x, a.y), pos2(x, b.y)]);
-            }
-        } else if da.x == db.x {
-            // Both ports on the same side: go around whichever sticks out.
-            let x = if da.x > 0.0 { a1.x.max(b1.x) } else { a1.x.min(b1.x) } + shift;
-            v.extend([pos2(x, a.y), pos2(x, b.y)]);
-        } else {
-            v.extend([a1, pos2(a1.x, below), pos2(b1.x, below), b1]);
-        }
-    } else if level(da) {
-        // Into the top or bottom of a block.
-        if (b.x - a.x) * da.x > 4.0 && (a.y - b.y) * db.y > 4.0 {
-            v.push(pos2(b.x, a.y));
-        } else {
-            let y = if db.y > 0.0 { below.max(b1.y) } else { b1.y.min(a.y - S) };
-            v.extend([a1, pos2(a1.x, y), pos2(b.x, y)]);
-        }
-    } else if level(db) {
-        if (a.x - b.x) * db.x > 4.0 && (b.y - a.y) * da.y > 4.0 {
-            v.push(pos2(a.x, b.y));
-        } else {
-            v.extend([a1, pos2(b1.x, a1.y), b1]);
-        }
-    } else {
-        let y = if da.y > 0.0 { a1.y.max(b1.y) } else { a1.y.min(b1.y) };
-        v.extend([pos2(a.x, y), pos2(b.x, y)]);
-    }
-    v.push(b);
-    v.dedup();
-    v
-}
-/// Where two lines that start together part.
-fn fork(a: &[Pos2], b: &[Pos2]) -> Option<Pos2> {
-    let mut at = *a.first()?;
-    if b.first() != Some(&at) {
-        return None;
-    }
-    let (mut i, mut j) = (1, 1);
-    while i < a.len() && j < b.len() {
-        let (u, v) = (a[i] - at, b[j] - at);
-        if u.length() < 0.1 {
-            i += 1;
-        } else if v.length() < 0.1 {
-            j += 1;
-        } else if u.normalized().dot(v.normalized()) < 0.999 {
-            return (at != a[0]).then_some(at);
-        } else {
-            at += u.normalized() * u.length().min(v.length());
-        }
-    }
-    (at != a[0] && (i < a.len() || j < b.len())).then_some(at)
-}
-fn distance(p: Pos2, v: &[Pos2]) -> f32 {
-    v.windows(2)
-        .map(|w| {
-            let d = w[1] - w[0];
-            let t = if d.length_sq() > 0.0 { ((p - w[0]).dot(d) / d.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
-            (w[0] + d * t).distance(p)
-        })
-        .fold(f32::INFINITY, f32::min)
-}
-fn path_of(s: &System, l: &Line) -> Option<Vec<Pos2>> {
-    let (f, t) = (s.blocks.get(&l.from.0)?, s.blocks.get(&l.to.0)?);
-    let (a, b) = (p2(f.out_at(l.from.1)), p2(t.in_at(l.to.1)));
-    let (rf, rt) = (rect(f.pos), rect(t.pos));
-    // Return lines pass under both blocks, each input a little lower.
-    let lane = 7.0 * l.to.1 as f32;
-    let mut below = rf.max.y.max(rt.max.y) + 32.0 + lane;
-    let n = t.ports().0 as f32;
-    let shift = (l.to.1 as f32 - (n - 1.0) / 2.0) * if a.y > b.y { 7.0 } else { -7.0 };
-    let (da, db) = (facing(f, a), facing(t, b));
-    let first = route(a, da, b, db, below, shift);
-    // Blocks in the way, other than the two being connected.
-    let hits = |v: &[Pos2]| -> Option<Rect> {
-        let others = s.blocks.iter().filter(|b| *b.0 != l.from.0 && *b.0 != l.to.0).map(|b| rect(b.1.pos));
-        others.filter(|r| v.windows(2).any(|w| Rect::from_two_pos(w[0], w[1]).intersects(r.expand(4.0)))).reduce(|a, b| a.union(b))
-    };
-    let mut v = first.clone();
-    let mut above = a.y.min(b.y);
-    for i in 0..10 {
-        let Some(r) = hits(&v) else { return Some(v) };
-        // Go under what is in the way, or over it when that fails.
-        let y = if i < 5 {
-            below = below.max(r.max.y + 24.0 + lane);
-            below
-        } else {
-            above = above.min(r.min.y - 14.0 - lane);
-            above
-        };
-        let below = y;
-        v = if da.y == 0.0 && db == -da && (b.x - a.x) * da.x > 40.0 {
-            let (x, y) = (a.x + da.x * (14.0 + lane), b.x + db.x * (14.0 + lane));
-            vec![a, pos2(x, a.y), pos2(x, below), pos2(y, below), pos2(y, b.y), b]
-        } else {
-            route(a, da, b, db, below, shift)
-        };
-    }
-    Some(first)
-}
-
 impl Diagram {
     pub fn new(model: Model, uid: u64) -> Self {
         Diagram {
@@ -238,11 +176,22 @@ impl Diagram {
             drag: Drag::None,
             undo: vec![],
             redo: vec![],
-            library: true,
+            side: Side::Library,
+            show: Show::default(),
             search: String::new(),
+            find: String::new(),
+            find_now: false,
             placing: None,
             form: None,
+            mask_form: None,
             settings: None,
+            page: 0,
+            chart: None,
+            noted: BTreeSet::new(),
+            write: None,
+            label: None,
+            control: Default::default(),
+            refused: None,
             rename: None,
             quick: None,
             ask: false,
@@ -298,6 +247,9 @@ impl Diagram {
         self.enter();
     }
     fn enter(&mut self) {
+        self.chart = None;
+        self.noted.clear();
+        (self.write, self.label) = (None, None);
         self.picked.clear();
         self.wire = None;
         self.drag = Drag::None;
@@ -313,8 +265,18 @@ impl Diagram {
         self.picked.retain(|i| keep.contains(i));
         self.wire = w;
         self.drag = Drag::None;
+        self.noted.clear();
+        (self.write, self.label) = (None, None);
         if self.form.as_ref().is_some_and(|f| !keep.contains(&f.id)) {
             self.form = None;
+        }
+        if self.mask_form.as_ref().is_some_and(|f| !keep.contains(&f.id)) {
+            self.mask_form = None;
+        }
+        let text = self.chart.as_ref().and_then(|c| self.sys().blocks.get(&c.id)).filter(|b| b.kind == "Chart").map(|b| b.get("Chart").to_string());
+        match (&mut self.chart, text) {
+            (Some(c), Some(t)) => c.take(&t),
+            (c, _) => *c = None,
         }
         if self.rename.as_ref().is_some_and(|f| !keep.contains(&f.0)) {
             self.rename = None;
@@ -330,6 +292,13 @@ impl Diagram {
         if (&before.0, &before.1) == (&self.model.root, &self.model.config) {
             return;
         }
+        if let (Some(e), true) = (self.locked(), before.0 != self.model.root) {
+            self.model.root = before.0;
+            self.settle();
+            self.error = e.clone();
+            self.refused = Some(e);
+            return;
+        }
         self.undo.push(before);
         if self.undo.len() > 200 {
             self.undo.remove(0);
@@ -337,6 +306,18 @@ impl Diagram {
         self.redo.clear();
         self.model.dirty = true;
         self.acts.push(Act::Send);
+    }
+    /// The library block that the open diagram belongs to; its copy here is not to be changed.
+    fn locked(&self) -> Option<String> {
+        let mut s = &self.model.root;
+        for i in &self.at {
+            let b = s.blocks.get(i)?;
+            if let Some(l) = &b.link {
+                return Some(format!("'{}' comes from the library ({l}). Break the link to change it.", b.name));
+            }
+            s = b.sub.as_ref()?;
+        }
+        None
     }
     /// Change the open diagram as one step that can be undone.
     fn change<T>(&mut self, f: impl FnOnce(&mut System) -> T) -> T {
@@ -357,17 +338,33 @@ impl Diagram {
         }
     }
     fn delete(&mut self) {
-        let (ids, w) = (std::mem::take(&mut self.picked), self.wire.take());
+        let (ids, w, notes) = (std::mem::take(&mut self.picked), self.wire.take(), std::mem::take(&mut self.noted));
         self.change(|s| {
             ids.iter().for_each(|i| s.remove(*i));
             s.lines.retain(|l| Some(*l) != w);
+            let mut i = 0;
+            s.notes.retain(|_| {
+                i += 1;
+                !notes.contains(&(i - 1))
+            });
+            s.clean();
         });
     }
-    pub fn insert(&mut self, kind: &str, at: Pos2) -> u32 {
-        let mut b = Block::new(sim::spec(kind).expect("library block"));
-        let (w, h) = (b.pos[2], b.pos[3]);
+    /// Add a block; let go over a line, it goes into the line.
+    pub fn insert(&mut self, b: &Block, at: Pos2) -> u32 {
+        let mut b = b.clone();
+        let (w, h) = (b.pos[2] - b.pos[0], b.pos[3] - b.pos[1]);
         b.move_to(snap(at.x as f64 - w / 2.0), snap(at.y as f64 - h / 2.0));
-        let id = self.change(|s| s.add(b));
+        let (i, o) = b.ports();
+        let into = if let (Hit::Line(l), true) = (self.hit(at), i > 0 && o > 0) { Some(l) } else { None };
+        let id = self.change(|s| {
+            let id = s.add(b);
+            if let Some(l) = into {
+                let _ = s.connect(Line { from: l.from, to: (id, 0) });
+                let _ = s.connect(Line { from: (id, 0), to: l.to });
+            }
+            id
+        });
         self.picked = [id].into();
         self.wire = None;
         id
@@ -381,13 +378,16 @@ impl Diagram {
     }
     /// The chosen blocks and the lines between them, as text for the clipboard.
     fn copy(&self) -> Option<String> {
-        if self.picked.is_empty() {
+        if self.picked.is_empty() && self.noted.is_empty() {
             return None;
         }
         let s = self.sys();
         let mut m = Model::new("clipboard");
         m.root.blocks = s.blocks.iter().filter(|b| self.picked.contains(b.0)).map(|(i, b)| (*i, b.clone())).collect();
         m.root.lines = s.lines.iter().filter(|l| self.picked.contains(&l.from.0) && self.picked.contains(&l.to.0)).copied().collect();
+        (m.root.signals, m.root.routes) = (s.signals.clone(), s.routes.clone());
+        m.root.notes = self.noted.iter().filter_map(|i| s.notes.get(*i)).cloned().collect();
+        m.root.clean();
         Some(mdl::write(&m))
     }
     fn paste(&mut self, text: &str) {
@@ -408,7 +408,20 @@ impl Diagram {
                 ids.insert(*i, s.add(b));
             }
             for l in &m.root.lines {
-                let _ = s.connect(Line { from: (ids[&l.from.0], l.from.1), to: (ids[&l.to.0], l.to.1) });
+                let to = (ids[&l.to.0], l.to.1);
+                let _ = s.connect(Line { from: (ids[&l.from.0], l.from.1), to });
+                if let Some(r) = m.root.routes.get(&l.to) {
+                    s.routes.insert(to, r.iter().map(|q| [q[0] + d, q[1] + d]).collect());
+                }
+            }
+            for ((b, i), g) in &m.root.signals {
+                if let Some(b) = ids.get(b) {
+                    s.signals.insert((*b, *i), g.clone());
+                }
+            }
+            s.clean();
+            for n in &m.root.notes {
+                s.notes.push(Note { pos: [n.pos[0] + d + 10.0, n.pos[1] + d + 10.0, n.pos[2] + d + 10.0, n.pos[3] + d + 10.0], ..n.clone() });
             }
             ids
         });
@@ -419,6 +432,47 @@ impl Diagram {
         let ids = self.picked.clone();
         self.change(|s| ids.iter().filter_map(|i| s.blocks.get_mut(i).map(|b| b.flip = !b.flip)).count());
     }
+    /// A quarter turn to the right about the middle of each block.
+    fn rotate(&mut self) {
+        let ids = self.picked.clone();
+        self.change(|s| {
+            for i in &ids {
+                if let Some(b) = s.blocks.get_mut(i) {
+                    b.rot = (b.rot + 1) % 4;
+                    let (cx, cy, w, h) = ((b.pos[0] + b.pos[2]) / 2.0, (b.pos[1] + b.pos[3]) / 2.0, b.pos[2] - b.pos[0], b.pos[3] - b.pos[1]);
+                    b.pos = [cx - h / 2.0, cy - w / 2.0, cx + h / 2.0, cy + w / 2.0];
+                }
+            }
+            // Corners laid for other sides of the block make no sense any more.
+            let own: Vec<(u32, usize)> = s.lines.iter().filter(|l| ids.contains(&l.from.0) || ids.contains(&l.to.0)).map(|l| l.to).collect();
+            own.iter().for_each(|k| { s.routes.remove(k); });
+        });
+    }
+    /// Leave blocks out of the simulation, or pass their input through; again to undo.
+    fn comment(&mut self, how: &str) {
+        let ids = self.picked.clone();
+        let on = ids.iter().filter_map(|i| self.sys().blocks.get(i)).any(|b| b.get("Commented") != how);
+        self.change(|s| ids.iter().filter_map(|i| s.blocks.get_mut(i).map(|b| b.set("Commented", if on { how } else { "off" }))).count());
+    }
+    /// Give the chosen blocks a setting.
+    fn set_all(&mut self, n: &str, v: &str) {
+        let ids = self.picked.clone();
+        self.change(|s| ids.iter().filter_map(|i| s.blocks.get_mut(i).map(|b| b.set(n, v))).count());
+    }
+    fn add_note(&mut self, text: &str, pos: [f64; 4], area: bool) {
+        let i = self.sys().notes.len();
+        self.change(|s| s.notes.push(Note { text: text.into(), pos, area }));
+        if i < self.sys().notes.len() {
+            self.picked.clear();
+            self.noted = [i].into();
+        }
+    }
+    /// An area around the chosen blocks, or in the middle of the view.
+    fn add_area(&mut self) {
+        let r = self.picked.iter().filter_map(|i| self.sys().blocks.get(i)).map(|b| rect(b.pos)).reduce(|a, b| a.union(b));
+        let r = r.map_or_else(|| Rect::from_center_size(self.to_model(self.canvas.center()), vec2(200.0, 120.0)), |r| Rect::from_min_max(r.min - vec2(25.0, 35.0), r.max + vec2(25.0, 30.0)));
+        self.add_note("Area", [r.min.x, r.min.y, r.max.x, r.max.y].map(|v| snap(v as f64)), true);
+    }
     fn subsystem(&mut self) {
         let ids: Vec<u32> = self.picked.iter().copied().collect();
         if let Some(i) = self.change(|s| s.group(&ids)) {
@@ -427,35 +481,64 @@ impl Diagram {
         }
     }
     fn nudge(&mut self, d: Vec2) {
-        let ids = self.picked.clone();
+        let (ids, notes) = (self.picked.clone(), self.noted.clone());
         self.change(|s| {
             for i in &ids {
                 if let Some(b) = s.blocks.get_mut(i) {
                     b.move_to(b.pos[0] + d.x as f64, b.pos[1] + d.y as f64);
                 }
             }
+            for l in s.lines.iter().filter(|l| ids.contains(&l.from.0) && ids.contains(&l.to.0)) {
+                s.routes.get_mut(&l.to).into_iter().flatten().for_each(|q| *q = [q[0] + d.x as f64, q[1] + d.y as f64]);
+            }
+            for n in s.notes.iter_mut().enumerate().filter(|n| notes.contains(&n.0)) {
+                let p = &mut n.1.pos;
+                *p = [p[0] + d.x as f64, p[1] + d.y as f64, p[2] + d.x as f64, p[3] + d.y as f64];
+            }
         });
     }
     /// Do what a double click on a block means.
     fn open(&mut self, id: u32, busy: bool) {
         let Some(b) = self.sys().blocks.get(&id) else { return };
-        match b.kind.as_str() {
-            "SubSystem" => {
-                self.at.push(id);
-                self.enter();
+        let code = b.get("OpenFcn").trim().to_string();
+        if !code.is_empty() {
+            if !busy {
+                self.acts.push(Act::Command(code));
             }
+            return;
+        }
+        match b.kind.as_str() {
+            "SubSystem" if b.mask.as_ref().is_none_or(|m| m.params.is_empty()) => self.look_inside(id),
+            "Chart" => self.look_inside(id),
             "Scope" | "XYGraph" => {
+                let p = block_path(&self.path(), b);
                 if !busy {
-                    self.acts.push(Act::Scope(block_path(&self.path(), b)));
+                    self.acts.push(Act::Scope(p));
+                } else if self.running {
+                    self.control.wanted.lock().unwrap().push(p);
                 }
             }
-            _ => self.parameters(id),
+            "ModelReference" if !b.get("ModelName").is_empty() => {
+                if !busy {
+                    let n = b.get("ModelName").replace('\'', "''");
+                    self.acts.push(Act::Command(format!("open_system('{n}')")));
+                }
+            }
+            "ManualSwitch" => {
+                let to = if b.get("sw") == "0" { "1" } else { "0" };
+                self.change(|s| s.blocks.get_mut(&id).map(|b| b.set("sw", to)));
+            }
+            _ => self.parameters(id, false),
         }
     }
-    fn parameters(&mut self, id: u32) {
+    fn look_inside(&mut self, id: u32) {
         let Some(b) = self.sys().blocks.get(&id) else { return };
-        let values = sim::spec(&b.kind).map_or(vec![], |s| s.params.iter().map(|p| b.get(p.name).to_string()).collect());
-        self.form = Some(Form { id, name: b.name.clone(), values, note: String::new() });
+        if b.kind == "Chart" {
+            self.chart = Some(View::new(id, b.get("Chart")));
+        } else if b.sub.is_some() {
+            self.at.push(id);
+            self.enter();
+        }
     }
     fn set_name(&mut self, id: u32, name: &str) -> bool {
         let n = name.trim();
@@ -475,6 +558,11 @@ impl Diagram {
     pub fn ui(&mut self, ui: &mut Ui, busy: bool) -> Vec<Act> {
         let s = skin(ui.visuals().dark_mode);
         let uid = self.uid;
+        if self.running {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+            let v = self.control.values.lock().unwrap();
+            self.displays.extend(v.0.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
         egui::Panel::top(egui::Id::unique(("model_top", uid))).frame(egui::Frame::NONE).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             self.ribbon(ui, busy);
@@ -491,17 +579,32 @@ impl Diagram {
                 });
             }
             ui.horizontal(|ui| {
-                ui.weak(if self.running { "Running…" } else if busy { "Waiting for the command window…" } else { "Ready" });
+                ui.weak(if self.paused() { "Paused" } else if self.running { "Running…" } else if busy { "Waiting for the command window…" } else { "Ready" });
+                if self.running {
+                    ui.weak(format!("T = {}", blocks::number(f64::from_bits(self.control.time.load(Relaxed)))));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.weak(self.model.get("Solver").unwrap_or("").to_string());
                     ui.weak(format!("{:.0}%", self.zoom * 100.0));
                 });
             });
         });
-        if self.library {
-            egui::Panel::left(egui::Id::unique(("model_library", uid))).frame(panels::frame(ui)).default_size(210.0).size_range(130.0..=420.0).show(ui, |ui| self.library_ui(ui));
+        if self.side != Side::Nothing {
+            egui::Panel::left(egui::Id::unique(("model_library", uid))).frame(panels::frame(ui)).default_size(210.0).size_range(130.0..=420.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if panels::title(ui, if self.side == Side::Library { "Library Browser" } else { "Model Explorer" }, "", true) {
+                    self.side = Side::Nothing;
+                } else if self.side == Side::Library {
+                    self.library_ui(ui);
+                } else {
+                    self.explorer(ui);
+                }
+            });
         }
-        egui::CentralPanel::default().frame(panels::frame(ui)).show(ui, |ui| self.canvas_ui(ui, busy));
+        egui::CentralPanel::default().frame(panels::frame(ui)).show(ui, |ui| match self.chart.take() {
+            Some(c) => self.chart_ui(ui, c, busy),
+            None => self.canvas_ui(ui, busy),
+        });
         self.dialogs(ui);
         self.place(ui);
         if ui.input(|i| i.viewport().close_requested()) {
@@ -513,6 +616,33 @@ impl Diagram {
             }
         }
         std::mem::take(&mut self.acts)
+    }
+    fn paused(&self) -> bool {
+        self.running && self.control.running.load(Relaxed) && self.control.pause.load(Relaxed)
+    }
+    /// Take one step: of the simulation that is held, or the first one of a new one.
+    fn forward(&mut self) {
+        self.control.steps.fetch_add(1, Relaxed);
+        if !self.running {
+            self.acts.push(Act::Run);
+        }
+    }
+    fn chart_ui(&mut self, ui: &mut Ui, mut c: View, busy: bool) {
+        let Some(b) = self.sys().blocks.get(&c.id) else { return };
+        let path = block_path(&self.path(), b);
+        let active = self.control.values.lock().unwrap().1.get(&path).cloned().unwrap_or_default();
+        self.keys(ui, None, busy);
+        let new = c.ui(ui, &active);
+        let id = c.id;
+        self.chart = Some(c);
+        if let Some(t) = new {
+            self.change(|s| {
+                if let Some(b) = s.blocks.get_mut(&id) {
+                    b.set("Chart", &t);
+                }
+                s.tidy();
+            });
+        }
     }
     /// Ask before losing changes, or close at once.
     #[cfg(test)]
@@ -558,7 +688,10 @@ impl Diagram {
         });
         group(ui, "LIBRARY", |ui| {
             if big(ui, Icon::Library, "Library|Browser", true, "Show or hide the blocks that can be added") {
-                self.library = !self.library;
+                self.side = if self.side == Side::Library { Side::Nothing } else { Side::Library };
+            }
+            if big(ui, Icon::Table, "Model|Explorer", true, "Every diagram and block of the model (Ctrl+F to find one)") {
+                self.side = if self.side == Side::Explorer { Side::Nothing } else { Side::Explorer };
             }
         });
         let any = !self.picked.is_empty();
@@ -585,9 +718,31 @@ impl Diagram {
             });
         });
         group(ui, "PREPARE", |ui| {
-            if big(ui, Icon::Settings, "Model|Settings", true, "Solver, step size and tolerances") {
-                self.settings = Some(CONFIG.iter().map(|p| self.model.get(p.name).unwrap_or("").to_string()).collect());
+            if big(ui, Icon::Settings, "Model|Settings", true, "Solver, step size, tolerances, data and callbacks (Ctrl+E)") {
+                self.configure();
             }
+            big_menu(ui, Icon::Page, "Notes", "Text and areas on the canvas", |ui| {
+                if ui.button("Add text").clicked() {
+                    let c = self.free_spot();
+                    let (w, h) = extent("Text");
+                    self.add_note("Text", [c.x as f64, c.y as f64, c.x as f64 + w, c.y as f64 + h], false);
+                    self.write = self.noted.first().map(|i| (*i, "Text".into(), true));
+                }
+                if ui.button("Add area").clicked() {
+                    self.add_area();
+                }
+            });
+            big_menu(ui, Icon::Layout, "Display", "What is written next to the lines", |ui| {
+                let before = (self.show.dims, self.show.kinds, self.show.rates);
+                ui.checkbox(&mut self.show.dims, "Signal dimensions");
+                ui.checkbox(&mut self.show.kinds, "Port data types");
+                ui.checkbox(&mut self.show.rates, "Sample times and their colours");
+                ui.checkbox(&mut self.show.grid, "Grid");
+                // Known once the model has been built.
+                if before != (self.show.dims, self.show.kinds, self.show.rates) && !busy {
+                    self.compile();
+                }
+            });
         });
         group(ui, "SIMULATE", |ui| {
             ui.vertical(|ui| {
@@ -607,8 +762,19 @@ impl Diagram {
                 }
             });
             ui.add_space(6.0);
-            if big(ui, Icon::Run, "Run", !busy, "Run the simulation (Ctrl+T)") {
+            if self.paused() {
+                if big(ui, Icon::Run, "Continue", true, "Go on with the simulation (Ctrl+T)") {
+                    self.control.pause.store(false, Relaxed);
+                }
+            } else if self.running && self.control.running.load(Relaxed) {
+                if big(ui, Icon::RunSection, "Pause", true, "Hold the simulation (Ctrl+T)") {
+                    self.control.pause.store(true, Relaxed);
+                }
+            } else if big(ui, Icon::Run, "Run", !busy, "Run the simulation (Ctrl+T)") {
                 self.acts.push(Act::Run);
+            }
+            if big(ui, Icon::Forward, "Step|Forward", self.paused() || !busy, "Go one step further and hold") {
+                self.forward();
             }
             if big(ui, Icon::Stop, "Stop", self.running, "Stop the simulation") {
                 self.acts.push(Act::Stop);
@@ -622,6 +788,14 @@ impl Diagram {
             }
         });
     }
+    fn configure(&mut self) {
+        self.settings = Some(CONFIG.iter().map(|p| self.model.get(p.name).unwrap_or("").to_string()).collect());
+    }
+    /// Build the model without running it, to see its errors and what its lines carry.
+    fn compile(&mut self) {
+        self.error.clear();
+        self.acts.push(Act::Command(format!("set_param('{}', 'SimulationCommand', 'update')", self.model.name)));
+    }
     /// Names of the diagrams around this one; each can be clicked.
     fn trail(&mut self, ui: &mut Ui) {
         let l = look(ui);
@@ -631,8 +805,8 @@ impl Diagram {
             ui.painter().hline(r.x_range().expand(6.0), r.min.y - 3.0, Stroke::new(1.0, l.line));
             ui.horizontal(|ui| {
                 ui.set_min_width(ui.available_width());
-                if small(ui, Icon::Up, "", !self.at.is_empty(), "Go to the diagram around this one") {
-                    go = Some(self.at.len() - 1);
+                if small(ui, Icon::Up, "", !self.at.is_empty() || self.chart.is_some(), "Go to the diagram around this one") {
+                    go = Some(if self.chart.is_some() { self.at.len() } else { self.at.len() - 1 });
                 }
                 let mut s = &self.model.root;
                 let mut names = vec![self.model.name.clone()];
@@ -640,6 +814,9 @@ impl Diagram {
                     let Some(b) = s.blocks.get(i) else { break };
                     names.push(b.name.clone());
                     s = b.sub.as_ref().unwrap_or(s);
+                }
+                if let Some(b) = self.chart.as_ref().and_then(|c| s.blocks.get(&c.id)) {
+                    names.push(b.name.clone());
                 }
                 for (i, n) in names.iter().enumerate() {
                     if i > 0 {
@@ -653,7 +830,11 @@ impl Diagram {
                 }
             });
         });
-        if let Some(n) = go.filter(|n| *n < self.at.len()) {
+        if go == Some(self.at.len()) {
+            if let Some(c) = self.chart.take() {
+                self.picked = [c.id].into();
+            }
+        } else if let Some(n) = go.filter(|n| *n < self.at.len()) {
             let from = self.at[n];
             self.at.truncate(n);
             self.enter();
@@ -662,10 +843,6 @@ impl Diagram {
     }
 
     fn library_ui(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        if panels::title(ui, "Library Browser", "", true) {
-            self.library = false;
-        }
         egui::Frame::NONE.inner_margin(6).show(ui, |ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search blocks").desired_width(f32::INFINITY));
             r.accessible_name("Search blocks");
@@ -684,15 +861,15 @@ impl Diagram {
             for (i, g) in GROUPS.iter().enumerate() {
                 egui::CollapsingHeader::new(*g).default_open(i == 0).show_unindented(ui, |ui| {
                     if i == 0 {
-                        COMMON.iter().filter_map(|k| sim::spec(k)).for_each(|s| self.entry(ui, s));
+                        COMMON.iter().filter_map(|k| entries().iter().find(|e| e.block.kind == *k)).for_each(|s| self.entry(ui, s));
                     } else {
-                        LIBRARY.iter().filter(|s| s.group == *g).for_each(|s| self.entry(ui, s));
+                        entries().iter().filter(|s| s.group == *g).for_each(|s| self.entry(ui, s));
                     }
                 });
             }
         });
     }
-    fn entry(&mut self, ui: &mut Ui, s: &'static sim::Spec) {
+    fn entry(&mut self, ui: &mut Ui, s: &'static Entry) {
         let k = skin(ui.visuals().dark_mode);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click_and_drag());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s.name));
@@ -702,38 +879,37 @@ impl Diagram {
         if resp.hovered() || resp.has_focus() {
             ui.painter().rect_filled(r, 0.0, k.hover);
         }
-        let b = Block::new(s);
-        let size = vec2(s.size.0 as f32, s.size.1 as f32);
+        let size = rect(s.block.pos).size();
         let z = (44.0 / size.x).min(28.0 / size.y).min(1.0);
-        blocks::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 32.0, r.center().y), size * z), &b, z, k.text, k.paper, None);
+        blocks::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 32.0, r.center().y), size * z), &s.block, z, k.text, k.paper, None);
         let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
         p.text(pos2(r.min.x + 64.0, r.center().y), Align2::LEFT_CENTER, s.name, FontId::proportional(12.5), k.text);
         if resp.drag_started() {
-            self.placing = Some(s.kind);
+            self.placing = Some(s);
         }
         if resp.double_clicked() || resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             let c = self.free_spot();
-            self.insert(s.kind, c);
+            self.insert(&s.block, c);
         }
         resp.on_hover_text(format!("{}\nDrag it into the diagram, or double-click.", s.about));
     }
     /// Follow a block dragged out of the library, and drop it.
     fn place(&mut self, ui: &mut Ui) {
-        let Some(kind) = self.placing else { return };
+        let Some(e) = self.placing else { return };
         let (at, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
         let over = at.filter(|p| self.canvas.contains(*p));
         if down {
-            if let (Some(p), Some(s)) = (at, sim::spec(kind)) {
+            if let Some(p) = at {
                 let k = skin(ui.visuals().dark_mode);
                 let z = self.zoom;
                 let q = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique(("placing", self.uid))));
-                blocks::draw(&q, Rect::from_center_size(p, vec2(s.size.0 as f32, s.size.1 as f32) * z), &Block::new(s), z, k.accent, k.paper, None);
+                blocks::draw(&q, Rect::from_center_size(p, rect(e.block.pos).size() * z), &e.block, z, k.accent, k.paper, None);
             }
         } else {
             self.placing = None;
             if let Some(p) = over {
                 let p = self.to_model(p);
-                self.insert(kind, p);
+                self.insert(&e.block, p);
             }
         }
     }
@@ -755,6 +931,15 @@ impl Diagram {
             Some((true, i)) => p2(b.out_at(i)),
             Some((false, i)) => p2(b.in_at(i)),
         })
+    }
+    #[cfg(test)]
+    pub fn look_at(&mut self, c: Pos2, zoom: f32) {
+        self.zoom = zoom;
+        self.origin = c.to_vec2() - self.canvas.size() / 2.0 / zoom;
+    }
+    #[cfg(test)]
+    pub fn chart_spot(&self, state: &str) -> Rect {
+        self.chart.as_ref().expect("no chart is open").spot(state)
     }
     fn hit(&self, p: Pos2) -> Hit {
         let s = self.sys();
@@ -790,11 +975,30 @@ impl Diagram {
                 return Hit::Name(*id);
             }
         }
+        for (i, n) in s.notes.iter().enumerate().rev() {
+            if self.noted.len() == 1 && self.noted.contains(&i) && n.area {
+                if let Some(c) = corners(rect(n.pos)).iter().position(|c| c.distance(p) < 6.0 / self.zoom) {
+                    return Hit::NoteCorner(i, c);
+                }
+            }
+            if !n.area && note_rect(n).contains(p) {
+                return Hit::Note(i);
+            }
+        }
         let l = s.lines.iter().filter_map(|l| Some((distance(p, &path_of(s, l)?), l))).filter(|x| x.0 < tol).min_by(|a, b| a.0.total_cmp(&b.0));
-        l.map_or(Hit::Nothing, |l| Hit::Line(*l.1))
+        if let Some(l) = l {
+            return Hit::Line(*l.1);
+        }
+        // An area is taken by its border or its title; inside it other things can be chosen.
+        let on = |n: &Note| {
+            let r = rect(n.pos);
+            r.expand(tol / 2.0).contains(p) && (!r.shrink(tol).contains(p) || Rect::from_min_size(r.min, vec2(extent(&n.text).0 as f32 + 8.0, 18.0)).contains(p))
+        };
+        s.notes.iter().rposition(|n| n.area && on(n)).map_or(Hit::Nothing, Hit::Note)
     }
     fn fit_view(&mut self) {
-        let all = self.sys().blocks.values().map(|b| rect(b.pos)).reduce(|a, b| a.union(b));
+        let s = self.sys();
+        let all = s.blocks.values().map(|b| rect(b.pos)).chain(s.notes.iter().map(note_rect)).chain(s.routes.values().flatten().map(|q| Rect::from_min_size(p2((q[0], q[1])), Vec2::ZERO))).reduce(|a, b| a.union(b));
         let Some(r) = all else {
             (self.zoom, self.origin) = (1.0, Vec2::ZERO);
             return;
@@ -812,13 +1016,14 @@ impl Diagram {
             self.fit_view();
         }
         self.pointer(ui, &resp, busy);
-        self.keys(ui, &resp, busy);
+        self.keys(ui, Some(&resp), busy);
         let id = resp.id;
         if resp.has_focus() {
             ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: true }));
         }
         self.paint(ui, &resp);
         self.name_field(ui);
+        self.text_fields(ui);
         self.quick_insert(ui);
         resp.context_menu(|ui| self.context(ui, busy));
     }
@@ -840,23 +1045,52 @@ impl Diagram {
             resp.request_focus();
         }
         if resp.drag_started_by(PointerButton::Middle) || resp.drag_started_by(PointerButton::Secondary) {
-            self.drag = Drag::Pan;
+            // The right button pulls a branch out of a line.
+            self.drag = match press.map(|p| self.hit(p)) {
+                Some(Hit::Line(l)) if resp.drag_started_by(PointerButton::Secondary) => Drag::Wire(End::Out(l.from.0, l.from.1)),
+                _ => Drag::Pan,
+            };
         } else if let (true, Some(p)) = (resp.drag_started_by(PointerButton::Primary), press) {
             self.begin(p, add);
         }
         if let (true, Some(p)) = (resp.dragged(), now) {
             match &mut self.drag {
                 Drag::Pan => self.origin -= resp.drag_delta() / self.zoom,
-                Drag::Move { grab, start, .. } => {
+                Drag::Move { grab, start, notes, bends, .. } => {
                     let d = p - *grab;
                     // Snap the first block; the others keep their distance to it.
-                    let (dx, dy) = start.first().map_or((0.0, 0.0), |s| (snap(s.1[0] + d.x as f64) - s.1[0], snap(s.1[1] + d.y as f64) - s.1[1]));
-                    let start = start.clone();
+                    let (dx, dy) = start.first().map(|s| s.1).or(notes.first().map(|s| s.1)).map_or((0.0, 0.0), |s| (snap(s[0] + d.x as f64) - s[0], snap(s[1] + d.y as f64) - s[1]));
+                    let (start, notes, bends) = (start.clone(), notes.clone(), bends.clone());
                     let s = self.sys_mut();
                     for (i, q) in start {
                         if let Some(b) = s.blocks.get_mut(&i) {
                             b.move_to(q[0] + dx, q[1] + dy);
                         }
+                    }
+                    for (i, q) in notes {
+                        if let Some(n) = s.notes.get_mut(i) {
+                            n.pos = [q[0] + dx, q[1] + dy, q[2] + dx, q[3] + dy];
+                        }
+                    }
+                    for (k, v) in bends {
+                        s.routes.insert(k, v.iter().map(|q| [q[0] + dx, q[1] + dy]).collect());
+                    }
+                }
+                Drag::Piece { lines, .. } => {
+                    let to = pos2(snap(p.x as f64) as f32, snap(p.y as f64) as f32);
+                    let new: Vec<_> = lines.iter().map(|(l, v, i)| (l.to, corners_of(&pull(v, *i, to)))).collect();
+                    let s = self.sys_mut();
+                    for (k, v) in new {
+                        let c: Vec<[f64; 2]> = v[1..v.len().max(2) - 1].iter().map(|q| [q.x as f64, q.y as f64]).collect();
+                        if c.is_empty() { s.routes.remove(&k) } else { s.routes.insert(k, c) };
+                    }
+                }
+                Drag::Stretch { note, corner, .. } => {
+                    let (i, c) = (*note, *corner);
+                    let (x, y) = (snap(p.x as f64), snap(p.y as f64));
+                    if let Some(n) = self.sys_mut().notes.get_mut(i) {
+                        if c % 2 == 0 { n.pos[0] = x.min(n.pos[2] - 40.0) } else { n.pos[2] = x.max(n.pos[0] + 40.0) }
+                        if c < 2 { n.pos[1] = y.min(n.pos[3] - 30.0) } else { n.pos[3] = y.max(n.pos[1] + 30.0) }
                     }
                 }
                 Drag::Resize { id, corner, .. } => {
@@ -873,7 +1107,7 @@ impl Diagram {
         }
         if resp.drag_stopped() {
             match std::mem::replace(&mut self.drag, Drag::None) {
-                Drag::Move { before, .. } | Drag::Resize { before, .. } => self.changed(before),
+                Drag::Move { before, .. } | Drag::Resize { before, .. } | Drag::Piece { before, .. } | Drag::Stretch { before, .. } => self.changed(before),
                 Drag::Wire(e) => {
                     if let Some(p) = now {
                         self.finish_wire(e, p);
@@ -884,6 +1118,8 @@ impl Diagram {
                         let r = Rect::from_two_pos(a, p);
                         let ids: Vec<u32> = self.sys().blocks.iter().filter(|b| r.intersects(rect(b.1.pos))).map(|b| *b.0).collect();
                         self.picked.extend(ids);
+                        let notes: Vec<usize> = self.sys().notes.iter().enumerate().filter(|n| if n.1.area { r.contains_rect(rect(n.1.pos)) } else { r.intersects(note_rect(n.1)) }).map(|n| n.0).collect();
+                        self.noted.extend(notes);
                     }
                 }
                 _ => {}
@@ -894,7 +1130,11 @@ impl Diagram {
             match self.hit(p) {
                 Hit::Name(i) => self.start_rename(i),
                 Hit::Block(i) | Hit::Corner(i, _) | Hit::Port(End::Out(i, _) | End::In(i, _)) => self.open(i, busy),
-                Hit::Line(_) => {}
+                Hit::Line(l) => {
+                    let t = self.sys().signals.get(&l.from).map_or(String::new(), |g| g.name.clone());
+                    self.label = Some((l.from, t, true));
+                }
+                Hit::Note(i) | Hit::NoteCorner(i, _) => self.write = self.sys().notes.get(i).map(|n| (i, n.text.clone(), true)),
                 Hit::Nothing => self.quick = Some((p, String::new(), true)),
             }
         } else if resp.clicked() || resp.secondary_clicked() {
@@ -911,41 +1151,96 @@ impl Diagram {
                         }
                     } else if !(secondary && self.picked.contains(&i)) {
                         self.picked = [i].into();
+                        self.noted.clear();
+                    }
+                    self.wire = None;
+                }
+                Hit::Note(i) | Hit::NoteCorner(i, _) => {
+                    if add && !secondary {
+                        if !self.noted.remove(&i) {
+                            self.noted.insert(i);
+                        }
+                    } else if !(secondary && self.noted.contains(&i)) {
+                        self.noted = [i].into();
+                        self.picked.clear();
                     }
                     self.wire = None;
                 }
                 Hit::Line(l) => {
+                    self.noted.clear();
                     self.picked.clear();
                     self.wire = Some(l);
                 }
                 Hit::Nothing => {
+                    self.noted.clear();
                     self.picked.clear();
                     self.wire = None;
                 }
             }
         }
     }
+    /// Start moving everything chosen, with what lies in chosen areas.
+    fn lift(&self, p: Pos2, first: Option<u32>) -> Drag {
+        let s = self.sys();
+        let (mut ids, mut notes) = (self.picked.clone(), self.noted.clone());
+        for n in self.noted.iter().filter_map(|i| s.notes.get(*i)).filter(|n| n.area) {
+            let r = rect(n.pos);
+            ids.extend(s.blocks.iter().filter(|b| r.contains_rect(rect(b.1.pos))).map(|b| *b.0));
+            notes.extend(s.notes.iter().enumerate().filter(|q| r.contains_rect(note_rect(q.1))).map(|q| q.0));
+        }
+        let mut start: Vec<_> = ids.iter().filter_map(|i| Some((*i, s.blocks.get(i)?.pos))).collect();
+        start.sort_by_key(|x| Some(x.0) != first);
+        let bends = s.lines.iter().filter(|l| ids.contains(&l.from.0) && ids.contains(&l.to.0)).filter_map(|l| Some((l.to, s.routes.get(&l.to)?.clone()))).collect();
+        Drag::Move { grab: p, start, notes: notes.iter().filter_map(|i| Some((*i, s.notes.get(*i)?.pos))).collect(), bends, before: self.snapshot() }
+    }
     fn begin(&mut self, p: Pos2, add: bool) {
         self.drag = match self.hit(p) {
             Hit::Port(e) => Drag::Wire(e),
-            // Pulling on a line branches it.
-            Hit::Line(l) => Drag::Wire(End::Out(l.from.0, l.from.1)),
+            // With Ctrl a line is branched; without, the piece under the pointer moves.
+            Hit::Line(l) if add => Drag::Wire(End::Out(l.from.0, l.from.1)),
+            Hit::Line(l) => {
+                self.picked.clear();
+                self.noted.clear();
+                self.wire = Some(l);
+                let s = self.sys();
+                let v = path_of(s, &l).unwrap_or_default();
+                let i = piece(&v, p);
+                let same = |w: &[Pos2]| (0..w.len().saturating_sub(1)).find(|j| w[*j] == v[i] && w[j + 1] == v[i + 1]);
+                // Branches that share the piece move with it.
+                let lines = s.lines.iter().filter(|m| m.from == l.from).filter_map(|m| {
+                    let w = path_of(s, m)?;
+                    let j = same(&w)?;
+                    Some((*m, w, j))
+                }).collect();
+                Drag::Piece { lines, before: self.snapshot() }
+            }
+            Hit::NoteCorner(note, corner) => Drag::Stretch { note, corner, before: self.snapshot() },
+            Hit::Note(i) => {
+                if !self.noted.contains(&i) {
+                    if !add {
+                        self.noted.clear();
+                        self.picked.clear();
+                    }
+                    self.noted.insert(i);
+                    self.wire = None;
+                }
+                self.lift(p, None)
+            }
             Hit::Corner(id, corner) => Drag::Resize { id, corner, before: self.snapshot() },
             Hit::Block(i) | Hit::Name(i) => {
                 if !self.picked.contains(&i) {
                     if !add {
+                        self.noted.clear();
                         self.picked.clear();
                     }
                     self.picked.insert(i);
                     self.wire = None;
                 }
-                let s = self.sys();
-                let mut start: Vec<_> = self.picked.iter().filter_map(|i| Some((*i, s.blocks.get(i)?.pos))).collect();
-                start.sort_by_key(|x| x.0 != i);
-                Drag::Move { grab: p, start, before: self.snapshot() }
+                self.lift(p, Some(i))
             }
             Hit::Nothing => {
                 if !add {
+                    self.noted.clear();
                     self.picked.clear();
                     self.wire = None;
                 }
@@ -974,19 +1269,57 @@ impl Diagram {
             });
         }
     }
-    fn keys(&mut self, ui: &mut Ui, resp: &egui::Response, busy: bool) {
+    fn keys(&mut self, ui: &mut Ui, resp: Option<&egui::Response>, busy: bool) {
         let c = Modifiers::COMMAND;
         let n = Modifiers::NONE;
         let hit = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
         // These work wherever the focus is.
-        if hit(c, Key::T) && !busy {
-            self.acts.push(Act::Run);
+        if hit(c, Key::T) {
+            if self.running {
+                self.control.pause.fetch_xor(true, Relaxed);
+            } else if !busy {
+                self.acts.push(Act::Run);
+            }
+        }
+        if hit(c, Key::E) {
+            self.configure();
+        }
+        if hit(c, Key::D) && !busy {
+            self.compile();
+        }
+        if hit(c, Key::F) {
+            (self.side, self.find_now) = (Side::Explorer, true);
         }
         if hit(c, Key::S) {
             self.acts.push(Act::Save(false));
         }
-        if !resp.has_focus() {
+        // The chart has its own keys, but shares the list of changes.
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        if resp.is_none() && !typing {
+            if hit(c | Modifiers::SHIFT, Key::Z) || hit(c, Key::Y) {
+                self.step(false);
+            } else if hit(c, Key::Z) {
+                self.step(true);
+            }
+        }
+        if !resp.is_some_and(|r| r.has_focus()) {
             return;
+        }
+        if hit(c | Modifiers::SHIFT, Key::X) {
+            self.comment("on");
+        }
+        if hit(c | Modifiers::SHIFT, Key::Y) {
+            self.comment("through");
+        }
+        if hit(c, Key::R) {
+            self.rotate();
+        }
+        let one = (self.picked.len() == 1).then(|| *self.picked.first().unwrap());
+        if let (true, Some(i)) = (hit(c, Key::U), one) {
+            self.look_inside(i);
+        }
+        if let (true, Some(i)) = (hit(c, Key::M), one) {
+            self.edit_mask(i);
         }
         if hit(c | Modifiers::SHIFT, Key::Z) || hit(c, Key::Y) {
             self.step(false);
@@ -998,6 +1331,7 @@ impl Diagram {
         }
         if hit(c, Key::A) {
             self.picked = self.sys().blocks.keys().copied().collect();
+            self.noted = (0..self.sys().notes.len()).collect();
         }
         if hit(c, Key::G) && !self.picked.is_empty() {
             self.subsystem();
@@ -1009,19 +1343,20 @@ impl Diagram {
             self.fit = true;
         }
         if hit(n, Key::Escape) {
-            if self.picked.is_empty() && self.wire.is_none() && !self.at.is_empty() {
+            if self.picked.is_empty() && self.wire.is_none() && self.noted.is_empty() && !self.at.is_empty() {
                 let from = self.at.pop().unwrap();
                 self.enter();
                 self.picked = [from].into();
             }
             self.picked.clear();
+            self.noted.clear();
             self.wire = None;
         }
         if hit(n, Key::Enter) && self.picked.len() == 1 {
             self.open(*self.picked.first().unwrap(), busy);
         }
         for (k, d) in [(Key::ArrowLeft, vec2(-1.0, 0.0)), (Key::ArrowRight, vec2(1.0, 0.0)), (Key::ArrowUp, vec2(0.0, -1.0)), (Key::ArrowDown, vec2(0.0, 1.0))] {
-            if hit(n, k) && !self.picked.is_empty() {
+            if hit(n, k) && !(self.picked.is_empty() && self.noted.is_empty()) {
                 self.nudge(d * GRID as f32);
             }
         }
@@ -1047,13 +1382,93 @@ impl Diagram {
         if s.blocks.is_empty() {
             p.text(self.canvas.center(), Align2::CENTER_CENTER, "Drag blocks here from the library,\nor double-click to add one by name.", FontId::proportional(14.0), k.weak);
         }
+        if self.show.grid && z > 0.4 {
+            let d = GRID as f32 * 4.0;
+            let (a, b) = (self.to_model(self.canvas.min), self.to_model(self.canvas.max));
+            for i in (a.x / d).ceil() as i64..=(b.x / d).floor() as i64 {
+                for j in (a.y / d).ceil() as i64..=(b.y / d).floor() as i64 {
+                    p.circle_filled(self.to_screen(pos2(i as f32 * d, j as f32 * d)), 0.8, k.weak.gamma_multiply(0.6));
+                }
+            }
+        }
+        let to = |r: Rect| Rect::from_min_max(self.to_screen(r.min), self.to_screen(r.max));
+        for (i, n) in s.notes.iter().enumerate().filter(|n| n.1.area) {
+            let (r, on) = (to(rect(n.pos)), self.noted.contains(&i));
+            p.rect(r, 4.0 * z, k.accent.gamma_multiply(0.07), Stroke::new(if on { 1.8 } else { 1.0 }, if on { k.accent } else { k.accent.gamma_multiply(0.5) }), StrokeKind::Middle);
+            p.text(r.min + vec2(6.0, 4.0) * z, Align2::LEFT_TOP, &n.text, FontId::proportional(11.5 * z), k.text);
+            if on && self.noted.len() == 1 {
+                for c in corners(r) {
+                    p.rect(Rect::from_center_size(c, Vec2::splat(6.0)), 0.0, k.paper, Stroke::new(1.0, k.accent), StrokeKind::Middle);
+                }
+            }
+        }
+        let known = self.control.ports.lock().unwrap();
+        let here = self.path();
+        let info = |id: u32, i: usize| -> Option<&PortInfo> { known.get(&block_path(&here, s.blocks.get(&id)?))?.get(i) };
+        let mut steps: Vec<f64> = if self.show.rates { known.iter().filter(|x| x.0.split('/').next() == Some(&self.model.name)).flat_map(|x| x.1).map(|i| i.step).filter(|t| *t > 0.0 && t.is_finite()).collect() } else { vec![] };
+        steps.sort_by(f64::total_cmp);
+        steps.dedup();
+        let speed = |t: f64| -> Color32 {
+            const FAST: [Color32; 6] = [Color32::from_rgb(214, 48, 48), Color32::from_rgb(40, 150, 60), Color32::from_rgb(50, 100, 220), Color32::from_rgb(20, 160, 175), Color32::from_rgb(215, 130, 20), Color32::from_rgb(140, 85, 40)];
+            if t == 0.0 { k.text } else if t.is_infinite() { Color32::from_rgb(190, 60, 190) } else { FAST[steps.iter().position(|s| *s == t).unwrap_or(0) % 6] }
+        };
         let paths: Vec<(&Line, Vec<Pos2>)> = s.lines.iter().filter_map(|l| Some((l, path_of(s, l)?))).collect();
         let screen = |v: &[Pos2]| -> Vec<Pos2> { v.iter().map(|q| self.to_screen(*q)).collect() };
         let width = (1.1 * z).clamp(0.8, 2.2);
         for (l, v) in &paths {
             let on = self.wire == Some(**l) || self.picked.contains(&l.from.0) && self.picked.contains(&l.to.0);
-            let c = if on { k.accent } else { k.text };
-            line(&p, &screen(v), if on { width + 1.0 } else { width }, c, z);
+            let i = info(l.from.0, l.from.1);
+            let c = if on { k.accent } else if let (true, Some(i)) = (self.show.rates, i) { speed(i.step) } else { k.text };
+            let bus = i.is_some_and(|i| i.kind == "bus");
+            // Lines with several elements are thicker, buses hollow.
+            let w = width + if on { 1.0 } else { 0.0 } + if bus { 2.2 * z } else if i.is_some_and(|i| i.wide) { 0.9 * z } else { 0.0 };
+            line(&p, &screen(v), w, c, z);
+            if bus {
+                let mut q = screen(v);
+                if let [.., a, b] = &mut q[..] {
+                    *b -= (*b - *a).normalized() * 7.0 * z;
+                }
+                p.add(Shape::line(q, Stroke::new((w - 2.0).max(0.6), k.paper)));
+            }
+        }
+        // Names of signals, and what they carry, once for each source.
+        let mut told = BTreeSet::new();
+        for (l, v) in paths.iter().filter(|_| z > 0.35) {
+            if !told.insert(l.from) {
+                continue;
+            }
+            let long = v.windows(2).filter(|w| w[0].y == w[1].y).max_by(|a, b| (a[1] - a[0]).length().total_cmp(&(b[1] - b[0]).length()));
+            let mid = long.map_or(v[0], |w| w[0] + (w[1] - w[0]) / 2.0);
+            if let Some(g) = s.signals.get(&l.from) {
+                if self.label.as_ref().is_none_or(|x| x.0 != l.from) {
+                    p.text(self.to_screen(mid + vec2(0.0, 2.0)), Align2::CENTER_TOP, &g.name, FontId::proportional(9.5 * z), k.text);
+                }
+                if g.log {
+                    // Waves above a line that is recorded.
+                    let q = self.to_screen(mid - vec2(0.0, 5.0));
+                    p.circle_filled(q, 1.6 * z, k.accent);
+                    for r in [4.0, 7.0] {
+                        for side in [-1.0f32, 1.0] {
+                            p.add(Shape::line((-3..=3).map(|j| j as f32 * 0.25).map(|a| q + vec2(side * a.cos(), a.sin()) * r * z).collect(), Stroke::new(z.max(0.7), k.accent)));
+                        }
+                    }
+                }
+            }
+            if let Some(i) = info(l.from.0, l.from.1) {
+                let mut t = vec![];
+                if self.show.dims && i.dims != "1" {
+                    t.push(i.dims.clone());
+                }
+                if self.show.kinds {
+                    t.push(i.kind.clone());
+                }
+                if self.show.rates {
+                    t.push(if i.step == 0.0 { "cont".into() } else if i.step.is_infinite() { "const".into() } else { blocks::number(i.step) });
+                }
+                let d = s.blocks.get(&l.from.0).map_or(vec2(1.0, 0.0), |b| facing(b, v[0]));
+                let (o, al) = if d.x < 0.0 { (vec2(-3.0, -2.0), Align2::RIGHT_BOTTOM) } else { (vec2(3.0, -2.0), Align2::LEFT_BOTTOM) };
+                p.text(self.to_screen(v[0] + o), al, t.join(" "), FontId::proportional(8.5 * z), if self.show.rates { speed(i.step) } else { k.weak });
+            }
         }
         for (i, (a, v)) in paths.iter().enumerate() {
             for (_, w) in paths[i + 1..].iter().filter(|b| b.0.from == a.from) {
@@ -1062,10 +1477,9 @@ impl Diagram {
                 }
             }
         }
-        let here = self.path();
         let red = Color32::from_rgb(0xd6, 0x30, 0x30);
         for (id, b) in &s.blocks {
-            let r = Rect::from_min_max(self.to_screen(rect(b.pos).min), self.to_screen(rect(b.pos).max));
+            let r = to(rect(b.pos));
             if !r.expand(60.0 * z).intersects(self.canvas) {
                 continue;
             }
@@ -1076,8 +1490,11 @@ impl Diagram {
                 p.rect_filled(r.expand(6.0 * z), 3.0, red.gamma_multiply(0.25));
             }
             // Default names of small round and bar blocks only add clutter.
-            let plain = ["Sum", "Mux", "Demux"].contains(&b.kind.as_str()) && b.name.trim_end_matches(|c: char| c.is_ascii_digit()) == b.kind;
-            blocks::draw(&p, r, b, z, if bad { red } else { k.text }, k.paper, self.displays.get(&bp).map(|v| v.as_slice()));
+            let plain = !b.on("ShowName") || ["Sum", "Mux", "Demux", "BusCreator", "BusSelector"].contains(&b.kind.as_str()) && b.name.trim_end_matches(|c: char| c.is_ascii_digit()).replace(' ', "") == b.kind;
+            // A block has the colour of its output, or of its input when it has none.
+            let own = info(*id, 0).or_else(|| s.lines.iter().find(|l| l.to == (*id, 0)).and_then(|l| info(l.from.0, l.from.1)));
+            let ink = own.filter(|_| self.show.rates).map_or(k.text, |i| speed(i.step));
+            blocks::draw(&p, r, b, z, if bad { red } else { ink }, k.paper, self.displays.get(&bp).map(|v| v.as_slice()));
             if z > 0.35 && !plain && self.rename.as_ref().is_none_or(|x| x.0 != *id) {
                 p.text(pos2(r.center().x, r.max.y + 3.0 * z), Align2::CENTER_TOP, &b.name, FontId::proportional(10.0 * z), k.weak);
             }
@@ -1103,6 +1520,13 @@ impl Diagram {
                         p.rect(Rect::from_center_size(self.to_screen(c), Vec2::splat(6.0)), 0.0, k.paper, Stroke::new(1.0, k.accent), StrokeKind::Middle);
                     }
                 }
+            }
+        }
+        for (i, n) in s.notes.iter().enumerate().filter(|n| !n.1.area && self.write.as_ref().is_none_or(|w| w.0 != n.0)) {
+            let r = to(note_rect(n));
+            p.text(r.min + vec2(3.0, 1.0) * z, Align2::LEFT_TOP, &n.text, FontId::proportional(11.0 * z), k.text);
+            if self.noted.contains(&i) {
+                p.rect_stroke(r, 1.0, Stroke::new(1.4, k.accent), StrokeKind::Middle);
             }
         }
         let now = resp.hover_pos().or(resp.interact_pointer_pos());
@@ -1138,11 +1562,66 @@ impl Diagram {
                     Hit::Corner(_, 0 | 3) => egui::CursorIcon::ResizeNwSe,
                     Hit::Corner(..) => egui::CursorIcon::ResizeNeSw,
                     Hit::Name(_) => egui::CursorIcon::Text,
+                    Hit::NoteCorner(_, 0 | 3) => egui::CursorIcon::ResizeNwSe,
+                    Hit::NoteCorner(..) => egui::CursorIcon::ResizeNeSw,
+                    Hit::Note(_) => egui::CursorIcon::Move,
+                    Hit::Line(l) => path_of(s, &l).map_or(egui::CursorIcon::Default, |v| {
+                        let i = piece(&v, self.to_model(q));
+                        if v[i].y == v[i + 1].y { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal }
+                    }),
                     _ => egui::CursorIcon::Default,
                 };
                 ui.ctx().set_cursor_icon(i);
             }
             _ => {}
+        }
+    }
+    /// Fields for the text of a note and the name of a signal, on the canvas.
+    fn text_fields(&mut self, ui: &mut Ui) {
+        if let Some((i, mut t, first)) = self.write.take() {
+            let Some(n) = self.sys().notes.get(i) else { return };
+            let r = note_rect(n);
+            let q = ui.put(Rect::from_min_size(self.to_screen(r.min), vec2((r.width() * self.zoom + 40.0).max(160.0), 18.0 * (t.lines().count() + 1) as f32)), egui::TextEdit::multiline(&mut t).desired_rows(1));
+            q.clone().accessible_name("Note");
+            if first {
+                q.request_focus();
+            }
+            if q.lost_focus() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.change(|s| {
+                    let n = &mut s.notes[i];
+                    n.text = t.trim_end().into();
+                    if !n.area {
+                        let (w, h) = extent(&n.text);
+                        (n.pos[2], n.pos[3]) = (n.pos[0] + w, n.pos[1] + h);
+                    }
+                    if s.notes[i].text.is_empty() && !s.notes[i].area {
+                        s.notes.remove(i);
+                    }
+                });
+                self.noted.clear();
+            } else {
+                self.write = Some((i, t, false));
+            }
+        }
+        if let Some((from, mut t, first)) = self.label.take() {
+            let Some(v) = self.sys().lines.iter().find(|l| l.from == from).and_then(|l| path_of(self.sys(), l)) else { return };
+            let i = piece(&v, v[0] + (v[1] - v[0]) / 2.0);
+            let at = self.to_screen(v[i] + (v[i + 1] - v[i]) / 2.0);
+            let q = ui.put(Rect::from_min_size(at + vec2(-60.0, 3.0), vec2(120.0, 20.0)), egui::TextEdit::singleline(&mut t).hint_text("Signal name"));
+            q.clone().accessible_name("Signal name");
+            if first {
+                q.request_focus();
+            }
+            if q.lost_focus() {
+                if !ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.change(|s| {
+                        s.signals.entry(from).or_default().name = t.trim().into();
+                        s.clean();
+                    });
+                }
+            } else {
+                self.label = Some((from, t, false));
+            }
         }
     }
     fn start_rename(&mut self, id: u32) {
@@ -1171,7 +1650,8 @@ impl Diagram {
     /// Type a name to add a block where the canvas was double-clicked.
     fn quick_insert(&mut self, ui: &mut Ui) {
         let Some((at, mut text, first)) = self.quick.take() else { return };
-        let mut pick = None;
+        let mut pick: Option<&Entry> = None;
+        let mut note = false;
         let mut close = ui.input(|i| i.key_pressed(Key::Escape));
         let a = egui::Area::new(egui::Id::unique(("quick", self.uid))).order(egui::Order::Foreground).fixed_pos(self.to_screen(at)).show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -1184,11 +1664,15 @@ impl Diagram {
                 let v = if text.trim().is_empty() { vec![] } else { search(&text) };
                 for s in v.iter().take(8) {
                     if ui.selectable_label(false, s.name).clicked() {
-                        pick = Some(s.kind);
+                        pick = Some(s);
                     }
                 }
+                if !text.trim().is_empty() && ui.selectable_label(false, RichText::new(format!("Add the text \"{}\"", text.trim())).weak()).clicked() {
+                    note = true;
+                }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    pick = v.first().map(|s| s.kind);
+                    pick = v.first().copied();
+                    note = pick.is_none() && !text.trim().is_empty();
                     close = true;
                 }
             });
@@ -1196,9 +1680,13 @@ impl Diagram {
         if !first && a.response.clicked_elsewhere() {
             close = true;
         }
+        if note {
+            let (w, h) = extent(text.trim());
+            return self.add_note(text.trim(), [at.x as f64, at.y as f64, at.x as f64 + w, at.y as f64 + h], false);
+        }
         match pick {
             Some(k) => {
-                self.insert(k, at);
+                self.insert(&k.block, at);
             }
             None if !close => self.quick = Some((at, text, false)),
             None => {}
@@ -1213,7 +1701,32 @@ impl Diagram {
             }
             ui.add_enabled(on, b).clicked()
         };
-        if self.picked.is_empty() && self.wire.is_none() {
+        if let (Some(l), true) = (self.wire, self.picked.is_empty()) {
+            let g = self.sys().signals.get(&l.from).cloned().unwrap_or_default();
+            if item(ui, true, "Signal name…", None) {
+                self.label = Some((l.from, g.name.clone(), true));
+            }
+            if item(ui, true, if g.log { "Stop logging" } else { "Log this signal" }, None) {
+                self.change(|s| {
+                    let q = s.signals.entry(l.from).or_default();
+                    q.log = !q.log;
+                    s.clean();
+                });
+            }
+            if item(ui, self.sys().routes.contains_key(&l.to), "Lay the line anew", None) {
+                self.change(|s| s.routes.remove(&l.to));
+            }
+            ui.separator();
+        }
+        if let (Some(i), true) = (self.noted.first().copied(), self.picked.is_empty()) {
+            if item(ui, true, "Edit text", None) {
+                self.write = self.sys().notes.get(i).map(|n| (i, n.text.clone(), true));
+            }
+        }
+        if self.picked.is_empty() && self.wire.is_none() && self.noted.is_empty() {
+            if item(ui, true, "Add area", None) {
+                self.add_area();
+            }
             if item(ui, true, "Add block…", None) {
                 self.quick = self.menu.map(|p| (p, String::new(), true));
             }
@@ -1226,12 +1739,21 @@ impl Diagram {
             return;
         }
         if let Some(id) = one {
-            let kind = self.sys().blocks.get(&id).map_or(String::new(), |b| b.kind.clone());
-            if (kind == "SubSystem" || kind == "Scope" || kind == "XYGraph") && item(ui, true, "Open", None) {
+            let (kind, masked, linked) = self.sys().blocks.get(&id).map_or(Default::default(), |b| (b.kind.clone(), b.mask.is_some(), b.link.is_some()));
+            if ["SubSystem", "Scope", "XYGraph", "Chart", "ModelReference"].contains(&kind.as_str()) && item(ui, true, "Open", None) {
                 self.open(id, busy);
             }
+            if masked && kind == "SubSystem" && item(ui, true, "Look under the mask", Some((Modifiers::COMMAND, Key::U))) {
+                self.look_inside(id);
+            }
             if item(ui, true, "Block parameters…", None) {
-                self.parameters(id);
+                self.parameters(id, false);
+            }
+            if kind == "SubSystem" && item(ui, true, if masked { "Edit mask…" } else { "Create mask…" }, Some((Modifiers::COMMAND, Key::M))) {
+                self.edit_mask(id);
+            }
+            if linked && item(ui, true, "Break the library link", None) {
+                self.change(|s| s.blocks.get_mut(&id).map(|b| b.link = None));
             }
             if item(ui, true, "Rename", None) {
                 self.start_rename(id);
@@ -1252,6 +1774,31 @@ impl Diagram {
             if item(ui, true, "Flip", Some((Modifiers::COMMAND, Key::I))) {
                 self.flip();
             }
+            if item(ui, true, "Rotate", Some((Modifiers::COMMAND, Key::R))) {
+                self.rotate();
+            }
+            let how = |s: &str| self.picked.iter().filter_map(|i| self.sys().blocks.get(i)).all(|b| b.get("Commented") == s);
+            let (out, through) = (how("on"), how("through"));
+            if item(ui, true, if out { "Uncomment" } else { "Comment out" }, Some((Modifiers::COMMAND | Modifiers::SHIFT, Key::X))) {
+                self.comment("on");
+            }
+            if item(ui, true, if through { "Do not pass through" } else { "Comment through" }, Some((Modifiers::COMMAND | Modifiers::SHIFT, Key::Y))) {
+                self.comment("through");
+            }
+            ui.menu_button("Colour", |ui| {
+                for c in ["white", "lightBlue", "cyan", "green", "yellow", "orange", "red", "magenta", "gray"] {
+                    if ui.button(c).clicked() {
+                        self.set_all("BackgroundColor", c);
+                    }
+                }
+            });
+            let shown = self.picked.iter().filter_map(|i| self.sys().blocks.get(i)).any(|b| b.on("ShowName"));
+            if item(ui, true, if shown { "Hide name" } else { "Show name" }, None) {
+                self.set_all("ShowName", if shown { "off" } else { "on" });
+            }
+            if item(ui, true, "Put an area around", None) {
+                self.add_area();
+            }
             if item(ui, true, "Create subsystem", Some((Modifiers::COMMAND, Key::G))) {
                 self.subsystem();
             }
@@ -1261,166 +1808,12 @@ impl Diagram {
         }
     }
 
-    // ---- dialogs ----
-
-    fn dialogs(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        if let Some(mut f) = self.form.take() {
-            let kind = self.sys().blocks.get(&f.id).map_or(String::new(), |b| b.kind.clone());
-            let (mut keep, mut ok, mut apply) = (true, false, false);
-            let spec = sim::spec(&kind);
-            egui::Window::new(format!("Block Parameters: {}", self.sys().blocks.get(&f.id).map_or("", |b| &b.name))).id(egui::Id::unique(("form", self.uid))).collapsible(false).default_width(380.0).pivot(Align2::CENTER_CENTER).default_pos(self.canvas.center()).show(&ctx, |ui| {
-                if let Some(s) = spec {
-                    ui.strong(s.name);
-                    ui.label(s.about);
-                    ui.separator();
-                }
-                egui::Grid::new("params").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    ui.label("Name");
-                    ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(220.0)).accessible_name("Name");
-                    ui.end_row();
-                    for (p, v) in spec.map_or(&[][..], |s| s.params).iter().zip(&mut f.values).filter(|x| x.0.name != "Script") {
-                        ui.label(p.label);
-                        if p.choices.is_empty() {
-                            ui.add(egui::TextEdit::singleline(v).desired_width(220.0)).accessible_name(p.label);
-                        } else if p.choices == ["off", "on"] {
-                            let mut on = v == "on";
-                            if ui.checkbox(&mut on, "").changed() {
-                                *v = if on { "on" } else { "off" }.into();
-                            }
-                        } else {
-                            egui::ComboBox::from_id_salt(p.name).width(220.0).selected_text(v.as_str()).show_ui(ui, |ui| {
-                                for c in p.choices {
-                                    ui.selectable_value(v, c.to_string(), *c);
-                                }
-                            });
-                        }
-                        ui.end_row();
-                    }
-                });
-                if let Some(i) = spec.and_then(|s| s.params.iter().position(|p| p.name == "Script")) {
-                    ui.add(egui::TextEdit::multiline(&mut f.values[i]).code_editor().desired_rows(8).desired_width(f32::INFINITY)).accessible_name("Function");
-                }
-                if !f.note.is_empty() {
-                    ui.colored_label(ui.visuals().error_fg_color, &f.note);
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ok = ui.button("OK").clicked();
-                    keep = !ui.button("Cancel").clicked();
-                    apply = ui.button("Apply").clicked();
-                });
-                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    keep = false;
-                }
-            });
-            if ok || apply {
-                f.note = self.accept(&f).err().unwrap_or_default();
-                keep = !ok || !f.note.is_empty();
-            }
-            if keep {
-                self.form = Some(f);
-            }
-        }
-        if let Some(mut v) = self.settings.take() {
-            let (mut keep, mut ok) = (true, false);
-            egui::Window::new(format!("Model Settings: {}", self.model.name)).id(egui::Id::unique(("settings", self.uid))).collapsible(false).resizable(false).pivot(Align2::CENTER_CENTER).default_pos(self.canvas.center()).show(&ctx, |ui| {
-                egui::Grid::new("config").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    for (p, v) in CONFIG.iter().zip(&mut v) {
-                        ui.label(p.label);
-                        if p.choices.is_empty() {
-                            ui.add(egui::TextEdit::singleline(v).desired_width(180.0)).accessible_name(p.label);
-                        } else {
-                            egui::ComboBox::from_id_salt(p.name).width(180.0).selected_text(v.as_str()).show_ui(ui, |ui| {
-                                for c in p.choices {
-                                    let note = if p.name == "Solver" { solver_note(c) } else { "" };
-                                    ui.selectable_value(v, c.to_string(), format!("{c}{note}"));
-                                }
-                            });
-                        }
-                        ui.end_row();
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ok = ui.button("OK").clicked();
-                    keep = !ui.button("Cancel").clicked();
-                });
-                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    keep = false;
-                }
-            });
-            if ok {
-                let b = self.snapshot();
-                for (p, v) in CONFIG.iter().zip(&v) {
-                    if self.model.get(p.name) != Some(v) {
-                        self.model.set(p.name, v);
-                    }
-                }
-                self.changed(b);
-            } else if keep {
-                self.settings = Some(v);
-            }
-        }
-        if self.ask {
-            egui::Modal::new(egui::Id::unique(("model_unsaved", self.uid))).show(&ctx, |ui| {
-                ui.heading("Save changes?");
-                ui.label(format!("The model '{}' has unsaved changes.", self.model.name));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    for (t, act) in [("Save", Some(Act::Close(true))), ("Don't save", Some(Act::Close(false))), ("Cancel", None)] {
-                        if ui.button(t).clicked() {
-                            self.ask = false;
-                            self.acts.extend(act);
-                        }
-                    }
-                });
-            });
-        }
-    }
-    fn accept(&mut self, f: &Form) -> Result<(), String> {
-        let n = f.name.trim().to_string();
-        if n.is_empty() || self.sys().find(&n).is_some_and(|x| x != f.id) {
-            return Err("The name is empty or already taken.".into());
-        }
-        let Some(b) = self.sys().blocks.get(&f.id) else { return Ok(()) };
-        let params = sim::spec(&b.kind).map_or(&[][..], |s| s.params);
-        if let Some((p, _)) = params.iter().zip(&f.values).find(|(_, v)| v.trim().is_empty()) {
-            return Err(format!("{} needs a value.", p.label));
-        }
-        self.change(|s| {
-            if let Some(b) = s.blocks.get_mut(&f.id) {
-                b.name = n;
-                for (p, v) in params.iter().zip(&f.values) {
-                    b.set(p.name, v);
-                }
-                // More ports need more room.
-                let (i, o) = b.ports();
-                let round = b.kind == "Sum" && b.get("IconShape") == "round";
-                let h = 14.0 * i.max(o) as f64;
-                if !round && b.pos[3] - b.pos[1] < h {
-                    b.pos[3] = b.pos[1] + h;
-                }
-            }
-            s.tidy();
-        });
-        Ok(())
-    }
 }
-
-fn solver_note(s: &str) -> &'static str {
-    match s {
-        "ode45" => "  (variable step, general use)",
-        "ode23" => "  (variable step, rough)",
-        "ode23s" | "ode15s" => "  (variable step, stiff)",
-        "VariableStepDiscrete" => "  (no continuous states)",
-        "ode1" => "  (fixed step, Euler)",
-        "ode2" => "  (fixed step, Heun)",
-        "ode3" => "  (fixed step, Bogacki-Shampine)",
-        "ode4" => "  (fixed step, Runge-Kutta)",
-        "FixedStepDiscrete" => "  (fixed step, no continuous states)",
-        _ => "",
-    }
+/// The room a note takes; its stored corner may be too small for the text.
+fn note_rect(n: &Note) -> Rect {
+    let r = rect(n.pos);
+    let (w, h) = extent(&n.text);
+    if n.area { r } else { Rect::from_min_size(r.min, vec2(w as f32, h as f32)) }
 }
 /// A block's path as the engine writes it in messages.
 fn block_path(system: &str, b: &Block) -> String {
@@ -1438,23 +1831,23 @@ fn collect_scopes(path: &str, s: &System, o: &mut Vec<String>) {
     }
 }
 /// Library blocks for a search, best first.
-fn search(text: &str) -> Vec<&'static sim::Spec> {
+fn search(text: &str) -> Vec<&'static Entry> {
     let t = text.trim().to_lowercase();
-    let rank = |s: &sim::Spec| {
+    let rank = |s: &Entry| {
         let n = s.name.to_lowercase();
         if n.starts_with(&t) {
             Some(0)
         } else if n.contains(&t) {
             Some(1)
-        } else if s.kind.to_lowercase().contains(&t) {
+        } else if s.block.kind.to_lowercase().contains(&t) {
             Some(2)
         } else {
             s.about.to_lowercase().contains(&t).then_some(3)
         }
     };
-    let mut v: Vec<_> = LIBRARY.iter().filter_map(|s| Some((rank(s)?, s.name.len(), s))).collect();
-    v.sort_by_key(|x| (x.0, x.1));
-    v.into_iter().map(|x| x.2).collect()
+    let mut v: Vec<_> = entries().iter().filter_map(|s| Some((rank(s)?, !COMMON.contains(&s.block.kind.as_str()), s.name.len(), s))).collect();
+    v.sort_by_key(|x| (x.0, x.1, x.2));
+    v.into_iter().map(|x| x.3).collect()
 }
 fn corners(r: Rect) -> [Pos2; 4] {
     [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()]
@@ -1475,30 +1868,9 @@ fn line(p: &Painter, v: &[Pos2], w: f32, c: Color32, z: f32) {
 mod tests {
     use super::*;
     #[test]
-    fn lines_are_level_or_upright() {
-        let dirs = [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)];
-        for da in dirs {
-            for db in dirs {
-                for b in [pos2(100.0, 0.0), pos2(100.0, 60.0), pos2(-80.0, 10.0), pos2(5.0, -70.0), pos2(0.0, 40.0)] {
-                    let v = route(Pos2::ZERO, da, b, db, 90.0, 3.0);
-                    assert_eq!((v[0], v[v.len() - 1]), (Pos2::ZERO, b));
-                    assert!(v.windows(2).all(|w| w[0].x == w[1].x || w[0].y == w[1].y), "{da:?} {db:?} {b:?}: {v:?}");
-                }
-            }
-        }
-    }
-    #[test]
-    fn forks() {
-        let p = |v: &[(f32, f32)]| v.iter().map(|q| pos2(q.0, q.1)).collect::<Vec<_>>();
-        let a = p(&[(0.0, 0.0), (50.0, 0.0)]);
-        assert_eq!(fork(&a, &p(&[(0.0, 0.0), (20.0, 0.0), (20.0, 30.0)])), Some(pos2(20.0, 0.0)));
-        assert_eq!(fork(&a, &p(&[(0.0, 0.0), (0.0, 30.0)])), None);
-        assert_eq!(fork(&a, &p(&[(1.0, 0.0), (9.0, 0.0)])), None);
-    }
-    #[test]
     fn search_ranks_names_first() {
-        assert_eq!(search("gain")[0].kind, "Gain");
-        assert_eq!(search("sine")[0].kind, "Sin");
+        assert_eq!(search("gain")[0].block.kind, "Gain");
+        assert_eq!(search("sine")[0].block.kind, "Sin");
         assert!(search("zzz").is_empty());
     }
 }

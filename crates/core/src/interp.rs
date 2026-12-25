@@ -1225,6 +1225,9 @@ impl Interp {
                     if is_method(&obj, m) {
                         let mut a = vec![obj];
                         a.extend(self.eval_args(args, None)?);
+                        if matches!(&a[0], Value::Struct(s) if crate::sim::commands::answers(s.cls, m)) {
+                            return crate::sim::commands::method(self, m, a);
+                        }
                         return self.call(m, a, nargout);
                     }
                     let f = single_field(&obj, m)?;
@@ -1259,6 +1262,9 @@ impl Interp {
                         continue;
                     }
                     if is_method(&base, n) {
+                        if matches!(&base, Value::Struct(s) if crate::sim::commands::answers(s.cls, n)) {
+                            return crate::sim::commands::method(self, n, vec![base]);
+                        }
                         return self.call(n, vec![base], nargout);
                     }
                     out.extend(get_field(&base, n)?);
@@ -1701,6 +1707,7 @@ pub const NARGOUT: &str = "#nargout";
 /// Library functions written in the language itself.
 const LIBS: &[&str] = &[
     include_str!("builtins/lib/base.m"),
+    include_str!("sim/lib.m"),
     include_str!("builtins/lib/data.m"),
     include_str!("builtins/lib/sparse.m"),
     include_str!("builtins/lib/control.m"),
@@ -1847,7 +1854,7 @@ fn case_eq(v: &Value, c: &Value) -> bool {
 fn is_method(v: &Value, m: &str) -> bool {
     match v {
         Value::Map(_) => matches!(m, "keys" | "values" | "isKey" | "remove" | "length"),
-        Value::Struct(s) => s.cls == Some("MException") && matches!(m, "getReport" | "throw" | "rethrow"),
+        Value::Struct(s) => s.cls == Some("MException") && matches!(m, "getReport" | "throw" | "rethrow") || crate::sim::commands::answers(s.cls, m),
         _ => false,
     }
 }
@@ -1864,6 +1871,7 @@ pub(crate) fn brace_index(v: &Value, a: &[Value]) -> R<Vec<Value>> {
             let (pos, _) = index::resolve_get(&c.dims, &idx)?;
             Ok(pos.iter().map(|p| Value::from(c.data[*p].as_str())).collect())
         }
+        Value::Struct(s) if crate::sim::commands::answers(s.cls, "getElement") && a.len() == 1 => Ok(vec![crate::sim::commands::pick(s, &a[0])?]),
         _ => err_id("MATLAB:cellRefFromNonCell", "Brace indexing is not supported for variables of this type."),
     }
 }

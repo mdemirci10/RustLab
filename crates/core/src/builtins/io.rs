@@ -558,7 +558,7 @@ pub fn register(t: &mut Table) {
     def!(t, "edit" | "open", 0, 1, |it, a, n| {
         if let Some(v) = a.first() {
             let k = v.str()?;
-            if k.ends_with(".mdl") {
+            if k.ends_with(".mdl") || k.ends_with(".slx") {
                 return it.call("open_system", a, 0);
             }
             let p = it.find_file(k.trim_end_matches(".m")).unwrap_or_else(|| if k.contains('.') { PathBuf::from(&k) } else { PathBuf::from(format!("{k}.m")) });

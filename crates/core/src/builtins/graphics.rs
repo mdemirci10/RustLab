@@ -1546,6 +1546,9 @@ pub fn register(t: &mut Table) {
         Ok(vec![])
     });
     def!(t, "get", 1, 2, |it, a, n| {
+        if matches!(&a[0], Value::Struct(_)) && a.len() == 2 {
+            return crate::sim::commands::method(it, "get", a);
+        }
         let h = num(&a[0])?.clone();
         if a.len() == 1 {
             return Ok(vec![super::ui::all_props(it, a[0].scalar()? as u32)?]);

@@ -2985,6 +2985,7 @@ version = "0.1.1"
 dependencies = [
  "gif",
  "image",
+ "miniz_oxide 0.9.1",
  "png",
  "resvg",
  "tiff",

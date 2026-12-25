@@ -274,3 +274,79 @@ for i = 1:numel(bad)
 end
 set_param('osc/k', 'Gain', 'nosuchvar');
 try, sim('osc'); error('no'); catch e, assert(contains(e.message, 'osc/k') && contains(e.message, 'nosuchvar')); end
+
+% --- all solvers against closed-form solutions ---
+new_system('osz'); add_block('built-in/Integrator', 'osz/v', 'InitialCondition', '0'); add_block('built-in/Integrator', 'osz/x', 'InitialCondition', '1'); add_block('built-in/Gain', 'osz/k', 'Gain', '-4');
+add_block('built-in/Outport', 'osz/y'); add_line('osz', {'v/1', 'x/1', 'k/1', 'x/1'}, {'x/1', 'k/1', 'v/1', 'y/1'});
+for s = {'ode45', 'ode23', 'ode113', 'ode15s', 'ode23s', 'ode23t', 'ode23tb'}
+    o = sim('osz', 'Solver', s{1}, 'RelTol', '1e-7', 'AbsTol', '1e-9', 'StopTime', '5'); chk(o.yout, cos(2*o.tout), 2e-4);
+    p = sim('osz', 'Solver', s{1}, 'RelTol', '1e-4', 'AbsTol', '1e-6', 'StopTime', '5'); assert(numel(p.tout) < numel(o.tout), s{1});
+end
+% Halving the step of a method of order p divides the error by 2^p.
+for s = {'ode1', 1; 'ode2', 2; 'ode3', 3; 'ode4', 4; 'ode5', 5; 'ode8', 8; 'ode14x', 4}'
+    e = zeros(1, 2); for k = 1:2, o = sim('osz', 'Solver', s{1}, 'FixedStep', num2str(0.2/k), 'StopTime', '4'); e(k) = max(abs(o.yout - cos(2*o.tout))); end
+    assert(log2(e(1)/e(2)) > s{2} - 0.45, sprintf('%s: order %g', s{1}, log2(e(1)/e(2))));
+end
+% A stiff problem: y' = -1000(y - cos t) - sin t, y = cos t. Stiff methods need few steps.
+new_system('st'); add_block('built-in/Clock', 'st/t'); add_block('built-in/Fcn', 'st/f', 'Expr', '-1000*(u(1) - cos(u(2))) - sin(u(2))'); add_block('built-in/Mux', 'st/m'); add_block('built-in/Integrator', 'st/i', 'InitialCondition', '1'); add_block('built-in/Outport', 'st/y');
+add_line('st', {'i/1', 't/1', 'm/1', 'f/1', 'i/1'}, {'m/1', 'm/2', 'f/1', 'i/1', 'y/1'}); n = [];
+for s = {'ode15s', 'ode23s', 'ode23t', 'ode23tb', 'ode45'}, o = sim('st', 'Solver', s{1}, 'StopTime', '10', 'RelTol', '1e-5', 'AbsTol', '1e-7'); chk(o.yout, cos(o.tout), 1e-4); n(end+1) = numel(o.tout); end
+assert(all(n([1 3 4]) < n(5) / 4) && n(2) < n(5) / 2, mat2str(n)); o = sim('st', 'Solver', 'ode14x', 'FixedStep', '0.1', 'StopTime', '10'); chk(o.yout, cos(o.tout), 1e-3); close_system('st', 0);
+
+% --- ways to call sim, what it returns, logging and states ---
+P.StopTime = '1'; P.SaveState = 'on'; o = sim('osz', P); assert(o.tout(end) == 1 && size(o.xout, 2) == 2 && strcmp(class(o), 'Simulink.SimulationOutput'));
+o = sim('osz', 'StopTime', '1', 'SaveFormat', 'StructureWithTime'); chk(o.yout.signals(1).values, cos(2*o.yout.time), 1e-3); assert(strcmp(o.yout.signals(1).blockName, 'osz/y'));
+in = Simulink.SimulationInput('osz'); in = in.setModelParameter('StopTime', '2', 'RelTol', '1e-8'); in = in.setBlockParameter('osz/k', 'Gain', '-zw^2'); in = in.setVariable('zw', 3);
+o = sim(in); chk(o.yout(end), cos(6), 1e-5); assert(o.tout(end) == 2 && ~exist('zw', 'var') && strcmp(get_param('osz/k', 'Gain'), '-4'));
+o = sim('osz', 'LoadInitialState', 'on', 'InitialState', '[0 2]', 'StopTime', '1', 'RelTol', '1e-8'); chk(o.yout(end), 2*cos(2), 1e-6);
+h = get_param('osz/x', 'PortHandles'); set_param(h.Outport, 'DataLogging', 'on', 'DataLoggingName', 'pos'); o = sim('osz'); l = o.logsout; assert(l.numElements == 1 && strcmp(l{1}.Name, 'pos') && isequal(l.getElement('pos').Values.Data, o.yout) && strcmp(l{1}.BlockPath, 'osz/x'));
+log_n = 0; set_param('osz', 'InitFcn', 'log_n = 1;', 'StartFcn', 'log_n = log_n*10 + 2;', 'StopFcn', 'log_n = log_n*10 + 3;', 'SimulationCommand', 'start'); assert(log_n == 123 && numel(out.tout) > 10 && strcmp(get_param('osz', 'SimulationStatus'), 'stopped')); close_system('osz', 0);
+% A point of rest: x' = -x + u^2 ... with the output held at 4.
+new_system('tr'); add_block('built-in/Inport', 'tr/u'); add_block('built-in/Math', 'tr/q', 'Operator', 'square'); add_block('built-in/TransferFcn', 'tr/g'); add_block('built-in/Outport', 'tr/y'); add_line('tr', {'u/1', 'q/1', 'g/1'}, {'q/1', 'g/1', 'y/1'});
+[x, u, y, dx] = trim('tr', 0, 1, 4, [], [], 1); chk([x u y dx], [4 2 4 0], 1e-8); close_system('tr', 0);
+% Several rates: a slow sampler of a fast counter.
+new_system('mr'); add_block('built-in/CounterLimited', 'mr/c', 'uplimit', '1000', 'tsamp', '0.1'); add_block('built-in/ZeroOrderHold', 'mr/z', 'SampleTime', '0.25'); add_block('built-in/Outport', 'mr/y'); add_line('mr', {'c/1', 'z/1'}, {'z/1', 'y/1'});
+o = sim('mr', 'Solver', 'VariableStepDiscrete', 'StopTime', '1'); k = zeros(1, 5); for j = 1:5, [~, k(j)] = min(abs(o.tout - (j - 1)/4)); end, chk(double(o.yout(k))', [0 2 5 7 10]); close_system('mr', 0);
+
+% --- S-functions of both levels ---
+d = tempname; mkdir(d);
+w = @(n, t) fclose_after(fullfile(d, [n '.m']), t);
+w('sf1', {'function [sys, x0, str, ts] = sf1(t, x, u, flag, a)', 'str = []; ts = [0 0]; x0 = [];', 'switch flag', 'case 0', 's = simsizes; s.NumContStates = 1; s.NumOutputs = 2; s.NumInputs = 1; s.NumSampleTimes = 1; s.DirFeedthrough = 1;', 'sys = simsizes(s); x0 = 1;', 'case 1, sys = -a*x + u;', 'case 3, sys = [x; u];', 'otherwise, sys = [];', 'end'});
+w('sf2', {'function sf2(block), setup(block);', 'function setup(block)', 'block.NumDialogPrms = 1; block.NumInputPorts = 1; block.NumOutputPorts = 2;', 'block.InputPort(1).Dimensions = 1; block.InputPort(1).DirectFeedthrough = true; block.OutputPort(1).Dimensions = 1; block.OutputPort(2).Dimensions = 2;', 'block.SampleTimes = [0.5 0]; block.RegBlockMethod(''PostPropagationSetup'', @post); block.RegBlockMethod(''Start'', @start); block.RegBlockMethod(''Outputs'', @out); block.RegBlockMethod(''Update'', @upd);', ...
+    'function post(block)', 'block.NumDworks = 1; block.Dwork(1).Name = ''n''; block.Dwork(1).Dimensions = 1;', 'function start(block)', 'block.Dwork(1).Data = block.DialogPrm(1).Data;', 'function out(block)', 'block.OutputPort(1).Data = block.Dwork(1).Data; block.OutputPort(2).Data = [block.InputPort(1).Data; block.CurrentTime];', 'function upd(block)', 'block.Dwork(1).Data = block.Dwork(1).Data + 1;'});
+w('sf3', {'function sf3(block)', 'block.NumInputPorts = 1; block.NumOutputPorts = 1; block.SetPreCompInpPortInfoToDynamic; block.SetPreCompOutPortInfoToDynamic; block.NumContStates = 1; block.SampleTimes = [0 0]; block.InputPort(1).DirectFeedthrough = false;', 'block.RegBlockMethod(''InitializeConditions'', @ic); block.RegBlockMethod(''Outputs'', @(b) o(b)); block.RegBlockMethod(''Derivatives'', @der);', 'function ic(b), b.ContStates.Data = 2;', 'function o(b), b.OutputPort(1).Data = b.ContStates.Data;', 'function der(b), b.Derivatives.Data = -b.ContStates.Data + b.InputPort(1).Data;'});
+addpath(d);
+new_system('sf'); add_block('built-in/Constant', 'sf/c', 'Value', '2'); add_block('built-in/S-Function', 'sf/a', 'FunctionName', 'sf1', 'Parameters', '4'); add_block('simulink/User-Defined Functions/Level-2 MATLAB S-Function', 'sf/b', 'FunctionName', 'sf2', 'Parameters', '10'); add_block('built-in/M-S-Function', 'sf/d', 'FunctionName', 'sf3');
+assert(isequal(get_param('sf/b', 'Ports'), [1 2]));
+for k = 1:4, add_block('built-in/Outport', sprintf('sf/y%d', k)); end
+add_line('sf', {'c/1', 'c/1', 'c/1', 'a/1', 'b/1', 'b/2', 'd/1'}, {'a/1', 'b/1', 'd/1', 'y1/1', 'y2/1', 'y3/1', 'y4/1'}); o = sim('sf', 'StopTime', '2', 'RelTol', '1e-8', 'AbsTol', '1e-9'); t = o.tout;
+chk(o.yout(:, 1), 0.5 + 0.5*exp(-4*t), 1e-6); chk(o.yout(:, 2), 2); chk(o.yout(end, 3:5), [14 2 2], 1e-9); chk(o.yout(:, 6), 2, 1e-6); close_system('sf', 0);
+rmpath(d); rmdir(d, 's');
+
+% --- charts ---
+new_system('ct'); add_block('built-in/Sin', 'ct/s'); add_block('simulink/User-Defined Functions/Chart', 'ct/h'); add_block('built-in/Outport', 'ct/y'); add_line('ct', {'s/1', 'h/1'}, {'h/1', 'y/1'});
+o = sim('ct', 'StopTime', '10', 'MaxStep', '0.01'); k = abs(sin(o.tout)) > 0.02; chk(o.yout(k), sin(o.tout(k)) > 0); close_system('ct', 0);
+new_system('tl'); add_block('built-in/Chart', 'tl/c', 'Chart', sprintf('output y = 0\n'));
+add_state('tl/c', 'Red', 'Entry', 'y = 1;'); add_state('tl/c', 'Green', 'Entry', 'y = 2;'); add_transition('tl/c', '', 'Red'); add_transition('tl/c', 'Red', 'Green', 'after(3, sec)'); add_transition('tl/c', 'Green', 'Red', 'after(2, sec)');
+add_block('built-in/Outport', 'tl/y'); add_line('tl', 'c/1', 'y/1'); o = sim('tl', 'StopTime', '12'); t = mod(o.tout, 5); k = abs(t - 3) > 1e-6 & min(t, 5 - t) > 1e-6; chk(o.yout(k), 1 + (t(k) > 3)); close_system('tl', 0);
+% Hierarchy, during and exit actions, junctions and conditions, on samples.
+c = sprintf(['input u\noutput y = 0\noutput n = 0\nlocal k = 0\nstate Work\n  during: n = n + 1;\n  exit: y = -1;\n  state Slow\n    entry: k = k + 1; y = k;\n  end\n  state Fast\n    entry: y = 100;\n  end\n  -> Slow\n  Slow -> Fast [u > 1]\n  Fast -> Slow [u < 1]\nend\nstate Rest\nend\n' ...
+    'junction J\n-> Work\nWork -> J [u < 0]\nJ -> Rest [u < -5]\nRest -> Work [u > 0]\n']);
+new_system('hi'); uu = [0:6; 0 2 0 -1 -9 -9 3]'; add_block('built-in/FromWorkspace', 'hi/u', 'VariableName', 'uu'); add_block('built-in/Chart', 'hi/c', 'Chart', c, 'SampleTime', '1'); add_line('hi', 'u/1', 'c/1');
+for k = 1:2, add_block('built-in/Outport', sprintf('hi/y%d', k)); add_line('hi', sprintf('c/%d', k), sprintf('y%d/1', k)); end
+o = sim('hi', 'Solver', 'FixedStepDiscrete', 'FixedStep', '1', 'StopTime', '6'); chk(o.yout, [1 0; 100 1; 2 2; 2 3; -1 3; -1 3; 3 3]); close_system('hi', 0);
+
+% --- masks and algebraic constraints ---
+new_system('mk'); add_block('built-in/SubSystem', 'mk/s'); delete_line('mk/s', 'In1/1', 'Out1/1'); add_block('built-in/Constant', 'mk/s/c', 'Value', 'two*a'); add_line('mk/s', 'c/1', 'Out1/1');
+set_param('mk/s', 'Mask', 'on', 'MaskVariables', 'a=@1;', 'MaskPrompts', {'A'}, 'MaskValues', {'w0 + 1'}, 'MaskInitialization', 'two = 2;'); w0 = 4; add_block('built-in/Outport', 'mk/y'); add_line('mk', 's/1', 'y/1'); set_param('mk', 'UnconnectedInputMsg', 'none');
+o = sim('mk', 'StopTime', '0'); chk(o.yout, 10); set_param('mk/s', 'a', '7'); o = sim('mk', 'StopTime', '0'); chk(o.yout, 14); s = lasts(@() set_param('mk/s', 'zz', '1')); assert(contains(s.message, 'zz'));
+v = get_param('mk/s', 'MaskWSVariables'); assert(any(strcmp({v.Name}, 'two'))); close_system('mk', 0);
+new_system('ac'); add_block('built-in/AlgebraicConstraint', 'ac/z', 'InitialGuess', '1'); add_block('built-in/Fcn', 'ac/f', 'Expr', 'u^2 - 2'); add_block('built-in/Outport', 'ac/y'); add_line('ac', {'z/1', 'f/1', 'z/1'}, {'f/1', 'z/1', 'y/1'}); set_param('ac', 'AlgebraicLoopMsg', 'none');
+o = sim('ac', 'StopTime', '1'); chk(o.yout, sqrt(2), 1e-9); close_system('ac', 0);
+
+function chk(a, b, tol)
+if nargin < 3, tol = 1e-10; end
+assert(max(abs(double(a(:)) - double(b(:)))) <= tol, 'off by %g', max(abs(double(a(:)) - double(b(:)))));
+end
+function fclose_after(f, t), h = fopen(f, 'w'); fprintf(h, '%s\n', t{:}); fclose(h); end
+function s = lasts(f), s = []; try, f(); catch s, end, assert(~isempty(s)); end
