@@ -320,6 +320,56 @@ impl Ord for Level {
         o.0.total_cmp(&self.0).then(o.1.cmp(&self.1))
     }
 }
+/// Exact squared Euclidean distances: down the columns, then a lower envelope of parabolas along the rows.
+fn distance(a: &[f64], r: usize, c: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut d = vec![f64::INFINITY; r * c];
+    let mut near = vec![0.0; r * c];
+    for j in 0..c {
+        let on: Vec<usize> = (0..r).filter(|i| a[i + j * r] != 0.0).collect();
+        let mut k = 0;
+        for i in 0..r {
+            while k + 1 < on.len() && on[k + 1].abs_diff(i) < on[k].abs_diff(i) {
+                k += 1;
+            }
+            if let Some(p) = on.get(k) {
+                d[i + j * r] = (p.abs_diff(i) as f64).powi(2);
+                near[i + j * r] = (p + j * r + 1) as f64;
+            }
+        }
+    }
+    let (mut hull, mut from): (Vec<usize>, Vec<f64>) = (vec![], vec![]);
+    for i in 0..r {
+        (hull.clear(), from.clear());
+        let f = |j: usize| d[i + j * r];
+        for q in (0..c).filter(|q| f(*q).is_finite()) {
+            let mut s = f64::NEG_INFINITY;
+            while let (Some(&p), Some(&z)) = (hull.last(), from.last()) {
+                s = ((f(q) + (q * q) as f64) - (f(p) + (p * p) as f64)) / (2.0 * (q - p) as f64);
+                if s > z {
+                    break;
+                }
+                (hull.pop(), from.pop());
+                s = f64::NEG_INFINITY;
+            }
+            (hull.push(q), from.push(s));
+        }
+        let mut k = 0;
+        let row: Vec<(f64, f64)> = (0..c).map(|j| {
+            if hull.is_empty() {
+                return (f64::INFINITY, 0.0);
+            }
+            while k + 1 < hull.len() && from[k + 1] < j as f64 {
+                k += 1;
+            }
+            let p = hull[k];
+            ((p.abs_diff(j) as f64).powi(2) + f(p), near[i + p * r])
+        }).collect();
+        for (j, (v, w)) in row.into_iter().enumerate() {
+            (d[i + j * r], near[i + j * r]) = (v, w);
+        }
+    }
+    (d, near)
+}
 /// Raise every regional minimum that does not reach the border (flooding from the border).
 fn fill_holes(a: &[f64], r: usize, c: usize, conn: usize) -> Vec<f64> {
     let mut o = vec![f64::INFINITY; a.len()];
@@ -1174,6 +1224,48 @@ pub fn register(t: &mut Table) {
         let x = num(&a[0])?;
         la::need_2d(x)?;
         one(Tensor::with_class(x.dims.clone(), fill_holes(&x.re, x.rows(), x.cols(), a[1].scalar()? as usize), x.class))
+    });
+    // Grow the marker under the mask until nothing changes: two raster scans, then a queue for the rest.
+    def!(t, "imreconstruct", 2, 3, |it, a, n| {
+        let (m, k) = (num(&a[0])?, num(&a[1])?);
+        la::need_2d(k)?;
+        if m.dims != k.dims {
+            return err("The marker and the mask must have the same size.");
+        }
+        let nb = around(a.get(2).map_or(Ok(8.0), |v| v.scalar())? as usize);
+        let (r, c) = (k.rows() as isize, k.cols() as isize);
+        let mut o: Vec<f64> = m.re.iter().zip(&k.re).map(|(a, b)| a.min(*b)).collect();
+        let at = |p: usize, d: &(isize, isize)| {
+            let (i, j) = (p as isize % r + d.0, p as isize / r + d.1);
+            (i >= 0 && j >= 0 && i < r && j < c).then_some((i + j * r) as usize)
+        };
+        let mut queue = std::collections::VecDeque::new();
+        for back in [false, true] {
+            for q in 0..o.len() {
+                let p = if back { o.len() - 1 - q } else { q };
+                let best = nb.iter().filter_map(|d| at(p, d)).filter(|x| (*x > p) == back).fold(o[p], |v, x| v.max(o[x]));
+                o[p] = best.min(k.re[p]);
+                if back && nb.iter().filter_map(|d| at(p, d)).any(|x| x > p && o[x] < o[p] && o[x] < k.re[x]) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        while let Some(p) = queue.pop_front() {
+            for x in nb.iter().filter_map(|d| at(p, d)) {
+                if o[x] < o[p] && o[x] < k.re[x] {
+                    o[x] = o[p].min(k.re[x]);
+                    queue.push_back(x);
+                }
+            }
+        }
+        one(Tensor::with_class(k.dims.clone(), o, k.class))
+    });
+    // edt_(BW): squared distance to the nearest nonzero pixel and its index
+    def!(t, "edt_", 1, 1, |it, a, n| {
+        let x = num(&a[0])?;
+        la::need_2d(x)?;
+        let (d, i) = distance(&x.re, x.rows(), x.cols());
+        Ok(vec![Tensor::new(x.dims.clone(), d).into(), Tensor::new(x.dims.clone(), i).into()])
     });
     // boundaries_(BW, conn): one [row col] list for every region
     def!(t, "boundaries_", 2, 2, |it, a, n| {

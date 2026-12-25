@@ -640,6 +640,15 @@ fn fminsearch(it: &mut Interp, f: &Value, x0: &Tensor, opts: Option<&Value>) -> 
     Ok((s[0].0.clone(), s[0].1, false, iters, evals))
 }
 
+fn fft2(a: &[Value], inverse: bool) -> R<Vec<Value>> {
+    let size = |k: usize| a.get(k).map(|v| v.index_size()).transpose();
+    if a.len() == 2 {
+        return err("Give both the number of rows and the number of columns.");
+    }
+    let (r, c) = (size(1)?, size(2)?);
+    check_size(&[r.unwrap_or(1), c.unwrap_or(1)])?;
+    one(fft_dim(&fft_dim(num(&a[0])?, r, Some(0), inverse), c, Some(1), inverse))
+}
 pub fn register(t: &mut Table) {
     def!(t, "det", 1, 1, |it, a, n| {
         let d = la::det(num(&a[0])?)?;
@@ -891,7 +900,19 @@ pub fn register(t: &mut Table) {
         d.push(a.get(1).map_or(Ok(0.0), |v| v.scalar())?);
         one(Tensor::row(d))
     });
-    def!(t, "conv2", 2, 3, |it, a, n| {
+    def!(t, "conv2", 2, 4, |it, a, n| {
+        // conv2(u, v, A): columns with u, then rows with v
+        if a.len() > 2 && !a[2].is_text() {
+            let kernel = |v: &Value, row: bool| -> R<Value> { let t = num(v)?; Ok(if row { Tensor::row(t.re.clone()) } else { Tensor::col(t.re.clone()) }.into()) };
+            let mut rest = a.split_off(2);
+            let (u, v) = (kernel(&a[0], false)?, kernel(&a[1], true)?);
+            let shape = rest.split_off(1);
+            let first = it.call("conv2", [vec![rest.remove(0), u], shape.clone()].concat(), 1)?.remove(0);
+            return it.call("conv2", [vec![first, v], shape].concat(), 1);
+        }
+        if a.len() > 3 {
+            return err("Too many input arguments.");
+        }
         let (x, y) = (num(&a[0])?, num(&a[1])?);
         let (m, c, p, q) = (x.rows(), x.cols(), y.rows(), y.cols());
         if x.re.is_empty() || y.re.is_empty() {
@@ -939,8 +960,8 @@ pub fn register(t: &mut Table) {
     }
     def!(t, "fft", 1, 3, |it, a, n| dofft(&a, false));
     def!(t, "ifft", 1, 3, |it, a, n| dofft(&a, true));
-    def!(t, "fft2", 1, 1, |it, a, n| one(fft_dim(&fft_dim(num(&a[0])?, None, Some(0), false), None, Some(1), false)));
-    def!(t, "ifft2", 1, 1, |it, a, n| one(fft_dim(&fft_dim(num(&a[0])?, None, Some(0), true), None, Some(1), true)));
+    def!(t, "fft2", 1, 3, |it, a, n| fft2(&a, false));
+    def!(t, "ifft2", 1, 3, |it, a, n| fft2(&a, true));
     fn shift(it: &mut Interp, a: Vec<Value>, up: bool) -> R<Vec<Value>> {
         let mut v = a[0].clone();
         for (k, d) in a[0].dims().iter().enumerate() {

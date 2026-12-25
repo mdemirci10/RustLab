@@ -24,6 +24,6 @@ scripts!(language, matrices, text, containers, numeric, errors, files, models);
 scripts!(classes, sparse, tables);
 scripts!(symbolic);
 scripts!(images, matfiles);
-scripts!(control, signal, stats, optim);
+scripts!(control, signal, stats, optim, imaging);
 scripts!(slx, blocks);
 scripts!(ui, mex);

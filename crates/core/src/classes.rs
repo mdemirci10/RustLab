@@ -344,6 +344,7 @@ const LIB: &[(&str, &str)] = &[
     ("ProbDist", include_str!("builtins/classes/ProbDist.m")),
     ("fittype", include_str!("builtins/classes/fittype.m")),
     ("cfit", include_str!("builtins/classes/cfit.m")),
+    ("strel", include_str!("builtins/classes/strel.m")),
     ("LinearModel", include_str!("builtins/classes/LinearModel.m")),
 ];
 
