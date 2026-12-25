@@ -103,7 +103,9 @@ fn damaged_data_files_never_panic() {
         path("ours.mat")
     ));
     let fixture = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let seeds = [std::fs::read(path("old.mat")).unwrap(), std::fs::read(path("ours.mat")).unwrap(), fixture("mat73.mat"), fixture("new.h5")];
+    s.run(&format!("x = uint8(magic(8)); m = jet(65); for f = {{'png', 'bmp', 'tif', 'gif', 'jpg'}}, imwrite(x, m, ['{}.' f{{1}}]); end, imwrite(cat(3, x, x, x), '{}');", path("p"), path("rgb.png")));
+    let mut seeds = vec![std::fs::read(path("old.mat")).unwrap(), std::fs::read(path("ours.mat")).unwrap(), fixture("mat73.mat"), fixture("new.h5"), fixture("moving.gif"), fixture("palette.tif")];
+    seeds.extend(["p.png", "p.bmp", "p.tif", "p.gif", "p.jpg", "rgb.png"].map(|n| std::fs::read(path(n)).unwrap()));
     let sets = ["single_chunk", "fixed", "paged", "tree", "grow", "grow2", "filled", "implicit", "compact", "bool", "complex", "texts", "ragged", "table", "committed", "many/item031"];
     let bad = path("bad.mat");
     let rounds: usize = std::env::var("DAMAGE_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(400);
@@ -127,7 +129,7 @@ fn damaged_data_files_never_panic() {
                 b.truncate(next(b.len()));
             }
             std::fs::write(&bad, &b).unwrap();
-            let c = if k == 3 && round % 4 > 0 { format!("x = h5read('{bad}', '/{}'); h5info('{bad}');", sets[next(sets.len())]) } else { format!("x = load('{bad}');") };
+            let c = if k == 3 && round % 4 > 0 { format!("x = h5read('{bad}', '/{}'); h5info('{bad}');", sets[next(sets.len())]) } else if k > 3 { format!("[x, m, a] = imread('{bad}'); imfinfo('{bad}');") } else { format!("x = load('{bad}');") };
             let start = Instant::now();
             let e = std::panic::catch_unwind(AssertUnwindSafe(|| s.try_run(&c).1));
             match e {

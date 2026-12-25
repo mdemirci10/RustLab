@@ -6,9 +6,15 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["png"]
-# PNG export of figures; the rest of the crate has no dependencies.
+default = ["png", "images"]
+# PNG export of figures; without this and the next feature the crate has no dependencies.
 png = ["dep:resvg"]
+# imread, imwrite and imfinfo. The png, gif and tiff crates, which image itself uses, give access to colour maps and frames.
+images = ["dep:image", "dep:png", "dep:gif", "dep:tiff"]
 
 [dependencies]
 resvg = { version = "0.47", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["bmp", "jpeg"] }
+png = { version = "0.18", optional = true }
+gif = { version = "0.14", optional = true }
+tiff = { version = "0.11", optional = true }

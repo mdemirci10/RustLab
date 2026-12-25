@@ -349,7 +349,7 @@ function comet(varargin), plot(varargin{:}); end
 function fsurf(f, r, varargin), if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r); surf(x, y, f(x, y)); end
 function fmesh(f, r, varargin), if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r); mesh(x, y, f(x, y)); end
 function fcontour(f, r, varargin), if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r); contour(x, y, f(x, y)); end
-function fimplicit(f, r, varargin), if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r, 150); contour(x, y, f(x, y), [0 0], 'b'); end
+function fimplicit(f, r, varargin), if isnumeric(f), error('The first argument must be a function such as @(x, y) x.^2 + y.^2 - 1.'); end, if nargin < 2, r = [-5 5]; end, [x, y] = fgrid(r, 150); contour(x, y, f(x, y), [0 0], 'b'); end
 function [x, y] = fgrid(r, n)
     if nargin < 2, n = 40; end
     if numel(r) == 2, r = [r r]; end

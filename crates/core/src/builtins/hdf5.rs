@@ -1065,6 +1065,9 @@ impl<'a> File<'a> {
             }
             return Ok(StructArr { keys, elems: Arr::new(dims, e), cls: None }.into());
         }
+        if !m.iter().any(|m| m.0 == 8) {
+            return unknown();
+        }
         let d = self.dataset(&m)?;
         if number("MATLAB_empty")?.is_some_and(|x| x != 0.0) {
             // The values of an empty array are its size.

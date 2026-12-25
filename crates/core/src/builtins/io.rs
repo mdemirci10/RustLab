@@ -373,6 +373,7 @@ pub fn register(t: &mut Table) {
     });
     def!(t, "load", 0, 99, |it, a, n| {
         let mut w: Vec<String> = a.iter().map(|v| v.str()).collect::<R<_>>()?;
+        let mat = w.iter().any(|s| s.eq_ignore_ascii_case("-mat"));
         w.retain(|s| !s.starts_with('-'));
         let name = if w.is_empty() { "matlab.mat".to_string() } else { w.remove(0) };
         let mut p = PathBuf::from(&name);
@@ -380,7 +381,7 @@ pub fn register(t: &mut Table) {
             p = mat_path(&name);
         }
         let b = std::fs::read(&p).map_err(|_| MError::new("MATLAB:load:couldNotReadFile", format!("Unable to find file or directory '{name}'.")))?;
-        if p.extension().is_none_or(|e| e != "mat") {
+        if !mat && p.extension().is_none_or(|e| e != "mat") && !b.starts_with(b"MATLAB ") && !hdf5::is_hdf5(&b) {
             let t = read_table(&p.display().to_string(), None)?;
             if n > 0 {
                 return one(t);
@@ -426,7 +427,7 @@ pub fn register(t: &mut Table) {
     });
     def!(t, "ls" | "dir", 0, 1, |it, a, n| {
         let s = a.first().map_or(Ok(".".to_string()), |v| v.str())?;
-        let (d, pat) = if s.contains('*') { let p = Path::new(&s); (p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(), p.file_name().unwrap_or_default().to_string_lossy().into_owned()) } else { (PathBuf::from(&s), "*".into()) };
+        let (d, pat) = if s.contains('*') || Path::new(&s).is_file() { let p = Path::new(&s); (p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(), p.file_name().unwrap_or_default().to_string_lossy().into_owned()) } else { (PathBuf::from(&s), "*".into()) };
         let mut e: Vec<_> = std::fs::read_dir(&d).map_err(|e| io_err(e, &s))?.flatten().filter(|e| super::lang::wildcard(&pat, &e.file_name().to_string_lossy())).collect();
         e.sort_by_key(|e| e.file_name());
         if n > 0 {

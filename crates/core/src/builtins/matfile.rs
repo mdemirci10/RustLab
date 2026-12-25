@@ -85,8 +85,10 @@ fn matrix(name: &str, v: &Value) -> Option<Vec<u8>> {
             let t = &utf16(t);
             let logical = t.class == Class::Logical;
             let (_, mx, mi) = if logical { NAMES[3] } else { *NAMES.iter().find(|n| n.0 == t.class)? };
+            // Some readers cut "uint16" text to 8 bits, so say that it is UTF-16 where it matters.
+            let ty = if t.class == Class::Char && t.re.iter().any(|c| *c > 127.0) { 17 } else { mi };
             head(&mut b, mx, (logical as u8) << 1 | (t.im.is_some() as u8) << 3, &t.dims);
-            tag(&mut b, mi, &pack(&t.re, mi));
+            tag(&mut b, ty, &pack(&t.re, mi));
             if let Some(im) = &t.im {
                 tag(&mut b, mi, &pack(im, mi));
             }
@@ -155,6 +157,8 @@ pub fn write(vars: &[(String, Value)]) -> (Vec<u8>, Vec<String>) {
 struct Rd<'a> {
     b: &'a [u8],
     p: usize,
+    /// Big-endian, as old Sun, SGI and PowerPC machines wrote.
+    big: bool,
 }
 fn bad<T>() -> R<T> {
     err_id("MATLAB:load:unableToReadMatFile", "Unable to read MAT-file. The file is damaged or is not a MAT-file. Use an intact copy, or give text files another extension than .mat.")
@@ -162,7 +166,7 @@ fn bad<T>() -> R<T> {
 impl<'a> Rd<'a> {
     fn u32(&self, p: usize) -> R<u32> {
         match self.b.get(p..p + 4) {
-            Some(x) => Ok(u32::from_le_bytes(x.try_into().unwrap())),
+            Some(x) => Ok(if self.big { u32::from_be_bytes } else { u32::from_le_bytes }(x.try_into().unwrap())),
             None => bad(),
         }
     }
@@ -184,8 +188,8 @@ impl<'a> Rd<'a> {
         Ok((t, d))
     }
 }
-fn unpack(t: u32, d: &[u8]) -> R<Vec<f64>> {
-    macro_rules! g { ($ty:ty) => { d.chunks_exact(std::mem::size_of::<$ty>()).map(|x| <$ty>::from_le_bytes(x.try_into().unwrap()) as f64).collect() }; }
+fn unpack(t: u32, d: &[u8], big: bool) -> R<Vec<f64>> {
+    macro_rules! g { ($ty:ty) => { d.chunks_exact(std::mem::size_of::<$ty>()).map(|x| if big { <$ty>::from_be_bytes } else { <$ty>::from_le_bytes }(x.try_into().unwrap()) as f64).collect() }; }
     Ok(match t {
         1 => g!(i8),
         2 => g!(u8),
@@ -201,24 +205,22 @@ fn unpack(t: u32, d: &[u8]) -> R<Vec<f64>> {
         _ => return bad(),
     })
 }
-fn parse_matrix(d: &[u8], depth: usize) -> R<(String, Value)> {
+fn parse_matrix(d: &[u8], depth: usize, big: bool) -> R<(String, Value)> {
     if depth > 200 {
         return bad();
     }
     if d.is_empty() {
         return Ok((String::new(), Value::empty()));
     }
-    let mut r = Rd { b: d, p: 0 };
+    let mut r = Rd { b: d, p: 0, big };
     let (_, f) = r.next()?;
-    if f.len() < 4 {
-        return bad();
-    }
-    let (class, flags) = (f[0], f[1]);
+    let f = Rd { b: f, p: 0, big }.u32(0)?;
+    let (class, flags) = (f as u8, (f >> 8) as u8);
     if !matches!(class, 1 | 2 | 4..=15) {
         return err_id(UNKNOWN_CLASS, "");
     }
     let (t, x) = r.next()?;
-    let dims: Vec<usize> = unpack(t, x)?.iter().map(|x| *x as usize).collect();
+    let dims: Vec<usize> = unpack(t, x, big)?.iter().map(|x| *x as usize).collect();
     if dims.len() < 2 || dims.len() > 32 || check_size(&dims).is_err() && class != 5 {
         return bad();
     }
@@ -228,7 +230,7 @@ fn parse_matrix(d: &[u8], depth: usize) -> R<(String, Value)> {
     let fits = |r: &Rd, n: usize| if n > (d.len() - r.p.min(d.len())) / 8 { bad() } else { Ok(()) };
     let sub = |r: &mut Rd| -> R<Value> {
         let (t, d) = r.next()?;
-        if t != 14 { bad() } else { Ok(parse_matrix(d, depth + 1)?.1) }
+        if t != 14 { bad() } else { Ok(parse_matrix(d, depth + 1, big)?.1) }
     };
     let v = match class {
         1 => {
@@ -238,22 +240,25 @@ fn parse_matrix(d: &[u8], depth: usize) -> R<(String, Value)> {
         }
         2 => {
             let (t, x) = r.next()?;
-            let w = unpack(t, x)?.first().copied().unwrap_or(32.0) as usize;
+            let w = unpack(t, x, big)?.first().copied().unwrap_or(32.0) as usize;
             let keys: Vec<Rc<str>> = r.next()?.1.chunks(w.max(1)).map(|k| Rc::from(&*String::from_utf8_lossy(k.split(|b| *b == 0).next().unwrap_or(&[])))).collect();
-            fits(&r, n.saturating_mul(keys.len().max(1)))?;
+            if keys.is_empty() && n > 1 << 20 {
+                return bad();
+            }
+            fits(&r, n.saturating_mul(keys.len()))?;
             let e = (0..n).map(|_| keys.iter().map(|_| sub(&mut r)).collect()).collect::<R<Vec<Vec<Value>>>>()?;
             StructArr { keys, elems: Arr::new(dims, e), cls: None }.into()
         }
         4 | 6..=15 => {
             let c = if flags & 2 != 0 { Class::Logical } else { NAMES.iter().find(|x| x.1 == class).unwrap().0 };
             let (t, x) = r.next()?;
-            let re = unpack(t, x)?;
+            let re = unpack(t, x, big)?;
             if re.len() != n {
                 return bad();
             }
             let im = if flags & 8 != 0 {
                 let (t, x) = r.next()?;
-                Some(unpack(t, x)?)
+                Some(unpack(t, x, big)?)
             } else {
                 None
             };
@@ -264,8 +269,12 @@ fn parse_matrix(d: &[u8], depth: usize) -> R<(String, Value)> {
             if c == Class::Char { utf16_join(t) } else { t }.into()
         }
         5 => {
-            let mut list = || -> R<Vec<f64>> { let (t, x) = r.next()?; unpack(t, x) };
-            let (ir, jc, re) = (list()?, list()?, list()?);
+            let mut list = || -> R<Vec<f64>> { let (t, x) = r.next()?; unpack(t, x, big) };
+            let (ir, jc) = (list()?, list()?);
+            // MATLAB labels logical values as double though they take one byte each.
+            let (t, x) = r.next()?;
+            let re = unpack(if flags & 2 != 0 && t == 9 && x.len() < 8 * jc.last().map_or(0, |n| *n as usize) { 2 } else { t }, x, big)?;
+            let mut list = || -> R<Vec<f64>> { let (t, x) = r.next()?; unpack(t, x, big) };
             let im = if flags & 8 != 0 { Some(list()?) } else { None };
             if jc.len() != dims[1] + 1 {
                 return bad();
@@ -281,26 +290,32 @@ pub fn read(b: &[u8]) -> R<(Vec<(String, Value)>, Vec<String>)> {
     if super::hdf5::is_hdf5(b) {
         return super::hdf5::read(b);
     }
-    if b.len() < 128 || &b[126..128] != b"IM" || b[125] != 1 {
+    // Version 4 has no text header, but five small integers and then a name.
+    let old = |f: fn([u8; 4]) -> u32| b.len() >= 20 && [0, 4, 8, 12, 16].iter().zip([5000, 1 << 28, 1 << 28, 2, 64]).all(|(p, top)| f(b[*p..p + 4].try_into().unwrap()) < top);
+    if old(u32::from_le_bytes) || old(u32::from_be_bytes) {
+        return err_id("MATLAB:load:unableToReadMatFile", "This is a version 4 MAT-file. Load it in MATLAB or Octave and save it again with '-v7'.");
+    }
+    let big = b.get(124..128) == Some(b"\x01\x00MI");
+    if !big && b.get(124..128) != Some(b"\x00\x01IM") {
         return bad();
     }
-    let mut r = Rd { b, p: 128 };
+    let mut r = Rd { b, p: 128, big };
     let (mut o, mut skipped) = (vec![], vec![]);
     while r.p + 8 <= b.len() {
         let (t, d) = r.next()?;
         let un;
         let (t, d) = if t == 15 {
             un = inflate(d.get(2..).unwrap_or(&[])).ok_or_else(|| MError::new("", "Corrupt compressed data in MAT-file."))?;
-            Rd { b: &un, p: 0 }.next()?
+            Rd { b: &un, p: 0, big }.next()?
         } else {
             (t, d)
         };
         if t == 14 {
-            match parse_matrix(d, 0) {
+            match parse_matrix(d, 0, big) {
                 // Unnamed trailing elements hold MATLAB's internal subsystem data.
                 Ok((n, _)) if n.is_empty() => {}
                 Ok(v) => o.push(v),
-                Err(e) if e.id == UNKNOWN_CLASS => skipped.push(name_of(d)),
+                Err(e) if e.id == UNKNOWN_CLASS => skipped.push(name_of(d, big)),
                 Err(e) => return Err(e),
             }
         }
@@ -309,9 +324,9 @@ pub fn read(b: &[u8]) -> R<(Vec<(String, Value)>, Vec<String>)> {
     Ok((o, skipped))
 }
 /// The name of a matrix element, which opaque objects keep in another place than the others.
-fn name_of(d: &[u8]) -> String {
-    let mut r = Rd { b: d, p: 0 };
-    let class = r.next().map_or(0, |f| f.1.first().copied().unwrap_or(0));
+fn name_of(d: &[u8], big: bool) -> String {
+    let mut r = Rd { b: d, p: 0, big };
+    let class = r.next().and_then(|f| Rd { b: f.1, p: 0, big }.u32(0)).unwrap_or(0) as u8;
     if class != 17 {
         let _ = r.next();
     }
