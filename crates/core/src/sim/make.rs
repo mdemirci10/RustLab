@@ -912,6 +912,27 @@ impl Builder<'_> {
                 f.source = Some(src.into());
                 Op::Kernel(Box::new(f))
             }
+            "MATLABSystem" => {
+                let class = b.get("System");
+                let Some(c) = a.it.class(class).map_err(|e| from(path, e))?.filter(|c| c.is_a("matlab.System")) else { return a.fail(&format!("'{class}' is not a class derived from matlab.System.")) };
+                let list = |p: &str, n: usize| (1..=n).map(|i| format!("{p}{i}")).collect::<Vec<_>>().join(",");
+                let (u, y) = (list("u", ni), list("y", no));
+                let comma = if ni > 0 { "," } else { "" };
+                let src = format!("function [{y}] = step_({u}{comma}c, p)\npersistent o\nif isempty(o), o = feval(c); for k = 1:2:numel(p), o.(p{{k}}) = p{{k + 1}}; end, end\n[{y}] = step(o{comma}{u});\nend");
+                let mut props = vec![];
+                for (n, v) in b.params.iter().filter(|p| c.props.iter().any(|q| *q.name == *p.0)) {
+                    props.push(n.as_str().into());
+                    // Text settings of a class are not expressions.
+                    props.push(match eval_in(a.it, a.vars, v) {
+                        Err(e) if e.id == "RustLab:interrupt" => return Err(e),
+                        r => r.unwrap_or(v.as_str().into()),
+                    });
+                }
+                let mut f = Calls::new(crate::interp::function_from(&src).map_err(|e| from(path, e))?, no);
+                f.fixed = vec![(usize::MAX, class.into()), (usize::MAX, Value::cell_row(props))];
+                (f.keeps, f.source) = (true, Some(src));
+                Op::Kernel(Box::new(f))
+            }
             "S-Function" => {
                 let (f, r) = sfun::level1(a.it, a.vars, b, path)?;
                 rate = r;

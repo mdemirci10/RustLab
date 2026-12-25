@@ -56,3 +56,10 @@ function r = typespec_(t)
         otherwise, r = [strcmp(t.Signedness, 'Signed'), t.WordLength, t.Slope, t.Bias];
     end
 end
+function sysrun_(full, plain)
+    % setupImpl may leave out the inputs.
+    try, full(); catch e
+        if ~strcmp(e.identifier, 'MATLAB:TooManyInputs'), rethrow(e); end
+        plain();
+    end
+end

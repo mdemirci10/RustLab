@@ -102,7 +102,7 @@ impl Reading<'_> {
             n.given = Some((c("in"), c("out")));
         }
         // Where the settings tell the ports, a second source would only disagree.
-        if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference"].contains(&n.kind.as_str()) {
+        if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference", "MATLABSystem"].contains(&n.kind.as_str()) {
             n.given = None;
         }
         n.sid = get("SID").map(String::from);

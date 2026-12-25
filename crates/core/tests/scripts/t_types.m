@@ -60,3 +60,15 @@ close_system('hl', 0);
 warning('a:b', 'first'); [m, id] = lastwarn; assert(strcmp(m, 'first') && strcmp(id, 'a:b'));
 lastwarn(''); assert(isempty(lastwarn));
 lastwarn('own', 'x:y'); [m, id] = lastwarn; assert(strcmp(m, 'own') && strcmp(id, 'x:y'));
+
+%% System objects, on their own and as a block
+a = Accumulator('Gain', 2);
+assert(~isLocked(a) && a(1, 2) == 6 && isLocked(a)); [y, n] = step(a, 1, 1); assert(y == 10 && n == 1);
+a.Gain = 3; assert(a.Gain == 3 && a(0, 1) == 13); reset(a); assert(a(0, 1) == 3); release(a); assert(~isLocked(a));
+new_system('so'); add_block('built-in/DigitalClock', 'so/c', 'SampleTime', '1'); add_block('built-in/Constant', 'so/k', 'Value', '1');
+add_block('simulink/User-Defined Functions/MATLAB System', 'so/s', 'System', 'Accumulator', 'Gain', '2');
+add_block('built-in/Outport', 'so/y'); add_block('built-in/Outport', 'so/n');
+add_line('so', {'c/1', 'k/1', 's/1', 's/2'}, {'s/1', 's/2', 'y/1', 'n/1'});
+for k = 1:2, o = sim('so', 'StopTime', '3'); assert(isequal(o.yout{1}.Values.Data, [2; 6; 12; 20])); end
+set_param('so/s', 'System', 'onCleanup'); try, sim('so'); error('no'); catch e, assert(contains(e.message, 'matlab.System')); end
+close_system('so', 0);

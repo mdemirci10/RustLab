@@ -118,7 +118,7 @@ fn set_block(b: &mut Block, n: &str, v: &Value) -> R<()> {
                     return err_id("Simulink:Commands:SetParamInvArg", format!("Invalid setting '{s}' for parameter '{}'. Use one of: {}.", p.name, p.choices.join(", ")));
                 }
                 b.set(n, hit.copied().unwrap_or(&s));
-            } else if spec(&b.kind).is_some() {
+            } else if spec(&b.kind).is_some() && b.kind != "MATLABSystem" {
                 return err_id("Simulink:Commands:ParamUnknown", format!("{} block does not have a parameter named '{n}'.", b.kind));
             } else {
                 b.set(n, &s);
@@ -967,7 +967,7 @@ pub fn register(t: &mut Table) {
             model.dirty = true;
             it.sim.dirty = true;
         }
-        if !at.is_empty() && a[1..].iter().step_by(2).any(|k| k.str_opt().is_some_and(|k| ["functionname", "parameters", "modelname"].contains(&k.to_lowercase().as_str()))) {
+        if !at.is_empty() && a[1..].iter().step_by(2).any(|k| k.str_opt().is_some_and(|k| ["functionname", "parameters", "modelname", "system"].contains(&k.to_lowercase().as_str()))) {
             ports_of(it, &p)?;
         }
         if run {
@@ -1341,6 +1341,10 @@ fn ports_of(it: &mut Interp, path: &str) -> R<()> {
     let b = it.sim.models[&m].system(up).unwrap().blocks[id].clone();
     let given = match b.kind.as_str() {
         "S-Function" | "M-S-Function" => sfun::ports(it, &b, path),
+        "MATLABSystem" => it.class(b.get("System")).ok().flatten().and_then(|c| {
+            let f = c.methods.get("stepImpl")?.func.def.clone();
+            Some((f.params.len().saturating_sub(1), f.outs.len()))
+        }),
         "ModelReference" => other_model(it, b.get("ModelName").trim_end_matches(".slx").trim_end_matches(".mdl"), it.sim.models[&m].path.clone().as_ref()).map(|m| (m.root.count("Inport"), m.root.count("Outport"))),
         _ => return Ok(()),
     };
