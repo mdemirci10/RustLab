@@ -289,6 +289,9 @@ pub fn negate(v: &Value) -> R<Value> {
     Ok(r.fit_class(class).into())
 }
 pub fn not(v: &Value) -> R<Value> {
+    if let Value::Sym(s) = v {
+        return Ok(crate::sym::not(s));
+    }
     if let Value::Sparse(s) = v {
         return crate::sparse::from_value(&not(&s.full()?.into())?);
     }

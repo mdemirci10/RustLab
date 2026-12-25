@@ -343,6 +343,8 @@ fn command_args(word: &str, rest: &[char]) -> Option<(Vec<String>, usize)> {
             }
         } else {
             match ch {
+                // `syms f(x,y)`
+                ',' if word == "syms" && cur.contains('(') && !cur.contains(')') => cur.push(ch),
                 '\n' | '\r' | ';' | ',' | '%' => break,
                 '\'' => {
                     quote = true;

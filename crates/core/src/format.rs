@@ -692,7 +692,8 @@ pub fn display(name: &str, v: &Value, f: &Format) -> String {
         Value::Struct(_) => format!("{head}{} with fields:\n{nl}{}{nl}", header(v), body(v, f)),
         Value::Func(_) => format!("{head}  function_handle with value:\n{nl}{}{nl}", body(v, f)),
         Value::Map(_) => format!("{head}  Map with properties:\n{nl}{}{nl}", body(v, f)),
-        Value::Sparse(_) | Value::Sym(_) | Value::Obj(_) => format!("{head}{}{nl}", body(v, f)),
+        Value::Sym(s) => format!("{nl}{} =\n{nl}{}{nl}", crate::sym::display_name(name, s), body(v, f)),
+        Value::Sparse(_) | Value::Obj(_) => format!("{head}{}{nl}", body(v, f)),
     }
 }
 

@@ -1070,6 +1070,7 @@ impl Interp {
                 Ok(t.re[0] != 0.0)
             }
             Value::Sparse(s) if s.m * s.n == 1 => Ok(!s.re.is_empty()),
+            Value::Sym(s) if s.data.len() == 1 => v.is_true(),
             Value::Obj(o) if o.number().is_some_and(|t| t.is_scalar()) => v.is_true(),
             _ => err_id("MATLAB:nonLogicalConditional", "Operands to the logical AND (&&) and OR (||) operators must be convertible to logical scalar values. Use the ANY or ALL functions to reduce operands to logical scalar values."),
         }
@@ -1376,6 +1377,12 @@ impl Interp {
     }
     /// Call a function of the program itself, passing over the user's own.
     pub fn call_builtin(&mut self, n: &str, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
+        if args.iter().any(|a| matches!(a, Value::Sym(_))) {
+            if let Some(mut r) = crate::sym::function(self, n, &args, nargout)? {
+                r.truncate(nargout.max(1));
+                return Ok(r);
+            }
+        }
         if let Some(b) = self.builtins.get(n).copied() {
             let mut args = args;
             if args.iter().any(|a| matches!(a, Value::Sparse(_))) {
