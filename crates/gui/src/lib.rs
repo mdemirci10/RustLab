@@ -2,10 +2,14 @@
 mod canvas;
 mod engine;
 mod highlight;
+mod icons;
+mod panels;
+mod ribbon;
 #[cfg(test)]
 mod tests;
 
 use canvas::FigView;
+use icons::Icon;
 use eframe::egui::{self, text::CCursor, Color32, FontId, Key, KeyboardShortcut, Modifiers, RichText, TextStyle};
 use engine::{Engine, Event, Var};
 use std::collections::BTreeMap;
@@ -38,6 +42,13 @@ enum Ask {
     Quit,
 }
 
+/// Panels the user can hide.
+struct Show {
+    files: bool,
+    vars: bool,
+    command: bool,
+}
+
 pub struct App {
     engine: Engine,
     // Command window
@@ -64,6 +75,22 @@ pub struct App {
     cur: usize,
     next_id: u64,
     selection: String,
+    /// First and last line touched by the editor's selection.
+    caret_lines: (usize, usize),
+    /// Lines to select again after a button changed them.
+    reselect: Option<(usize, usize)>,
+    editing: bool,
+    // Toolstrip
+    tab: ribbon::Tab,
+    ribbon_open: bool,
+    folded_before: bool,
+    show: Show,
+    /// Workspace variables chosen for plotting, in click order.
+    picked: Vec<String>,
+    picked_file: Option<String>,
+    new_figure: bool,
+    trail: Vec<PathBuf>,
+    trail_at: usize,
     message: Option<String>,
     ask: Option<Ask>,
     quitting: bool,
@@ -107,6 +134,18 @@ impl App {
             cur: 0,
             next_id: 0,
             selection: String::new(),
+            caret_lines: (0, 0),
+            reselect: None,
+            editing: false,
+            tab: ribbon::Tab::Home,
+            ribbon_open: true,
+            folded_before: true,
+            show: Show { files: true, vars: true, command: true },
+            picked: vec![],
+            picked_file: None,
+            new_figure: false,
+            trail: vec![],
+            trail_at: 0,
             message: None,
             ask: None,
             quitting: false,
@@ -118,6 +157,7 @@ impl App {
         }
         if a.docs.is_empty() {
             a.new_doc();
+            a.tab = ribbon::Tab::Home;
         }
         a
     }
@@ -209,6 +249,7 @@ impl App {
                     }
                     (self.vars, self.names) = (vars, names);
                     self.cwd = std::env::current_dir().unwrap_or_default();
+                    self.visited();
                     self.list_files();
                 }
                 Event::Quit => {
@@ -284,10 +325,12 @@ impl App {
     fn new_doc(&mut self) {
         self.next_id += 1;
         self.docs.push(Doc { id: self.next_id, path: None, text: String::new(), saved: String::new() });
+        self.tab = ribbon::Tab::Editor;
         self.cur = self.docs.len() - 1;
     }
     fn open_doc(&mut self, p: &Path) {
         let p = std::path::absolute(p).unwrap_or(p.into());
+        self.tab = ribbon::Tab::Editor;
         if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&p)) {
             self.cur = i;
             return;
@@ -402,96 +445,6 @@ impl App {
 
     // ---- user interface ----
 
-    fn menu(&mut self, ui: &mut egui::Ui) {
-        let sc = |c: &egui::Context, s: &KeyboardShortcut| c.format_shortcut(s);
-        egui::MenuBar::new().ui(ui, |ui| {
-            let c = ui.ctx().clone();
-            ui.menu_button("File", |ui| {
-                if ui.add(egui::Button::new("New script").shortcut_text(sc(&c, &NEW))).clicked() {
-                    self.new_doc();
-                }
-                if ui.add(egui::Button::new("Open…").shortcut_text(sc(&c, &OPEN))).clicked() {
-                    self.open_dialog();
-                }
-                ui.separator();
-                if ui.add(egui::Button::new("Save").shortcut_text(sc(&c, &SAVE))).clicked() {
-                    self.save(self.cur, false);
-                }
-                if ui.button("Save as…").clicked() {
-                    self.save(self.cur, true);
-                }
-                ui.separator();
-                if ui.button("Quit").clicked() {
-                    c.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button("Run", |ui| {
-                if ui.add_enabled(!self.busy, egui::Button::new("Run script").shortcut_text(sc(&c, &RUN))).clicked() {
-                    self.run_doc();
-                }
-                if ui.add_enabled(!self.busy && !self.selection.is_empty(), egui::Button::new("Run selection").shortcut_text(sc(&c, &RUN_SEL))).clicked() {
-                    self.run_selection();
-                }
-                if ui.add_enabled(self.busy, egui::Button::new("Stop").shortcut_text(sc(&c, &STOP))).clicked() {
-                    self.stop();
-                }
-            });
-            ui.menu_button("View", |ui| {
-                let mut t = c.options(|o| o.theme_preference);
-                for (p, n) in [(egui::ThemePreference::System, "Follow system"), (egui::ThemePreference::Light, "Light"), (egui::ThemePreference::Dark, "Dark")] {
-                    if ui.radio_value(&mut t, p, n).clicked() {
-                        c.set_theme(p);
-                    }
-                }
-                ui.separator();
-                if ui.button("Clear command window").clicked() {
-                    self.lines.clear();
-                    self.open = false;
-                }
-                if ui.add_enabled(!self.busy, egui::Button::new("Clear workspace")).clicked() {
-                    self.pending.clear();
-                    self.exec("clear");
-                }
-            });
-            ui.menu_button("Help", |ui| {
-                if ui.button("Shortcuts and about").clicked() {
-                    self.help = true;
-                }
-            });
-        });
-    }
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if ui.button("New").clicked() {
-                self.new_doc();
-            }
-            if ui.button("Open…").clicked() {
-                self.open_dialog();
-            }
-            if ui.button("Save").clicked() {
-                self.save(self.cur, false);
-            }
-            ui.separator();
-            if ui.add_enabled(!self.busy, egui::Button::new("Run")).on_hover_text("Run the open script (F5)").clicked() {
-                self.run_doc();
-            }
-            if ui.add_enabled(self.busy, egui::Button::new("Stop")).on_hover_text("Stop the running command (Ctrl+C)").clicked() {
-                self.stop();
-            }
-            ui.separator();
-            if ui.add_enabled(!self.busy, egui::Button::new("Up")).on_hover_text("Go to the parent folder").clicked() {
-                if let Some(p) = self.cwd.parent().map(PathBuf::from) {
-                    self.cd(&p);
-                }
-            }
-            if ui.add_enabled(!self.busy, egui::Button::new("Folder…")).on_hover_text("Choose the current folder").clicked() {
-                if let Some(p) = rfd::FileDialog::new().set_directory(&self.cwd).pick_folder() {
-                    self.cd(&p);
-                }
-            }
-            ui.add(egui::Label::new(self.cwd.display().to_string()).truncate());
-        });
-    }
     fn stop(&mut self) {
         self.engine.stop();
         if self.prompt.take().is_some() {
@@ -499,19 +452,36 @@ impl App {
         }
     }
     fn files_ui(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Current folder");
-        ui.separator();
-        let mut go = None;
-        let h = ui.spacing().interact_size.y;
-        egui::ScrollArea::both().id_salt("files").auto_shrink(false).show_rows(ui, h, self.files.len(), |ui, r| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if panels::title(ui, "Current Folder", "", true) {
+            self.show.files = false;
+        }
+        panels::header(ui, &[("Name", 28.0)]);
+        let (mut go, mut pick) = (None, None);
+        egui::ScrollArea::vertical().id_salt("files").auto_shrink(false).show_rows(ui, panels::ROW, self.files.len(), |ui, r| {
             for (n, dir) in &self.files[r] {
-                let t = if *dir { format!("{n}/") } else { n.clone() };
-                let m = *dir || n.ends_with(".m");
-                if ui.add(egui::Button::selectable(false, if m { RichText::new(t) } else { RichText::new(t).weak() })).double_clicked() {
+                let code = n.ends_with(".m");
+                let icon = if *dir {
+                    Icon::Folder
+                } else if code {
+                    Icon::File
+                } else if n.ends_with(".mat") || n.ends_with(".csv") {
+                    Icon::Table
+                } else {
+                    Icon::Page
+                };
+                let resp = panels::row(ui, Some(icon), &[(n, 28.0, false)], self.picked_file.as_ref() == Some(n), !*dir && icon == Icon::Page);
+                if resp.double_clicked() {
                     go = Some((n.clone(), *dir));
+                }
+                if resp.on_hover_text(n).clicked() {
+                    pick = Some(n.clone());
                 }
             }
         });
+        if pick.is_some() {
+            self.picked_file = pick;
+        }
         if let Some((n, dir)) = go {
             let p = self.cwd.join(&n);
             if dir {
@@ -525,44 +495,63 @@ impl App {
         }
     }
     fn vars_ui(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Workspace");
-        ui.separator();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if panels::title(ui, "Workspace", "", true) {
+            self.show.vars = false;
+        }
+        // Columns share the width; the value takes what the others leave.
+        let w = ui.available_width();
+        let name = self.vars.iter().map(|v| v.name.chars().count()).max().unwrap_or(0).clamp(5, 16) as f32 * 7.6 + 40.0;
+        let (class, size) = ((w - 62.0).max(name + 130.0), (w - 128.0).max(name + 64.0));
+        panels::header(ui, &[("Name", 28.0), ("Value", name), ("Size", size), ("Class", class)]);
         if self.vars.is_empty() {
-            ui.weak("Variables you create appear here.");
+            egui::Frame::NONE.inner_margin(8).show(ui, |ui| ui.weak("Variables you create appear here."));
+            ui.allocate_space(ui.available_size());
             return;
         }
-        let mut show = None;
-        egui::ScrollArea::both().id_salt("vars").auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new("vars").num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                for h in ["Name", "Value", "Size", "Class"] {
-                    ui.weak(h);
+        let (mut show, mut pick) = (None, None);
+        egui::ScrollArea::vertical().id_salt("vars").auto_shrink(false).show_rows(ui, panels::ROW, self.vars.len(), |ui, r| {
+            for v in &self.vars[r] {
+                let cols = [(v.name.as_str(), 28.0, true), (v.value.as_str(), name, true), (v.size.as_str(), size, false), (v.class.as_str(), class, false)];
+                let r = panels::row(ui, Some(Icon::Table), &cols, self.picked.contains(&v.name), false);
+                if r.double_clicked() {
+                    show = Some(v.name.clone());
                 }
-                ui.end_row();
-                for v in &self.vars {
-                    if ui.add(egui::Button::selectable(false, RichText::new(&v.name).monospace())).on_hover_text("Double-click to display").double_clicked() {
-                        show = Some(v.name.clone());
-                    }
-                    let s: String = v.value.chars().take(32).collect();
-                    ui.monospace(if s.len() < v.value.len() { s + "…" } else { s });
-                    ui.label(&v.size);
-                    ui.label(&v.class);
-                    ui.end_row();
+                if r.on_hover_text(format!("{} = {}\n{} {}\nClick to select for plotting, double-click to display", v.name, v.value, v.size, v.class)).clicked() {
+                    pick = Some(v.name.clone());
                 }
-            });
+            }
         });
+        if let Some(n) = pick {
+            let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+            if !add {
+                self.picked = vec![n];
+            } else if let Some(i) = self.picked.iter().position(|p| *p == n) {
+                self.picked.remove(i);
+            } else {
+                self.picked.push(n);
+            }
+        }
         if let Some(n) = show.filter(|_| !self.busy) {
             self.pending.clear();
             self.exec(&n);
         }
     }
     fn command_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.strong("Command window");
-            if self.busy {
-                ui.weak(if self.prompt.is_some() { "waiting for input" } else { "running…" });
+        let note = match (self.busy, &self.prompt) {
+            (true, Some(_)) => "waiting for input",
+            (true, None) => "running…",
+            _ => "",
+        };
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if panels::title(ui, "Command Window", note, true) {
+                self.show.command = false;
             }
         });
-        ui.separator();
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 4, top: 2, bottom: 2 }).show(ui, |ui| self.console_ui(ui));
+    }
+    fn console_ui(&mut self, ui: &mut egui::Ui) {
         let dark = ui.visuals().dark_mode;
         let color = |k: Kind| match k {
             Kind::Out => ui.visuals().text_color(),
@@ -576,7 +565,7 @@ impl App {
         let id = ui.make_persistent_id("command_input");
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::both().id_salt("output").auto_shrink(false).stick_to_bottom(true).max_height((ui.available_height() - below).max(40.0)).show_rows(ui, row, self.lines.len(), |ui, r| {
+            egui::ScrollArea::both().id_salt("output").auto_shrink([false, true]).stick_to_bottom(true).max_height((ui.available_height() - below).max(40.0)).show_rows(ui, row, self.lines.len(), |ui, r| {
                 for (k, l) in &self.lines[r] {
                     ui.add(egui::Label::new(RichText::new(if l.is_empty() { " " } else { l }).monospace().color(colors[*k as usize])).extend());
                 }
@@ -600,7 +589,9 @@ impl App {
                 (self.focus_input, self.caret_end) = (true, true);
             }
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
+            // Typed text lines up with the echoed lines above.
+            ui.spacing_mut().item_spacing.x = 0.0;
             let p = match &self.prompt {
                 Some(p) => p.clone(),
                 None if self.pending.is_empty() || self.busy => ">> ".into(),
@@ -630,7 +621,7 @@ impl App {
             }
             let keys = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
             let rows = self.input.split('\n').count().min(6);
-            let mut out = egui::TextEdit::multiline(&mut self.input).id(id).font(TextStyle::Monospace).desired_rows(rows).desired_width(f32::INFINITY).event_filter(keys).interactive(ready).show(ui);
+            let mut out = egui::TextEdit::multiline(&mut self.input).id(id).font(TextStyle::Monospace).desired_rows(rows).desired_width(f32::INFINITY).event_filter(keys).interactive(ready).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).show(ui);
             out.response.response.clone().accessible_name("Command");
             if out.response.changed() {
                 self.completions.clear();
@@ -647,29 +638,24 @@ impl App {
                 ui.memory_mut(|m| m.request_focus(id));
             }
         });
-        // A panel shrinks to its contents, so claim any remainder.
-        ui.allocate_space(ui.available_size());
+        // A panel shrinks to its contents, so claim any remainder. Clicking it goes to the prompt.
+        let left = ui.available_size();
+        if ui.allocate_response(left, egui::Sense::click()).clicked() {
+            self.focus_input = true;
+        }
     }
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let at = self.docs.get(self.cur).and_then(|d| d.path.as_ref()).map_or(String::new(), |p| p.display().to_string());
+        panels::title(ui, "Editor", &at, false);
+        let docs: Vec<_> = self.docs.iter().map(|d| (d.name(), d.path.as_ref().map_or(String::new(), |p| p.display().to_string()), d.dirty())).collect();
         let mut close = None;
-        egui::ScrollArea::horizontal().id_salt("tabs").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (i, d) in self.docs.iter().enumerate() {
-                    let n = if d.dirty() { format!("{} •", d.name()) } else { d.name() };
-                    let r = ui.selectable_label(i == self.cur, n);
-                    if r.clicked() {
-                        self.cur = i;
-                    }
-                    if let Some(p) = &d.path {
-                        r.on_hover_text(p.display().to_string());
-                    }
-                    if ui.add(egui::Button::new("×").small().frame(false)).on_hover_text("Close").clicked() {
-                        close = Some(i);
-                    }
-                    ui.add_space(6.0);
-                }
-            });
-        });
+        match panels::doc_tabs(ui, &docs, self.cur) {
+            Some(panels::TabAction::Select(i)) => (self.cur, self.tab) = (i, ribbon::Tab::Editor),
+            Some(panels::TabAction::Close(i)) => close = Some(i),
+            Some(panels::TabAction::New) => self.new_doc(),
+            None => {}
+        }
         if let Some(i) = close {
             if self.docs[i].dirty() {
                 self.ask = Some(Ask::CloseTab(i));
@@ -677,12 +663,12 @@ impl App {
                 self.close_doc(i);
             }
         }
-        ui.separator();
+        ui.add_space(4.0);
         let Some(d) = self.docs.get_mut(self.cur) else { return };
         let dark = ui.visuals().dark_mode;
         let font = TextStyle::Monospace.resolve(ui.style());
         let weak = ui.visuals().weak_text_color();
-        let (id, selection) = (d.id, &mut self.selection);
+        let (id, selection, caret_lines, reselect, editing) = (d.id, &mut self.selection, &mut self.caret_lines, &mut self.reselect, &mut self.editing);
         egui::ScrollArea::both().id_salt(("editor", id)).auto_shrink(false).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -705,7 +691,7 @@ impl App {
                     ui.fonts_mut(|f| f.layout_job(j))
                 };
                 let size = ui.available_size();
-                let out = egui::TextEdit::multiline(&mut d.text).id_salt(("doc", id)).code_editor().frame(egui::Frame::NONE).desired_width(size.x).min_size(size).layouter(&mut layouter).show(ui);
+                let mut out = egui::TextEdit::multiline(&mut d.text).id_salt(("doc", id)).code_editor().frame(egui::Frame::NONE).desired_width(size.x).min_size(size).layouter(&mut layouter).show(ui);
                 out.response.response.clone().accessible_name("Script text");
                 let clip = ui.clip_rect();
                 for (i, r) in out.galley.rows.iter().enumerate() {
@@ -717,7 +703,22 @@ impl App {
                         ui.painter().text(egui::pos2(gutter.max.x - char_w * 0.5, y), egui::Align2::RIGHT_TOP, i + 1, font.clone(), weak);
                     }
                 }
-                *selection = out.cursor_range.filter(|r| !r.is_empty()).map(|r| r.slice_str(&d.text).to_string()).unwrap_or_default();
+                if let Some((a, b)) = reselect.take() {
+                    let start = |n: usize| d.text.split_inclusive('\n').take(n).map(|l| l.chars().count()).sum::<usize>();
+                    let end = start(b) + d.text.split('\n').nth(b).map_or(0, |l| l.chars().count());
+                    out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(CCursor::new(start(a)), CCursor::new(end))));
+                    out.state.clone().store(ui.ctx(), out.response.response.id);
+                    out.response.response.request_focus();
+                }
+                *editing = out.response.response.has_focus();
+                // The stored range outlives the focus, so buttons can use it.
+                let range = out.state.cursor.char_range();
+                *selection = range.filter(|r| !r.is_empty()).map(|r| r.slice_str(&d.text).to_string()).unwrap_or_default();
+                let line = |c: usize| d.text.chars().take(c).filter(|c| *c == '\n').count();
+                *caret_lines = range.map_or((0, 0), |r| {
+                    let [a, b] = r.sorted_cursors();
+                    (line(a.index.into()), line(b.index.into()))
+                });
             });
         });
     }
@@ -831,18 +832,23 @@ impl eframe::App for App {
             }
         }
         // On Windows and Linux Ctrl+C reaches us as a copy event.
-        if self.busy && (hit(&STOP) || (!cfg!(target_os = "macos") && self.selection.is_empty() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))))) {
+        if self.busy && (hit(&STOP) || (!cfg!(target_os = "macos") && (self.selection.is_empty() || !self.editing) && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))))) {
             self.stop();
         }
-        egui::Panel::top("top").show(ui, |ui| {
-            self.menu(ui);
-            self.toolbar(ui);
-            ui.add_space(2.0);
+        egui::Panel::top("top").frame(egui::Frame::NONE).show(ui, |ui| {
+            self.ribbon(ui);
         });
-        egui::Panel::left("files").default_size(190.0).size_range(100.0..=500.0).show(ui, |ui| self.files_ui(ui));
-        egui::Panel::right("vars").default_size(300.0).size_range(140.0..=700.0).show(ui, |ui| self.vars_ui(ui));
-        egui::Panel::bottom("command").resizable(true).default_size(330.0).size_range(120.0..=2000.0).show(ui, |ui| self.command_ui(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.editor_ui(ui));
+        let paper = panels::frame(ui);
+        if self.show.files {
+            egui::Panel::left("files").frame(paper).default_size(190.0).size_range(100.0..=500.0).show(ui, |ui| self.files_ui(ui));
+        }
+        if self.show.vars {
+            egui::Panel::right("vars").frame(paper).default_size(350.0).size_range(140.0..=700.0).show(ui, |ui| self.vars_ui(ui));
+        }
+        if self.show.command {
+            egui::Panel::bottom("command").frame(paper).resizable(true).default_size(330.0).size_range(120.0..=2000.0).show(ui, |ui| self.command_ui(ui));
+        }
+        egui::CentralPanel::default().frame(paper).show(ui, |ui| self.editor_ui(ui));
         self.dialogs(&ctx);
         self.figures(&ctx);
     }

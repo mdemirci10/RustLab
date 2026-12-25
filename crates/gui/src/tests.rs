@@ -1,7 +1,7 @@
 //! Drives the real window contents without a display.
 //! Set RUSTLAB_SHOTS to a folder to keep pictures of each step.
 use super::*;
-use egui_kittest::Harness;
+use egui_kittest::{kittest::{NodeT, Queryable}, Harness};
 use std::time::{Duration, Instant};
 
 type H = Harness<'static, App>;
@@ -110,4 +110,118 @@ fn script_editor_and_figures() {
     shot(&mut h, "dark");
     h.state_mut().ask = Some(Ask::CloseTab(0));
     shot(&mut h, "unsaved");
+}
+
+fn click(h: &mut H, label: &str) {
+    h.get_all_by_label(label).next().unwrap_or_else(|| panic!("no '{label}'")).click();
+    h.run_steps(3);
+}
+
+#[test]
+fn toolstrip() {
+    let mut h = start();
+    enter(&mut h, "x = linspace(0, 6, 50); y = sin(x); A = peaks(20); s = 'text';");
+    idle(&mut h);
+    shot(&mut h, "home");
+    // Plot from the workspace selection.
+    click(&mut h, "PLOTS");
+    shot(&mut h, "plots-empty");
+    assert!(h.query_by_label("surf").unwrap().accesskit_node().is_disabled());
+    click(&mut h, "A");
+    assert_eq!(h.state().picked, ["A"]);
+    shot(&mut h, "plots");
+    click(&mut h, "surf");
+    idle(&mut h);
+    assert!(text(&h).contains(">> surf(A)"), "{}", text(&h));
+    assert_eq!(h.state().figs.len(), 1, "{}", text(&h));
+    enter(&mut h, "close all");
+    idle(&mut h);
+    // Text cannot be plotted.
+    click(&mut h, "s");
+    assert!(h.query_by_label("plot").unwrap().accesskit_node().is_disabled());
+    // Editing buttons act on the selected lines and keep them selected.
+    click(&mut h, "EDITOR");
+    h.state_mut().docs[0].text = "%% One\na = 1;\n%% Two\nb = 2;\nc = 3;".into();
+    h.state_mut().reselect = Some((3, 4));
+    h.run_steps(2);
+    shot(&mut h, "editor-tab");
+    click(&mut h, "Comment");
+    assert_eq!(h.state().docs[0].text, "%% One\na = 1;\n%% Two\n% b = 2;\n% c = 3;");
+    click(&mut h, "Uncomment");
+    click(&mut h, "Indent");
+    assert_eq!(h.state().docs[0].text, "%% One\na = 1;\n%% Two\n    b = 2;\n    c = 3;");
+    click(&mut h, "Outdent");
+    assert_eq!(h.state().docs[0].text, "%% One\na = 1;\n%% Two\nb = 2;\nc = 3;");
+    assert_eq!(h.state().selection, "b = 2;\nc = 3;");
+    // A click on the strip must not lose the selection it is about to run.
+    click(&mut h, "Run Selection");
+    idle(&mut h);
+    assert!(text(&h).contains(">> b = 2;\n   c = 3;"), "{}", text(&h));
+    click(&mut h, "Run Section");
+    idle(&mut h);
+    let has = |h: &H, n: &str| h.state().vars.iter().any(|v| v.name == n);
+    assert!(has(&h, "c") && !has(&h, "a"), "{}", text(&h));
+    h.ctx.set_theme(egui::Theme::Dark);
+    shot(&mut h, "editor-dark");
+    click(&mut h, "HOME");
+    shot(&mut h, "home-dark");
+    click(&mut h, "Layout");
+    shot(&mut h, "layout-menu");
+    click(&mut h, "Workspace");
+    assert!(!h.state().show.vars);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    click(&mut h, "Clear Workspace");
+    idle(&mut h);
+    assert!(h.state().vars.is_empty());
+    click(&mut h, "New Function");
+    assert!(h.state().docs[1].text.starts_with("function"));
+    h.set_size(egui::vec2(700.0, 500.0));
+    shot(&mut h, "narrow");
+}
+
+#[test]
+fn folder_history() {
+    let mut h = start();
+    let first = h.state().cwd.clone();
+    click(&mut h, "Go to the parent folder");
+    idle(&mut h);
+    assert_eq!(h.state().cwd, first.parent().unwrap());
+    click(&mut h, "Previous folder");
+    idle(&mut h);
+    assert_eq!(h.state().cwd, first);
+    click(&mut h, "Next folder");
+    idle(&mut h);
+    assert_eq!(h.state().cwd, first.parent().unwrap());
+    click(&mut h, "Previous folder");
+    idle(&mut h);
+    assert_eq!((h.state().cwd.clone(), h.state().trail.len()), (first, 2));
+}
+
+#[test]
+fn panels() {
+    let mut h = start();
+    enter(&mut h, "x = 1:5; z = 3+4i; name = 'RustLab'; c = {1, 'a'}; result = magic(4) > 5;");
+    idle(&mut h);
+    h.state_mut().docs[0].text = include_str!("../../../examples/basics.m").into();
+    click(&mut h, "New tab");
+    assert_eq!((h.state().docs.len(), h.state().cur), (2, 1));
+    click(&mut h, "Untitled*");
+    assert_eq!(h.state().cur, 0);
+    shot(&mut h, "panels");
+    h.ctx.set_theme(egui::Theme::Dark);
+    shot(&mut h, "panels-dark");
+    // An unchanged tab closes at once, a changed one asks first.
+    click(&mut h, "Close Untitled");
+    assert!(h.state().ask.is_some() && h.state().docs.len() == 2);
+    h.state_mut().ask = None;
+    h.state_mut().docs[0].text.clear();
+    h.run_steps(2);
+    click(&mut h, "Close Untitled");
+    assert_eq!(h.state().docs.len(), 1);
+    for (label, on) in [("Hide Current Folder", |a: &App| a.show.files), ("Hide Workspace", |a: &App| a.show.vars), ("Hide Command Window", |a: &App| a.show.command)] as [(&str, fn(&App) -> bool); 3] {
+        click(&mut h, label);
+        assert!(!on(h.state()), "{label}");
+    }
+    shot(&mut h, "panels-hidden");
 }
