@@ -269,7 +269,7 @@ impl Interp {
     /// Report warnings raised inside the linear-algebra routines.
     pub fn flush_linalg_warning(&mut self) {
         if let Some(m) = crate::linalg::WARN.with(|w| w.borrow_mut().take()) {
-            let id = if m.contains("Rank") { "MATLAB:rankDeficientMatrix" } else if m.contains("close") { "MATLAB:nearlySingularMatrix" } else { "MATLAB:singularMatrix" };
+            let id = if m.contains("Rank") { "MATLAB:rankDeficientMatrix" } else if m.contains("close") { "MATLAB:nearlySingularMatrix" } else if m.contains("assumption") { "symbolic:sym:assume" } else if m.starts_with("Failure at t") { "MATLAB:ode45:IntegrationTolNotMet" } else { "MATLAB:singularMatrix" };
             self.warn(id, &m);
         }
     }
@@ -1451,6 +1451,7 @@ impl Interp {
         if args.iter().any(|a| matches!(a, Value::Sym(_))) {
             if let Some(mut r) = crate::sym::function(self, n, &args, nargout)? {
                 r.truncate(nargout.max(1));
+                self.flush_linalg_warning();
                 return Ok(r);
             }
         }
@@ -1458,6 +1459,7 @@ impl Interp {
             let mut args = args;
             if args.iter().any(|a| matches!(a, Value::Sparse(_))) {
                 if let Some(r) = crate::sparse::function(self, n, &args, nargout)? {
+                    self.flush_linalg_warning();
                     return Ok(r);
                 }
                 if !crate::sparse::aware(n) {

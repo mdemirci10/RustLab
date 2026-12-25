@@ -299,3 +299,6 @@ assert(ok)
 total = sym(0);
 for i = 1:sym(3), total = total + x^i; end
 same(total, 'x^3 + x^2 + x')
+% bounds that cannot be kept are not dropped silently
+syms q_
+assert(contains(evalc('assume(q_ < 5)'), 'Warning') && isempty(evalc('assume(q_ > 0)')))
