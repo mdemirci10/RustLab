@@ -1,12 +1,15 @@
 #!/bin/bash
-# Build dist/rustlab_<version>_amd64.deb for Pardus. Run it on the oldest release to support,
-# because the programs need at least the C library they were built with.
+# Build dist/rustlab_<version>_<system>_amd64.deb for Pardus or Ubuntu:
+#   scripts/package-deb.sh pardus
+# Run it on the oldest release of that system to support, because the programs need
+# at least the C library they were built with.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+system=${1:?name the system: pardus or ubuntu}
 
 target=x86_64-unknown-linux-gnu
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-name=rustlab_${version}_amd64
+name=rustlab_${version}_${system}_amd64
 work=$(mktemp -d)
 root=$work/debian/rustlab
 doc=$root/usr/share/doc/rustlab
@@ -51,6 +54,7 @@ Maintainer: Murat Demirci <mdemirci10@users.noreply.github.com>
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: $linked, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1, libgl1-mesa-dri
 Recommends: libvulkan1, mesa-vulkan-drivers, xdg-desktop-portal, zenity
+Suggests: build-essential
 Section: math
 Priority: optional
 Homepage: https://github.com/mdemirci10/RustLab

@@ -1,4 +1,4 @@
-# Tests RustLab on Windows and Pardus and builds the packages for a release.
+# Tests RustLab on Windows, Pardus and Ubuntu and builds the packages for a release.
 name: Packages
 
 on:
@@ -71,16 +71,16 @@ jobs:
             dist/*.zip
             dist/*.sha256
 
-  pardus-test:
+  # Each system is built on its oldest supported release and tried on the later ones too.
+  linux-test:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: core, crates: -p rustlab-core -p rustlab }
-          - { name: gui, crates: -p rustlab-gui }
-    name: Pardus, test ${{ matrix.name }}
+        system: [{ name: Pardus, id: pardus, image: "pardus/yirmiuc" }, { name: Ubuntu, id: ubuntu, image: "ubuntu:22.04" }]
+        part: [{ name: core, crates: -p rustlab-core -p rustlab }, { name: gui, crates: -p rustlab-gui }]
+    name: ${{ matrix.system.name }}, test ${{ matrix.part.name }}
     runs-on: ubuntu-latest
-    container: pardus/yirmiuc
+    container: ${{ matrix.system.image }}
     timeout-minutes: 45
     defaults:
       run:
@@ -93,17 +93,21 @@ jobs:
           # The Pardus image sets no PATH of its own, so the usual folders are named too.
           printf '%s\n' /sbin /bin /usr/sbin /usr/bin /usr/local/bin "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
-      - run: RUSTLAB_SHOTS=$PWD/shots cargo test ${{ matrix.crates }} --locked --no-fail-fast
+      - run: RUSTLAB_SHOTS=$PWD/shots cargo test ${{ matrix.part.crates }} --locked --no-fail-fast
       - uses: actions/upload-artifact@v7
-        if: always() && matrix.name == 'gui'
+        if: always() && matrix.part.name == 'gui'
         with:
-          name: pardus-test-pictures
+          name: ${{ matrix.system.id }}-test-pictures
           path: shots
 
-  pardus-package:
-    name: Pardus, package
+  linux-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [{ name: Pardus, id: pardus, image: "pardus/yirmiuc" }, { name: Ubuntu, id: ubuntu, image: "ubuntu:22.04" }]
+    name: ${{ matrix.system.name }}, package
     runs-on: ubuntu-latest
-    container: pardus/yirmiuc
+    container: ${{ matrix.system.image }}
     timeout-minutes: 45
     defaults:
       run:
@@ -116,23 +120,26 @@ jobs:
           # The Pardus image sets no PATH of its own, so the usual folders are named too.
           printf '%s\n' /sbin /bin /usr/sbin /usr/bin /usr/local/bin "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
-      - run: ./scripts/package-pardus.sh
+      - run: ./scripts/package-deb.sh ${{ matrix.system.id }}
       - uses: actions/upload-artifact@v7
         with:
-          name: pardus-package
+          name: ${{ matrix.system.id }}-package
           path: |
             dist/*.deb
             dist/*.sha256
 
-  pardus-try:
-    needs: pardus-package
+  linux-try:
+    needs: linux-package
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { release: "23", image: pardus/yirmiuc }
-          - { release: "25", image: pardus/yirmibes }
-    name: Pardus ${{ matrix.release }}, try the package
+          - { name: Pardus 23, id: pardus, release: "23", image: "pardus/yirmiuc" }
+          - { name: Pardus 25, id: pardus, release: "25", image: "pardus/yirmibes" }
+          - { name: Ubuntu 22.04, id: ubuntu, release: "22.04", image: "ubuntu:22.04" }
+          - { name: Ubuntu 24.04, id: ubuntu, release: "24.04", image: "ubuntu:24.04" }
+          - { name: Ubuntu 26.04, id: ubuntu, release: "26.04", image: "ubuntu:26.04" }
+    name: ${{ matrix.name }}, try the package
     runs-on: ubuntu-latest
     container:
       image: ${{ matrix.image }}
@@ -145,7 +152,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: pardus-package
+          name: ${{ matrix.id }}-package
       - name: Install it as a user would
         run: |
           cat /etc/os-release
@@ -153,7 +160,7 @@ jobs:
           # The Pardus 25 image has no certificates, though its package servers use https.
           echo 'Acquire::https::CaInfo "/host-certs/ca-certificates.crt";' > /etc/apt/apt.conf.d/99certs
           apt-get update
-          apt-get install -y ./rustlab_*_amd64.deb
+          apt-get install -y ./rustlab_*_${{ matrix.id }}_amd64.deb
           dpkg -s rustlab | grep -E '^(Status|Version|Depends)'
       - name: Terminal version
         run: |
@@ -161,6 +168,12 @@ jobs:
           grep -q 42 answer
           rustlab --figures figures /usr/share/doc/rustlab/examples/models.m
           test -s figures/figure_1.svg
+      - name: Functions written in C
+        run: |
+          apt-get install -y --no-install-recommends gcc libc6-dev
+          printf '%s\n' '#include "mex.h"' 'void mexFunction(int nl, mxArray *l[], int nr, const mxArray *r[]) { l[0] = mxCreateDoubleScalar(2 * mxGetScalar(r[0])); }' > twice.c
+          rustlab -e "mex twice.c, disp(twice(21))" | tee answer
+          grep -q 42 answer
       - name: Desktop version
         run: |
           apt-get install -y --no-install-recommends xvfb xauth openbox xdotool imagemagick desktop-file-utils
@@ -186,7 +199,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: pardus-${{ matrix.release }}-screens
+          name: ${{ matrix.id }}-${{ matrix.release }}-screens
           path: |
             screen-*.png
             gui.log
