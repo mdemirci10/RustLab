@@ -133,8 +133,8 @@ Its limits:
 - **Symbolic math**: inequalities, `ReturnConditions`, Airy and Bessel type equations, and some
   definite integrals and sums, which stay unevaluated. Of assumptions such as `x > 5` only the
   sign is kept. Symbolic values cannot be saved in MAT-files.
-- **Apps**: files of App Designer (`.mlapp`) cannot be opened; the same app exported as a `.m`
-  file can. Controls do not appear in saved pictures.
+- **Apps**: files of App Designer (`.mlapp`) cannot be opened; an app exported as a `.m`
+  file runs if it keeps to the supported components. Controls do not appear in saved pictures.
 - **MEX**: files compiled for MATLAB cannot be loaded, so the C or C++ source is needed. The C++
   `mex.hpp` interface, Fortran, and MATLAB's BLAS and LAPACK libraries are missing.
 - **Files**: Excel sheets, version 4 MAT-files, and objects or function handles in MAT-files
