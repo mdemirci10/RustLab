@@ -90,7 +90,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates curl git imagemagick mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri pkg-config python3
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # The Pardus image sets no PATH of its own, so the usual folders are named too.
+          printf '%s\n' /sbin /bin /usr/sbin /usr/bin /usr/local/bin "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
       - run: RUSTLAB_SHOTS=$PWD/shots cargo test ${{ matrix.crates }} --locked --no-fail-fast
       - uses: actions/upload-artifact@v7
@@ -112,7 +113,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates curl git imagemagick mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri pkg-config python3
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # The Pardus image sets no PATH of its own, so the usual folders are named too.
+          printf '%s\n' /sbin /bin /usr/sbin /usr/bin /usr/local/bin "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
       - run: ./scripts/package-pardus.sh
       - uses: actions/upload-artifact@v7
