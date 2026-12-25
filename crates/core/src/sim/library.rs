@@ -241,7 +241,7 @@ pub static LIBRARY: &[Spec] = &[
     // User
     s(USR, "Fcn", "Fcn", BOX, "Expression of the input vector u.", &[p("Expr", "sin(u(1)*exp(2.3*(-u(2))))", "Expression")]),
     s(USR, "MATLABFunction", "MATLAB Function", (80.0, 50.0), "A function written in the MATLAB language. Persistent variables keep their values between steps.", &[p("ParameterNames", "", "Arguments taken from the workspace instead of ports"), TS, p("Script", "function y = fcn(u)\ny = u;\nend", "Function")]),
-    s(USR, "S-Function", "S-Function", (60.0, 36.0), "A level 1 S-function: [sys,x0,str,ts] = f(t,x,u,flag,p1,...).", &[p("FunctionName", "system", "S-function name"), p("Parameters", "", "S-function parameters")]),
+    s(USR, "S-Function", "S-Function", (60.0, 36.0), "A level 1 S-function: [sys,x0,str,ts] = f(t,x,u,flag,p1,...); or one of level 2 written in C or C++ and compiled with mex.", &[p("FunctionName", "system", "S-function name"), p("Parameters", "", "S-function parameters")]),
     s(USR, "M-S-Function", "Level-2 MATLAB S-Function", (70.0, 40.0), "A level 2 S-function: a file whose setup function registers its methods.", &[p("FunctionName", "matlabfile", "S-function name"), p("Parameters", "", "Parameters")]),
     s(USR, "Chart", "Chart", (90.0, 60.0), "A state machine. Double-click to open it.", &[TS, p("Chart", "input u\noutput y = 0\nstate Off\n  entry: y = 0;\nend\nstate On\n  entry: y = 1;\nend\n-> Off\nOff -> On [u > 0]\nOn -> Off [u <= 0]\n", "Chart")]),
     s(USR, "MATLABFcn", "Interpreted MATLAB Function", (60.0, 36.0), "Call a function or expression of u.", &[p("MATLABFcn", "sin", "Function")]),

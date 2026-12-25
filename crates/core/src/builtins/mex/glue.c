@@ -565,6 +565,12 @@ RL_EXPORT int rl_run(int nl, mxArray **pl, int nr, const mxArray **pr) {
     if (!r) mexFunction(nl, pl, nr, pr);
     return r;
 }
+/* For simulink.c: run part of an S-function between rl_begin and rl_end. */
+int rl_try(void (*f)(void *, int), void *p, int k) {
+    int r = setjmp(now->out);
+    if (!r) f(p, k);
+    return r;
+}
 RL_EXPORT const char *rl_error(int k) { return k ? now->msg : now->id; }
 RL_EXPORT void rl_end(void) {
     Call *c = now;

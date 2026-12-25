@@ -2,6 +2,7 @@
 //! `library` lists the blocks, `engine` runs a model with the blocks `make` builds,
 //! `store` turns models into trees that `mdl` and `slx` keep in files, and `commands`
 //! exposes all of it to programs.
+mod cfun;
 pub mod chart;
 pub mod commands;
 pub mod engine;

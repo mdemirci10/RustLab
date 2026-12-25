@@ -871,6 +871,21 @@ impl Builder<'_> {
                 f.source = Some(src.into());
                 Op::Kernel(Box::new(f))
             }
+            "S-Function" | "M-S-Function" if sfun::compiled(a.it, b).is_some() => {
+                let file = sfun::compiled(a.it, b).unwrap();
+                let p = sfun::params(a.it, a.vars, b, path)?;
+                let mut num = |n: &str| eval_in(a.it, &vec![], &self.s.config[n]).and_then(|v| v.scalar()).unwrap_or(0.0);
+                let span = cfun::Span { stop: num("StopTime"), step: self.s.fixed().then(|| num("FixedStep")) };
+                let (f, r, more) = cfun::block(a.it, &file, p, b, path, span)?;
+                rate = r;
+                // Nodes without an effect make the engine stop at the other rates too.
+                for r in more {
+                    let mut n = Node::new(Op::Sink, path, 0);
+                    (n.gate, n.unit, n.rate) = (place.gate, place.unit, r);
+                    self.s.nodes.push(n);
+                }
+                Op::Kernel(f)
+            }
             "S-Function" => {
                 let (f, r) = sfun::level1(a.it, a.vars, b, path)?;
                 rate = r;

@@ -8,9 +8,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+pub mod block;
+
 /// Extension of compiled files. Not MATLAB's own, whose files need its libraries.
 pub const EXT: &str = "mexrl";
-const HEADERS: [(&str, &str); 3] = [("mex.h", include_str!("mex/mex.h")), ("matrix.h", include_str!("mex/matrix.h")), ("tmwtypes.h", include_str!("mex/tmwtypes.h"))];
+const HEADERS: [(&str, &str); 6] = [
+    ("mex.h", include_str!("mex/mex.h")),
+    ("matrix.h", include_str!("mex/matrix.h")),
+    ("tmwtypes.h", include_str!("mex/tmwtypes.h")),
+    ("simstruc.h", include_str!("mex/simstruc.h")),
+    ("simulink.c", include_str!("mex/simulink.c")),
+    ("cg_sfun.h", include_str!("mex/cg_sfun.h")),
+];
 const GLUE: &str = include_str!("mex/glue.c");
 
 // ---- shared libraries ----
@@ -467,20 +476,23 @@ extern "C" fn stopped(p: *mut c_void) -> c_int {
     it.interrupt.load(std::sync::atomic::Ordering::Relaxed) as c_int
 }
 
-/// Call the function in a compiled file.
-pub fn call(it: &mut Interp, path: &Path, a: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
+fn load(it: &mut Interp, path: &Path) -> R<Rc<Lib>> {
     let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     if it.mex.get(path).is_some_and(|l| l.time != time) {
         it.mex.remove(path);
     }
-    let lib = match it.mex.get(path) {
+    Ok(match it.mex.get(path) {
         Some(l) => l.clone(),
         None => {
             let l = Rc::new(Lib::open(path)?);
             it.mex.insert(path.into(), l.clone());
             l
         }
-    };
+    })
+}
+/// Call the function in a compiled file.
+pub fn call(it: &mut Interp, path: &Path, a: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
+    let lib = load(it, path)?;
     let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let mut r = Run { it, lib: &lib, name: name.clone(), others: vec![], error: None };
     let mut h = Host { it: &mut r as *mut Run as *mut c_void, print, warn, call: call_back, eval, get, put, problem, stopped };
@@ -648,9 +660,9 @@ fn build(it: &mut Interp, args: &[String]) -> R<()> {
             let o = tmp.join(format!("{i}.{}", if who.ms { "obj" } else { "o" }));
             let mut s = Command::new(&who.program);
             if who.ms {
-                s.args(["/nologo", "/c", "/MD", "/EHsc"]).arg(if debug { "/Zi" } else { "/O2" }).arg(format!("/I{}", tmp.display())).args(flags.iter().map(|f| f.replacen('-', "/", 1))).arg(format!("/Fo{}", o.display())).arg(f);
+                s.args(["/nologo", "/c", "/MD", "/EHsc", "/DMATLAB_MEX_FILE=1"]).arg(if debug { "/Zi" } else { "/O2" }).arg(format!("/I{}", tmp.display())).args(flags.iter().map(|f| f.replacen('-', "/", 1))).arg(format!("/Fo{}", o.display())).arg(f);
             } else {
-                s.arg("-c").arg(if debug { "-g" } else { "-O2" });
+                s.arg("-c").arg("-DMATLAB_MEX_FILE=1").arg(if debug { "-g" } else { "-O2" });
                 if !cfg!(windows) {
                     s.arg("-fPIC");
                 }

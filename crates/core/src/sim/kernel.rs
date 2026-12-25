@@ -275,6 +275,10 @@ pub trait Kernel {
     fn sampled(&self) -> bool {
         false
     }
+    /// It takes a sample time from its inputs if there is one, and runs at every step otherwise.
+    fn loose(&self) -> bool {
+        false
+    }
     /// Compute the output. May run several times for one step, so it must not change states for good.
     fn output(&mut self, c: &mut Ctx, u: &In, x: &mut [f64], o: &mut [f64]) -> R<()>;
     /// The step is final.

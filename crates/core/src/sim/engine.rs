@@ -726,6 +726,7 @@ impl Sim {
             Op::Kernel(k) => k.sampled(),
             o => matches!(o, Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Hold),
         };
+        let loose = |o: &Op| matches!(o, Op::Hold) || matches!(o, Op::Kernel(k) if k.loose());
         // Signals that follow the solver's own steps, and everything they reach.
         let mut smooth: Vec<bool> = self.nodes.iter().map(|n| match n.rate {
             Rate::Every(..) => false,
@@ -768,7 +769,7 @@ impl Sim {
                 if !rates.contains(&(a, b)) {
                     rates.push((a, b));
                 }
-            } else if sampled(&nd.op) && !matches!(nd.op, Op::Hold) && !fixed && nd.unit.is_none() && nd.gate.is_none_or(|g| !matches!(self.nodes[g].op, Op::Gate { trigger: Some(_), .. })) {
+            } else if sampled(&nd.op) && !loose(&nd.op) && !fixed && nd.unit.is_none() && nd.gate.is_none_or(|g| !matches!(self.nodes[g].op, Op::Gate { trigger: Some(_), .. })) {
                 // Without a rate it would depend on the solver's step.
                 let only = self.nodes.iter().filter_map(|n| if let Rate::Every(a, b) = n.rate { Some((a, b)) } else { None }).next();
                 let pure = self.nx == 0 && only.is_none();
@@ -782,7 +783,7 @@ impl Sim {
             // Nothing sets a rate: count in steps as a discrete model does.
             let h = self.step_setting("FixedStep")?.unwrap_or(0.2);
             for nd in &mut self.nodes {
-                if sampled(&nd.op) && !matches!(nd.op, Op::Hold) && nd.rate == Rate::Inherit && nd.unit.is_none() {
+                if sampled(&nd.op) && !loose(&nd.op) && nd.rate == Rate::Inherit && nd.unit.is_none() {
                     nd.rate = Rate::Every(h, 0.0);
                 }
             }

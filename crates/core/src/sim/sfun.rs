@@ -7,11 +7,15 @@ use crate::interp::{function_from, FileCtx, Interp};
 use crate::value::*;
 use std::rc::Rc;
 
-fn params(it: &mut Interp, vars: &Vars, b: &Block, path: &str) -> R<Vec<Value>> {
+pub(super) fn params(it: &mut Interp, vars: &Vars, b: &Block, path: &str) -> R<Vec<Value>> {
     match eval_in(it, vars, &format!("{{{}}}", b.get("Parameters"))).map_err(|e| from(path, e))? {
         Value::Cell(c) => Ok(c.data.clone()),
         _ => Ok(vec![]),
     }
+}
+/// The compiled file the block names, if it is one.
+pub(super) fn compiled(it: &Interp, b: &Block) -> Option<std::path::PathBuf> {
+    crate::builtins::mex::block::find(it, b.get("FunctionName").trim().trim_matches('\''))
 }
 fn function(it: &mut Interp, b: &Block, path: &str) -> R<Value> {
     let n = b.get("FunctionName").trim().trim_matches('\'').to_string();
@@ -21,7 +25,7 @@ fn function(it: &mut Interp, b: &Block, path: &str) -> R<Value> {
     }
     let known = it.call("exist", vec![n.as_str().into()], 1)?[0].scalar()?;
     if !(known == 2.0 || known == 5.0 || known == 1.0) {
-        return Err(bad(format!("there is no S-function '{n}'. Compiled S-functions cannot run here; the function must be a .m file.")));
+        return Err(bad(format!("there is no S-function '{n}'. It must be a .m file, or a C or C++ file compiled with mex.")));
     }
     it.call("str2func", vec![n.as_str().into()], 1).map(|mut v| v.remove(0))
 }
@@ -317,6 +321,10 @@ impl Kernel for Level2 {
 /// Numbers of inputs and outputs, as the function tells them.
 pub fn ports(it: &mut Interp, b: &Block, path: &str) -> Option<(usize, usize)> {
     let vars = vec![];
+    if let Some(c) = compiled(it, b) {
+        let p = params(it, &vars, b, path).ok()?;
+        return super::cfun::ports(it, &c, p, path).ok();
+    }
     let (f, p) = (function(it, b, path).ok()?, params(it, &vars, b, path).ok()?);
     if b.kind == "S-Function" {
         let mut a = vec![Value::empty(), Value::empty(), Value::empty(), 0.0.into()];
