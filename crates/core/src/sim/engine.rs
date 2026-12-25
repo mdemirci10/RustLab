@@ -267,6 +267,8 @@ pub struct Sim {
     /// Step of a fixed-step solver.
     pub(super) step: Option<f64>,
     pub(super) past: super::solver::Past,
+    /// Block, output and node of every signal, to tell what flows in the lines.
+    pub(super) ports: Vec<(String, usize, usize)>,
 }
 impl Node {
     pub fn new(op: Op, path: &str, ins: usize) -> Node {
@@ -789,6 +791,26 @@ impl Sim {
         self.rates = rates.into_iter().map(|r| (r.0, r.1, 0)).collect();
         self.hold(false);
         Ok(())
+    }
+    /// Sample time of each node for display: 0 when continuous, infinite when constant.
+    pub(super) fn speeds(&self) -> Vec<f64> {
+        let mut v: Vec<f64> = self.nodes.iter().map(|n| match n.rate {
+            Rate::Every(a, _) => a,
+            Rate::Continuous => 0.0,
+            _ if !n.x.is_empty() || n.ins.is_empty() && !matches!(n.op, Op::Constant(..) | Op::Store(..)) => 0.0,
+            _ => f64::INFINITY,
+        }).collect();
+        loop {
+            let mut moved = false;
+            for (i, n) in self.nodes.iter().enumerate().filter(|n| !matches!(n.1.rate, Rate::Every(..))) {
+                let r = n.ins.iter().chain(&n.gate).filter_map(|k| v.get(*k)).fold(v[i], |a, b| a.min(*b));
+                moved |= r < v[i];
+                v[i] = r;
+            }
+            if !moved {
+                return v;
+            }
+        }
     }
     /// Decide what is not evaluated between major steps: signals that change only in jumps.
     /// With `free`, jumps computed from signals happen inside steps too, and error control

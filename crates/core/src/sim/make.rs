@@ -213,6 +213,19 @@ impl Sim {
         }
         let Builder { mut s, it, .. } = b;
         s.finish(it)?;
+        if it.sim.control.live.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut o: std::collections::BTreeMap<String, Vec<PortInfo>> = Default::default();
+            let r = s.speeds();
+            for (p, k, n) in &s.ports {
+                let v = o.entry(p.clone()).or_default();
+                v.resize(v.len().max(k + 1), PortInfo::default());
+                let t = &s.ty[*n];
+                let dims = if t.dims.len() > 1 { t.dims.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("x") } else { t.numel().to_string() };
+                let kind = if t.bus.is_some() { "bus".to_string() } else { format!("{}{}", t.class.name(), if t.complex { " (c)" } else { "" }) };
+                v[*k] = PortInfo { wide: t.len() > 1, dims, kind, step: r[*n] };
+            }
+            it.sim.control.ports.lock().unwrap().extend(o);
+        }
         Ok(s)
     }
 }
@@ -252,6 +265,11 @@ impl Builder<'_> {
             let Some(&from) = e.outs.get(&l.from) else { continue };
             for (n, k) in e.ins.get(&l.to).into_iter().flatten() {
                 self.s.nodes[*n].ins[*k] = from;
+            }
+        }
+        for ((id, k), n) in &e.outs {
+            if let Some(b) = sys.blocks.get(id) {
+                self.s.ports.push((format!("{}/{}", at.path, plain_name(&b.name).replace('/', "//")), *k, *n));
             }
         }
         for ((id, k), g) in &sys.signals {

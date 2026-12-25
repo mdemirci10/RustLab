@@ -473,3 +473,18 @@ fn models_from_the_toolstrip() {
     h.run_steps(2);
     assert!(h.state().models.is_empty());
 }
+
+/// Every sign that pictures and labels use has a glyph in the fonts.
+#[test]
+fn signs_have_glyphs() {
+    let h = start();
+    let mut bad = std::collections::BTreeSet::new();
+    h.ctx.fonts_mut(|f| {
+        for c in include_str!("blocks.rs").chars().chain(include_str!("diagram.rs").chars()).filter(|c| !c.is_ascii()) {
+            if !f.has_glyph(&FontId::proportional(12.0), c) {
+                bad.insert(c);
+            }
+        }
+    });
+    assert!(bad.is_empty(), "{bad:?}");
+}

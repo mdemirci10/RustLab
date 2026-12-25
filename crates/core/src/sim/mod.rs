@@ -685,6 +685,15 @@ pub struct Trace {
     /// One row of all inputs for each time.
     pub data: Vec<f64>,
 }
+/// What an output port carries, for display on its lines.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PortInfo {
+    pub dims: String,
+    pub kind: String,
+    /// 0 when continuous, infinite when constant.
+    pub step: f64,
+    pub wide: bool,
+}
 /// Shared between a running simulation and whoever watches it.
 #[derive(Default)]
 pub struct Control {
@@ -701,6 +710,8 @@ pub struct Control {
     pub live: std::sync::atomic::AtomicBool,
     /// Latest values of Display blocks, and active states of charts, by block path.
     pub values: std::sync::Mutex<(BTreeMap<String, Vec<f64>>, BTreeMap<String, Vec<String>>)>,
+    /// Signals of the models built last, by block path.
+    pub ports: std::sync::Mutex<BTreeMap<String, Vec<PortInfo>>>,
 }
 /// Everything about models that a session holds.
 #[derive(Clone, Default)]

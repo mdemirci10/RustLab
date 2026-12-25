@@ -273,12 +273,13 @@ pub fn simulate(it: &mut Interp, m: &Model, input: Option<Table3>) -> R<engine::
     if c.running.swap(true, Ordering::Relaxed) {
         return err("A simulation is already running.");
     }
-    for f in [&c.pause, &c.stop] {
-        f.store(false, Ordering::Relaxed);
-    }
+    c.stop.store(false, Ordering::Relaxed);
+    // Asked to go step by step from the start.
+    c.pause.store(c.steps.load(Ordering::Relaxed) > 0, Ordering::Relaxed);
     let r = simulate_now(it, m, input);
     c.running.store(false, Ordering::Relaxed);
     c.pause.store(false, Ordering::Relaxed);
+    c.steps.store(0, Ordering::Relaxed);
     r
 }
 type Table3 = (Vec<f64>, Vec<f64>, usize);
