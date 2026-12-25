@@ -18,7 +18,10 @@ export RUSTFLAGS="-C strip=symbols --remap-path-prefix=$PWD=rustlab --remap-path
 cargo build --release --locked --target $target -p rustlab -p rustlab-gui
 
 install -Dm755 -t "$root/usr/bin" target/$target/release/rustlab target/$target/release/rustlab-gui
-install -Dm644 -t "$doc/examples" examples/*
+# Not under doc, which small installations leave out; there is a link for those who look there.
+install -Dm644 -t "$root/usr/share/rustlab/examples" examples/*
+install -d "$doc"
+ln -s ../../rustlab/examples "$doc/examples"
 install -Dm644 LICENSE "$doc/copyright"
 python3 scripts/notices.py $target "$doc/THIRD-PARTY-LICENSES.txt"
 for s in 16 24 32 48 64 128 256 512; do

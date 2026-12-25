@@ -20,7 +20,7 @@ the terminal version and the examples.
 - **Pardus** (23 or 25, 64-bit): open the file ending in `_pardus_amd64.deb` with the package
   installer, or run `sudo apt install ./rustlab_*_pardus_amd64.deb`. RustLab then appears in the
   applications menu, the terminal version is `rustlab`, and the examples are in
-  `/usr/share/doc/rustlab/examples`.
+  `/usr/share/rustlab/examples`.
 - **Ubuntu** (22.04 or later, 64-bit): the same with the file ending in `_ubuntu_amd64.deb`:
   `sudo apt install ./rustlab_*_ubuntu_amd64.deb`.
 - **Windows** (64-bit, Windows 10 or later): unzip the whole folder and open `RustLab.exe`. The

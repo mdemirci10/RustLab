@@ -694,8 +694,11 @@ fn build(it: &mut Interp, args: &[String]) -> R<()> {
         }
         if !dry {
             // A loaded file cannot be replaced everywhere, and never while it runs.
-            unload(it, |p| p == out);
-            if it.mex.contains_key(&out) {
+            // The same file can go by several names, such as short ones on Windows.
+            let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+            let goal = real(&out);
+            unload(it, |p| real(p) == goal);
+            if it.mex.keys().any(|p| real(p) == goal) {
                 return err_id("MATLAB:mex:Error", format!("'{}' is locked by the program.", out.display()));
             }
             let _ = std::fs::remove_file(&out);

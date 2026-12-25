@@ -166,7 +166,7 @@ jobs:
         run: |
           rustlab -e "disp(6*7)" | tee answer
           grep -q 42 answer
-          rustlab --figures figures /usr/share/doc/rustlab/examples/models.m
+          rustlab --figures figures /usr/share/rustlab/examples/models.m
           test -s figures/figure_1.svg
       - name: Functions written in C
         run: |
@@ -182,7 +182,7 @@ jobs:
           Xvfb :7 -screen 0 1500x950x24 > /dev/null 2>&1 &
           sleep 2
           openbox > /dev/null 2>&1 &
-          rustlab-gui /usr/share/doc/rustlab/examples/bouncing_ball.mdl > gui.log 2>&1 &
+          rustlab-gui /usr/share/rustlab/examples/bouncing_ball.mdl > gui.log 2>&1 &
           p=$!
           w=$(timeout 60 xdotool search --sync --onlyvisible --name 'bouncing_ball' | head -1)
           sleep 5
