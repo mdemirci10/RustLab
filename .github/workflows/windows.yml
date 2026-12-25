@@ -1,0 +1,63 @@
+# Tests RustLab on Windows and builds the zip for a release.
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: cargo test --workspace --locked --no-fail-fast
+        env:
+          RUSTLAB_SHOTS: ${{ github.workspace }}/shots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-pictures
+          path: shots
+
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: ./scripts/package-windows.ps1
+      - name: Try the finished package
+        run: |
+          Expand-Archive (Get-Item dist/*.zip) try
+          Set-Location (Get-Item try/*)
+          $r = ./rustlab-cli.exe -e "disp(6*7); disp(ispc)"
+          $r
+          if ("$r" -notmatch '42') { throw 'wrong answer' }
+          ./rustlab-cli.exe --figures figures examples/models.m
+          if (-not (Test-Path figures/figure_1.svg)) { throw 'no figure' }
+          $p = Start-Process ./RustLab.exe examples/bouncing_ball.mdl -PassThru
+          Start-Sleep 12
+          if ($p.HasExited) { throw "RustLab.exe stopped with code $($p.ExitCode)" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [Windows.Forms.SystemInformation]::VirtualScreen
+          $i = [Drawing.Bitmap]::new($b.Width, $b.Height)
+          [Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+          $i.Save("$env:GITHUB_WORKSPACE/screen.png")
+          Stop-Process $p
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screen
+          path: screen.png
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: |
+            dist/*.zip
+            dist/*.sha256

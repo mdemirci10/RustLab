@@ -11,12 +11,15 @@ numerics and plotting, and comes in two forms:
 
 ## Download
 
-[Releases](https://github.com/mdemirci10/RustLab/releases) has a ready-made program for
-Macs with Apple silicon (M1 or newer, macOS 11 or later). Unzip it and move `RustLab.app` to Applications.
+[Releases](https://github.com/mdemirci10/RustLab/releases) has ready-made programs. The zip
+files also hold the terminal version and the examples.
 
-The program is not notarised by Apple, so macOS blocks it the first time. Try to open it
-once, then choose **Open Anyway** under System Settings > Privacy & Security. The zip also
-holds `rustlab`, the terminal version, and the examples.
+- **Mac with Apple silicon** (M1 or newer, macOS 11 or later): unzip and move `RustLab.app` to
+  Applications. The program is not notarised by Apple, so macOS blocks it the first time. Try
+  to open it once, then choose **Open Anyway** under System Settings > Privacy & Security.
+- **Windows** (64-bit, Windows 10 or later): unzip the whole folder and open `RustLab.exe`. The
+  program is not signed, so SmartScreen may stop it the first time: choose **More info**,
+  then **Run anyway**. The terminal version is `rustlab-cli.exe`.
 
 ## Building from source
 
@@ -118,7 +121,7 @@ check anything important and report differences.
 Functions written in the MATLAB language itself are in
 `crates/core/src/builtins/lib.m`, which is the easiest place to add one.
 
-`scripts/package-macos.sh` builds the zip for a release.
+`scripts/package-macos.sh` and `scripts/package-windows.ps1` build the zips for a release.
 
 Run the tests with:
 

@@ -21,6 +21,11 @@ f = fopen('twice.m', 'w'); fprintf(f, 'function y = twice(x)\ny = helper(x) * 2;
 f = fopen('setv.m', 'w'); fprintf(f, 'v = twice(21);\n'); fclose(f);
 tmp = cd('.'); setv; assert(v == 42 && exist('twice') == 2)
 plot(1:3); saveas(gcf, 'p.svg'); saveas(gcf, 'p.png'); assert(contains(fileread('p.svg'), '<svg') && exist('p.png', 'file') == 2)
+if ispc
+    [p, nme] = fileparts('C:\x\y.m'); assert(strcmp(p, 'C:\x') && strcmp(nme, 'y') && strcmp(fileparts('C:\y.m'), 'C:\'))
+    assert(strcmp(fullfile('C:\x\', '\y'), 'C:\x\y') && strcmp(pathsep, ';'))
+end
+assert(strcmp(fullfile('a/', '/b'), 'a/b') && strcmp(fileparts('/a'), '/'))
 [p, nme, x] = fileparts('/a/b/c.txt'); assert(strcmp(p, '/a/b') && strcmp(nme, 'c') && strcmp(x, '.txt') && strcmp(fullfile('a', 'b.m'), ['a' filesep 'b.m']))
 assert(isfile('t.mat') && isfolder(d) && numel(dir('*.mat')) == 2)
 delete('t.mat'); assert(~isfile('t.mat'))

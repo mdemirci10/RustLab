@@ -1,0 +1,2 @@
+# The same line ends everywhere, so that tests compare the same text.
+* text=auto eol=lf

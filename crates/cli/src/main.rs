@@ -182,7 +182,7 @@ fn run() -> u8 {
     });
 
     let r = if let Some(f) = &file {
-        if let Some(d) = f.canonicalize().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+        if let Some(d) = rustlab_core::builtins::io::full_path(f).ok().and_then(|p| p.parent().map(PathBuf::from)) {
             it.path.push(d);
         }
         it.run_script(f)

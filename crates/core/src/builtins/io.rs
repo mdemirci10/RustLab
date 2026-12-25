@@ -2,7 +2,9 @@
 use super::*;
 use crate::format::{self, flatten_args, sprintf, unescape};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{is_separator, Path, PathBuf, MAIN_SEPARATOR};
+
+const PATH_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 
 pub struct OpenFile {
     name: String,
@@ -17,6 +19,12 @@ impl Files {
         let k = v.scalar()? as i32;
         self.0.get_mut(&k).ok_or_else(|| MError::new("MATLAB:FileIO:InvalidFid", "Invalid file identifier. Use fopen to generate a valid file identifier."))
     }
+}
+/// The full name of an existing file, without the `\\\\?\\` that Windows puts before it.
+pub fn full_path(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let f = std::fs::canonicalize(p)?;
+    let plain = f.to_str().and_then(|s| s.strip_prefix(r"\\?\")).filter(|s| !s.starts_with("UNC")).map(PathBuf::from);
+    Ok(plain.unwrap_or(f))
 }
 fn io_err(e: std::io::Error, p: &str) -> MError {
     MError::new("MATLAB:FileIO", format!("Unable to access '{p}': {e}"))
@@ -378,7 +386,7 @@ pub fn register(t: &mut Table) {
         if let Some(p) = a.first() {
             let s = p.str()?;
             let old = std::env::current_dir().unwrap_or_default().display().to_string();
-            let p = if s == "~" || s.starts_with("~/") { PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(s[1..].trim_start_matches('/')) } else { PathBuf::from(&s) };
+            let p = if s == "~" || s.starts_with("~/") { std::env::home_dir().unwrap_or_default().join(s[1..].trim_start_matches('/')) } else { PathBuf::from(&s) };
             std::env::set_current_dir(&p).map_err(|_| MError::new("MATLAB:cd:NonExistentFolder", format!("Unable to change current folder to '{s}' (Name is nonexistent or not a folder).")))?;
             it.rescan();
             return if n > 0 { one(&*old) } else { Ok(vec![]) };
@@ -396,7 +404,7 @@ pub fn register(t: &mut Table) {
         let mut e: Vec<_> = std::fs::read_dir(&d).map_err(|e| io_err(e, &s))?.flatten().filter(|e| super::lang::wildcard(&pat, &e.file_name().to_string_lossy())).collect();
         e.sort_by_key(|e| e.file_name());
         if n > 0 {
-            let folder = std::fs::canonicalize(&d).unwrap_or(d).display().to_string();
+            let folder = full_path(&d).unwrap_or(d).display().to_string();
             let el = e.iter().map(|x| { let m = x.metadata().ok(); vec![Value::from(&*x.file_name().to_string_lossy()), Value::from(folder.as_str()), (m.as_ref().map_or(0.0, |m| m.len() as f64)).into(), m.is_some_and(|m| m.is_dir()).into()] }).collect();
             return one(StructArr { keys: vec!["name".into(), "folder".into(), "bytes".into(), "isdir".into()], elems: Arr::col(el), cls: None });
         }
@@ -438,27 +446,29 @@ pub fn register(t: &mut Table) {
         one(&*std::env::temp_dir().join(format!("tp{k:x}")).display().to_string())
     });
     def!(t, "filesep", 0, 0, |it, a, n| one(std::path::MAIN_SEPARATOR_STR));
+    def!(t, "pathsep", 0, 0, |it, a, n| one(PATH_SEPARATOR));
     def!(t, "fullfile", 1, 99, |it, a, n| {
         let p: Vec<String> = a.iter().map(|v| v.str()).collect::<R<_>>()?;
         let mut o = String::new();
         for x in p.iter().filter(|x| !x.is_empty()) {
-            if !o.is_empty() && !o.ends_with('/') {
-                o.push('/');
+            if !o.is_empty() && !o.ends_with(is_separator) {
+                o.push(MAIN_SEPARATOR);
             }
-            o += if o.is_empty() { x } else { x.trim_start_matches('/') };
+            o += if o.is_empty() { x } else { x.trim_start_matches(is_separator) };
         }
         one(o.as_str())
     });
     def!(t, "fileparts", 1, 1, |it, a, n| {
         let s = a[0].str()?;
-        let (d, f) = s.rfind('/').map_or(("", &s[..]), |i| (if i == 0 { "/" } else { &s[..i] }, &s[i + 1..]));
+        // The root keeps its separator: `/` and `C:\`.
+        let (d, f) = s.rfind(is_separator).map_or(("", &s[..]), |i| (if i == 0 || cfg!(windows) && s[..i].ends_with(':') { &s[..=i] } else { &s[..i] }, &s[i + 1..]));
         let (b, e) = f.rfind('.').map_or((f, ""), |i| f.split_at(i));
         Ok(vec![d.into(), b.into(), e.into()])
     });
     def!(t, "addpath", 1, 99, |it, a, n| {
         for v in a.iter().rev() {
-            for p in v.str()?.split(':').rev().filter(|p| !p.is_empty() && !p.starts_with('-')) {
-                match std::fs::canonicalize(p) {
+            for p in v.str()?.rsplit(PATH_SEPARATOR).filter(|p| !p.is_empty() && !p.starts_with('-')) {
+                match full_path(p) {
                     Ok(p) => {
                         it.path.retain(|x| *x != p);
                         it.path.insert(0, p);
@@ -471,7 +481,7 @@ pub fn register(t: &mut Table) {
         Ok(vec![])
     });
     def!(t, "rmpath", 1, 1, |it, a, n| {
-        if let Ok(p) = std::fs::canonicalize(a[0].str()?) {
+        if let Ok(p) = full_path(a[0].str()?) {
             it.path.retain(|x| *x != p);
         }
         it.rescan();
@@ -488,9 +498,9 @@ pub fn register(t: &mut Table) {
             }
             o.push(d.display().to_string());
         }
-        one(&*o.join(":"))
+        one(&*o.join(PATH_SEPARATOR))
     });
-    def!(t, "path", 0, 0, |it, a, n| one(&*it.path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":")));
+    def!(t, "path", 0, 0, |it, a, n| one(&*it.path.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(PATH_SEPARATOR)));
     def!(t, "type", 1, 1, |it, a, n| {
         let k = a[0].str()?;
         let p = it.find_file(k.trim_end_matches(".m")).unwrap_or_else(|| PathBuf::from(&k));

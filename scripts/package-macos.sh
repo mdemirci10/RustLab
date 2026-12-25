@@ -19,7 +19,7 @@ mkdir -p "$app/MacOS" "$app/Resources"
 cp target/$target/release/rustlab-gui "$app/MacOS/RustLab"
 cp target/$target/release/rustlab LICENSE "$out/"
 cp -R examples "$out/examples"
-python3 scripts/notices.py > "$out/THIRD-PARTY-LICENSES.txt"
+python3 scripts/notices.py $target "$out/THIRD-PARTY-LICENSES.txt"
 
 icons=$(mktemp -d)/icon.iconset
 mkdir "$icons"

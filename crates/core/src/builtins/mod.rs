@@ -7,7 +7,7 @@ mod array;
 mod data;
 mod extra;
 mod graphics;
-mod io;
+pub mod io;
 mod lang;
 mod matfile;
 mod math;
