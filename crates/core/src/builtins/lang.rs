@@ -284,6 +284,13 @@ pub fn register(t: &mut Table) {
     // --- workspace ---
     def!(t, "clear" | "clearvars", 0, 999, |it, a, n| {
         let names: Vec<String> = a.iter().map(|v| v.str()).collect::<R<_>>()?;
+        if names.first().is_some_and(|n| matches!(n.as_str(), "all" | "-all" | "mex" | "functions")) {
+            super::mex::unload(it, |_| true);
+            if matches!(names[0].as_str(), "mex" | "functions") {
+                return Ok(vec![]);
+            }
+        }
+        super::mex::unload(it, |p| p.file_stem().is_some_and(|s| names.iter().any(|n| *s == **n)));
         if names.is_empty() || names[0] == "all" || names[0] == "-all" {
             it.frame().clear_all();
             if !names.is_empty() {
@@ -339,6 +346,8 @@ pub fn register(t: &mut Table) {
         let any = kind.is_empty();
         let r = if (any || kind == "var") && it.frame().has(&k) {
             1.0
+        } else if (any || kind == "file") && it.find_file(&k).is_some_and(|p| p.extension().is_some_and(|e| e == super::mex::EXT)) {
+            3.0
         } else if (any || kind == "file") && (it.find_file(&k).is_some() || p.is_file()) {
             2.0
         } else if (any || kind == "dir" || kind == "file") && p.is_dir() {

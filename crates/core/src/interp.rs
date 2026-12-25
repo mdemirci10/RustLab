@@ -161,6 +161,8 @@ enum FileKind {
     Func(Rc<UserFunc>),
     Script(Rc<Program>, Rc<FileCtx>),
     Class(Rc<crate::classes::ClassDef>),
+    /// A compiled function.
+    Mex,
 }
 struct CachedFile {
     time: Option<SystemTime>,
@@ -188,6 +190,7 @@ pub struct Interp {
     pub fmt: Format,
     pub interrupt: Arc<AtomicBool>,
     pub gfx: Graphics,
+    pub mex: builtins::mex::Loaded,
     pub ui: builtins::ui::State,
     pub rng: builtins::Rng,
     pub tic: std::time::Instant,
@@ -224,6 +227,7 @@ impl Interp {
             fmt: Format::default(),
             interrupt: Default::default(),
             gfx: Default::default(),
+            mex: Default::default(),
             ui: Default::default(),
             rng: builtins::Rng::new(0),
             tic: std::time::Instant::now(),
@@ -238,6 +242,14 @@ impl Interp {
         };
         s.rescan();
         s
+    }
+    /// Where the program is, to return there after an error outside of it.
+    pub(crate) fn position(&self) -> (usize, usize) {
+        (self.frames.len(), self.depth)
+    }
+    pub(crate) fn go_back(&mut self, frames: usize, depth: usize) {
+        self.frames.truncate(frames);
+        self.depth = depth;
     }
     pub fn frame(&mut self) -> &mut Frame {
         self.frames.last_mut().unwrap()
@@ -284,6 +296,7 @@ impl Interp {
     }
     /// Collect the functions of a folder, its packages (`+name`) and class folders (`@name`).
     fn scan(&mut self, d: &Path, prefix: &str) {
+        let mut compiled = vec![];
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let p = e.path();
             let Some(s) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
@@ -291,12 +304,16 @@ impl Interp {
                 let class = prefix.strip_suffix('.').and_then(|c| c.rsplit_once('@')).is_some_and(|c| c.1 == s);
                 let key = if class { prefix.trim_end_matches('.').replacen('@', "", 1) } else { format!("{prefix}{s}") };
                 self.dir_cache.insert(key, p);
+            } else if p.extension().is_some_and(|x| x == builtins::mex::EXT) {
+                compiled.push((format!("{prefix}{s}"), p));
             } else if s.starts_with('+') && p.is_dir() {
                 self.scan(&p, &format!("{prefix}{}.", &s[1..]));
             } else if s.starts_with('@') && p.is_dir() {
                 self.scan(&p, &format!("{prefix}{s}."));
             }
         }
+        // A compiled function goes before a program file next to it.
+        self.dir_cache.extend(compiled);
     }
     pub(crate) fn load_class(&mut self, p: &Path) -> R<Option<Rc<crate::classes::ClassDef>>> {
         Ok(match &*self.load(p)? {
@@ -382,6 +399,9 @@ impl Interp {
         if let Some(c) = self.file_cache.get(path) {
             return Ok(c.kind.clone());
         }
+        if path.extension().is_some_and(|x| x == builtins::mex::EXT) {
+            return Ok(Rc::new(FileKind::Mex));
+        }
         let bytes = std::fs::read(path).map_err(|e| MError::new("MATLAB:fileread", format!("Unable to read file '{}': {e}", path.display())))?;
         let src = String::from_utf8_lossy(&bytes);
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -436,7 +456,7 @@ impl Interp {
         match &*self.load(path)? {
             FileKind::Func(f) => self.call_user(f, vec![], 0).map(|_| ()),
             FileKind::Script(p, ctx) => self.exec_script(path, p, ctx),
-            FileKind::Class(_) => Ok(()),
+            FileKind::Class(_) | FileKind::Mex => Ok(()),
         }
     }
     fn exec_script(&mut self, path: &Path, p: &Program, ctx: &Rc<FileCtx>) -> R<()> {
@@ -1400,6 +1420,7 @@ impl Interp {
                     self.exec_script(&p, s, ctx).map(|_| vec![])
                 }
                 FileKind::Class(c) => self.construct(c, args).map(|v| vec![v]),
+                FileKind::Mex => builtins::mex::call(self, &p, args, nargout),
             };
         }
         if let Some(c) = self.class(n)? {

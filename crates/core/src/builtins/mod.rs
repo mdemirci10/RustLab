@@ -14,7 +14,7 @@ pub mod io;
 mod lang;
 mod matfile;
 mod math;
-mod mex;
+pub mod mex;
 mod numeric;
 mod sets;
 mod strings;
