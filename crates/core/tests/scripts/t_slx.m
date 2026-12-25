@@ -2,7 +2,7 @@
 d = tempname; mkdir(d); old = cd(d);
 
 % --- a diagram with settings, a subsystem, names, logging and notes ---
-new_system('a');
+new_system('a'); set_param('a', 'SaveFormat', 'Array');
 add_block('simulink/Sources/Sine Wave', 'a/s', 'Frequency', '2', 'Position', [20 20 50 50]);
 add_block('simulink/Math Operations/Gain', 'a/k', 'Gain', '3 & <4>*0 + 1', 'Position', [100 20 130 50]);
 set_param('a/k', 'Gain', '3');
@@ -37,7 +37,7 @@ if exist('unzip'), n = unzip('a.slx', 'parts');
 end
 
 % --- functions, charts, masks ---
-new_system('f');
+new_system('f'); set_param('f', 'SaveFormat', 'Array');
 add_block('simulink/Sources/Clock', 'f/t');
 add_block('simulink/User-Defined Functions/MATLAB Function', 'f/fcn', 'Script', sprintf('function [y, z] = fcn(u)\n%% a < b & c\ny = u^2; z = "x" == "x";\n'));
 add_block('simulink/Sinks/Out1', 'f/o1'); add_block('simulink/Sinks/Out1', 'f/o2');
@@ -60,7 +60,7 @@ add_block('built-in/SubSystem', 'mylib/Twice'); delete_line('mylib/Twice', 'In1/
 add_block('built-in/Gain', 'mylib/Twice/g', 'Gain', 'a'); add_line('mylib/Twice', 'In1/1', 'g/1'); add_line('mylib/Twice', 'g/1', 'Out1/1');
 set_param('mylib/Twice', 'Mask', 'on', 'MaskVariables', 'a=@1;', 'MaskPrompts', {'Factor'}, 'MaskValues', {'2'});
 save_system('mylib');
-new_system('u'); add_block('built-in/Constant', 'u/c', 'Value', '7'); add_block('mylib/Twice', 'u/tw', 'a', '3'); add_block('built-in/Outport', 'u/o');
+new_system('u'); set_param('u', 'SaveFormat', 'Array'); add_block('built-in/Constant', 'u/c', 'Value', '7'); add_block('mylib/Twice', 'u/tw', 'a', '3'); add_block('built-in/Outport', 'u/o');
 add_line('u', 'c/1', 'tw/1'); add_line('u', 'tw/1', 'o/1');
 assert(strcmp(get_param('u/tw', 'LinkStatus'), 'resolved') && strcmp(get_param('u/tw', 'ReferenceBlock'), 'mylib/Twice'));
 save_system('u'); close_system('u'); close_system('mylib', 0);
@@ -68,9 +68,9 @@ r = sim('u'); assert(r.yout(end) == 21);
 % A change of the library shows in the model.
 load_system('mylib'); set_param('mylib/Twice/g', 'Gain', 'a*10'); save_system('mylib'); close_system('mylib');
 close_system('u', 0); r = sim('u'); assert(r.yout(end) == 210); close_system('u', 0);
-new_system('inner'); add_block('built-in/Inport', 'inner/i'); add_block('built-in/Gain', 'inner/k', 'Gain', '4'); add_block('built-in/Outport', 'inner/o');
+new_system('inner'); set_param('inner', 'SaveFormat', 'Array'); add_block('built-in/Inport', 'inner/i'); add_block('built-in/Gain', 'inner/k', 'Gain', '4'); add_block('built-in/Outport', 'inner/o');
 add_line('inner', 'i/1', 'k/1'); add_line('inner', 'k/1', 'o/1'); save_system('inner'); close_system('inner');
-new_system('outer'); add_block('built-in/Constant', 'outer/c'); add_block('simulink/Ports & Subsystems/Model', 'outer/m', 'ModelName', 'inner'); add_block('built-in/Outport', 'outer/o');
+new_system('outer'); set_param('outer', 'SaveFormat', 'Array'); add_block('built-in/Constant', 'outer/c'); add_block('simulink/Ports & Subsystems/Model', 'outer/m', 'ModelName', 'inner'); add_block('built-in/Outport', 'outer/o');
 add_line('outer', 'c/1', 'm/1'); add_line('outer', 'm/1', 'o/1'); save_system('outer'); close_system('outer');
 r = sim('outer'); assert(r.yout(end) == 4); close_system('outer', 0);
 

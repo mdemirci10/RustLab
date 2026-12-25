@@ -624,7 +624,7 @@ pub const CONFIG: &[Param] = &[
     c("ZeroCrossControl", "on", "Zero-crossing detection", ONOFF),
     c("AlgebraicLoopMsg", "warning", "Algebraic loops", &["none", "warning", "error"]),
     c("UnconnectedInputMsg", "warning", "Unconnected inputs", &["none", "warning", "error"]),
-    c("SaveFormat", "Array", "Format of yout", &["Array", "Structure", "StructureWithTime", "Dataset"]),
+    c("SaveFormat", "Dataset", "Format of yout", &["Array", "Structure", "StructureWithTime", "Dataset"]),
     c("SignalLogging", "on", "Log marked signals", ONOFF),
     p("SignalLoggingName", "logsout", "Name of the logged signals"),
     c("SaveState", "off", "Save states as xout", ONOFF),

@@ -20,7 +20,8 @@ figure('Name', 'Thermostat');
 hold on
 for power = [2 4]
     out = sim(m, 'StopTime', '30');
-    plot(out.tout, out.yout);
+    room = out.yout{1}.Values;
+    plot(room.Time, room.Data);
 end
 hold off
 grid on

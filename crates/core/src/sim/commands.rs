@@ -494,7 +494,7 @@ fn formatted(r: &engine::Outcome, d: &[f64], all: usize, parts: &[(String, Strin
 fn output(m: &Model, r: &engine::Outcome) -> Value {
     let mut s = StructArr::from_pairs(vec![("tout", Tensor::col(r.t.clone()).into())]);
     s.cls = Some(OUTPUT);
-    let format = m.get("SaveFormat").unwrap_or("Array");
+    let format = m.get("SaveFormat").unwrap_or("Dataset");
     if r.ny > 0 {
         s.set("yout", formatted(r, &r.y, r.ny, &r.outs, format, "yout"));
     }

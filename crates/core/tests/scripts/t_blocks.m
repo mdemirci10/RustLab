@@ -101,25 +101,25 @@ near(final('SecondOrderIntegrator', 1, 3, 'LimitX', 'on', 'UpperLimitX', '2'), [
 % The 2-DOF controller with b = c = 0 acts on the measurement.
 near(final('ZeroPole', 1, 2, 'Zeros', '[]', 'Poles', '[-1 -2]', 'Gain', '2'), 1 - 2*exp(-2) + exp(-4), 1e-7);
 near(final('PIDController', 1, 2, 'P', '2', 'I', '3', 'D', '1', 'N', '4'), 2 + 6 + 4*exp(-8), 1e-7);
-new_system('vd'); add_block('built-in/Clock', 'vd/t'); add_block('built-in/Constant', 'vd/d', 'Value', '0.5'); add_block('built-in/VariableTransportDelay', 'vd/b', 'InitialOutput', '-1'); add_block('built-in/Outport', 'vd/y');
+new_system('vd'); set_param('vd', 'SaveFormat', 'Array'); add_block('built-in/Clock', 'vd/t'); add_block('built-in/Constant', 'vd/d', 'Value', '0.5'); add_block('built-in/VariableTransportDelay', 'vd/b', 'InitialOutput', '-1'); add_block('built-in/Outport', 'vd/y');
 add_line('vd', {'t/1', 'd/1', 'b/1'}, {'b/1', 'b/2', 'y/1'}); o = sim('vd', 'StopTime', '2'); close_system('vd', 0);
 k = o.tout > 0.51; near(o.yout(k), o.tout(k) - 0.5, 1e-9); near(o.yout(o.tout < 0.49), -1);
 % Hit crossing: one point at each zero of the sine.
-new_system('hc'); add_block('built-in/Sin', 'hc/s'); add_block('built-in/HitCross', 'hc/h'); add_block('built-in/Outport', 'hc/y'); add_line('hc', {'s/1', 'h/1'}, {'h/1', 'y/1'});
+new_system('hc'); set_param('hc', 'SaveFormat', 'Array'); add_block('built-in/Sin', 'hc/s'); add_block('built-in/HitCross', 'hc/h'); add_block('built-in/Outport', 'hc/y'); add_line('hc', {'s/1', 'h/1'}, {'h/1', 'y/1'});
 o = sim('hc', 'StopTime', '10'); close_system('hc', 0); near(o.tout(o.yout ~= 0)', [0 pi 2*pi 3*pi], 1e-9);
 
 % --- sources ---
-new_system('src'); x = {'Sin', 'ChirpSignal', 'SignalBuilder', 'RepeatingSequence', 'FromWorkspace', 'DigitalClock'};
+new_system('src'); set_param('src', 'SaveFormat', 'Array'); x = {'Sin', 'ChirpSignal', 'SignalBuilder', 'RepeatingSequence', 'FromWorkspace', 'DigitalClock'};
 for k = 1:numel(x), add_block(['built-in/' x{k}], ['src/b' num2str(k)]); add_block('built-in/Outport', ['src/o' num2str(k)]); add_line('src', ['b' num2str(k) '/1'], ['o' num2str(k) '/1']); end
 set_param('src/b3', 'Signals', '{[0 1 1 5; 0 1 3 3]}'); simin = [0 0; 5 10]; set_param('src/b6', 'SampleTime', '0.5');
 o = sim('src', 'StopTime', '4', 'MaxStep', '0.05'); t = o.tout; y = o.yout; close_system('src', 0);
 near(y(:, 1), sin(t)); near(y(:, 2), sin(2*pi*(0.1*t + 0.9/200*t.^2)), 1e-9); near(y(t < 0.99, 3), t(t < 0.99)); near(y(t > 1.01, 3), 3); near(y(:, 5), 2*t, 1e-12); k = abs(2*t - round(2*t)) > 1e-6; near(y(k, 6), floor(2*t(k))/2);
 % White noise has the asked power.
-new_system('wn'); add_block('built-in/BandLimitedNoise', 'wn/n', 'Cov', '[0.2]', 'Ts', '0.01'); add_block('built-in/Outport', 'wn/y'); add_line('wn', 'n/1', 'y/1'); o = sim('wn', 'StopTime', '100'); close_system('wn', 0);
+new_system('wn'); set_param('wn', 'SaveFormat', 'Array'); add_block('built-in/BandLimitedNoise', 'wn/n', 'Cov', '[0.2]', 'Ts', '0.01'); add_block('built-in/Outport', 'wn/y'); add_line('wn', 'n/1', 'y/1'); o = sim('wn', 'StopTime', '100'); close_system('wn', 0);
 assert(abs(var(o.yout) * 0.01 - 0.2) < 0.02 && abs(mean(o.yout)) < 0.2);
 
 % --- routing: buses, switches, tags, stores ---
-new_system('r');
+new_system('r'); set_param('r', 'SaveFormat', 'Array');
 add_block('built-in/Constant', 'r/a', 'Value', '[1 2]'); add_block('built-in/Constant', 'r/b', 'Value', 'int8(5)');
 add_block('built-in/BusCreator', 'r/bc'); add_block('built-in/BusCreator', 'r/bd'); add_block('built-in/BusSelector', 'r/bs', 'OutputSignals', 'in.speed,b2'); add_block('built-in/BusAssignment', 'r/ba', 'AssignedSignals', 'in.speed');
 h = add_line_named('r', 'a/1', 'bc/1', 'speed'); add_line('r', 'b/1', 'bc/2'); add_line_named('r', 'bc/1', 'bd/1', 'in'); add_line_named('r', 'b/1', 'bd/2', 'b2');
@@ -132,16 +132,16 @@ near(at0('MultiPortSwitch', {2, 10, 20, 30}), 20); near(at0('MultiPortSwitch', {
 near(at0('MultiPortSwitch', {0, 10, 20}, 'Inputs', '2', 'DataPortOrder', 'Zero-based contiguous'), 10); near(at0('IndexVector', {2, [7 8 9]}), 8);
 near(at0('ManualSwitch', {1, 2}), 1); near(at0('ManualSwitch', {1, 2}, 'sw', '0'), 2);
 near(at0('Demux', {1:5}, 'Outputs', '[2 -1]'), 1:5); near(at0('Demux', {1:5}, 'Outputs', '3'), 1:5);
-new_system('g'); add_block('built-in/SubSystem', 'g/s'); add_block('built-in/SubSystem', 'g/s/t'); add_block('built-in/GotoTagVisibility', 'g/v', 'GotoTag', 'Q');
+new_system('g'); set_param('g', 'SaveFormat', 'Array'); add_block('built-in/SubSystem', 'g/s'); add_block('built-in/SubSystem', 'g/s/t'); add_block('built-in/GotoTagVisibility', 'g/v', 'GotoTag', 'Q');
 add_block('built-in/Goto', 'g/s/go', 'GotoTag', 'Q', 'TagVisibility', 'scoped'); add_block('built-in/Constant', 'g/s/c', 'Value', '4'); add_line('g/s', 'c/1', 'go/1');
 add_block('built-in/From', 'g/s/t/f', 'GotoTag', 'Q'); delete_line('g/s/t', 'In1/1', 'Out1/1'); add_line('g/s/t', 'f/1', 'Out1/1'); delete_line('g/s', 'In1/1', 'Out1/1'); add_line('g/s', 't/1', 'Out1/1');
 add_block('built-in/Outport', 'g/y'); add_line('g', 's/1', 'y/1'); set_param('g', 'UnconnectedInputMsg', 'none'); o = sim('g', 'StopTime', '0'); near(o.yout, 4); close_system('g', 0);
 % A data store counts the samples: read, add one, write.
-new_system('ds'); add_block('built-in/DataStoreMemory', 'ds/m', 'DataStoreName', 'n', 'InitialValue', '3'); add_block('built-in/DataStoreRead', 'ds/r', 'DataStoreName', 'n', 'SampleTime', '1'); add_block('built-in/DataStoreWrite', 'ds/w', 'DataStoreName', 'n', 'SampleTime', '1');
+new_system('ds'); set_param('ds', 'SaveFormat', 'Array'); add_block('built-in/DataStoreMemory', 'ds/m', 'DataStoreName', 'n', 'InitialValue', '3'); add_block('built-in/DataStoreRead', 'ds/r', 'DataStoreName', 'n', 'SampleTime', '1'); add_block('built-in/DataStoreWrite', 'ds/w', 'DataStoreName', 'n', 'SampleTime', '1');
 add_block('built-in/Bias', 'ds/b', 'Bias', '1'); add_block('built-in/Outport', 'ds/y'); add_line('ds', {'r/1', 'b/1', 'r/1'}, {'b/1', 'w/1', 'y/1'}); o = sim('ds', 'StopTime', '4'); near(o.yout, (3:7)'); close_system('ds', 0);
 
 % --- subsystems that run on conditions ---
-new_system('c'); add_block('simulink/Sources/Sine Wave', 'c/s', 'Frequency', 'pi'); add_block('simulink/Ports & Subsystems/If', 'c/if', 'IfExpression', 'u1 > 0.5', 'ElseIfExpressions', 'u1 < -0.5');
+new_system('c'); set_param('c', 'SaveFormat', 'Array'); add_block('simulink/Sources/Sine Wave', 'c/s', 'Frequency', 'pi'); add_block('simulink/Ports & Subsystems/If', 'c/if', 'IfExpression', 'u1 > 0.5', 'ElseIfExpressions', 'u1 < -0.5');
 add_block('simulink/Signal Routing/Merge', 'c/m', 'Inputs', '3', 'InitialOutput', '0'); add_line('c', 's/1', 'if/1');
 for k = 1:3, n = sprintf('a%d', k); add_block('simulink/Ports & Subsystems/If Action Subsystem', ['c/' n]); add_block('built-in/Bias', ['c/' n '/b'], 'Bias', num2str(10*k)); delete_line(['c/' n], 'In1/1', 'Out1/1'); add_line(['c/' n], 'In1/1', 'b/1'); add_line(['c/' n], 'b/1', 'Out1/1');
   add_line('c', 's/1', [n '/1']); add_line('c', sprintf('if/%d', k), [n '/Ifaction']); add_line('c', [n '/1'], sprintf('m/%d', k)); end
@@ -149,26 +149,26 @@ add_block('built-in/Outport', 'c/y'); add_line('c', 'm/1', 'y/1'); o = sim('c', 
 v = sin(pi * o.tout); near(o.yout, v + 10*(v > 0.5) + 20*(v < -0.5) + 30*(abs(v) <= 0.5)); close_system('c', 0);
 near(at0('SwitchCase', {4}, 'CaseConditions', '{1,[3 4]}'), [0 1 0]);
 % For: 1 + 2 + ... + 5 at each step, started anew each time.
-new_system('fi'); add_block('simulink/Ports & Subsystems/For Iterator Subsystem', 'fi/f'); s = 'fi/f/'; set_param([s 'For Iterator'], 'ResetStates', 'reset');
+new_system('fi'); set_param('fi', 'SaveFormat', 'Array'); add_block('simulink/Ports & Subsystems/For Iterator Subsystem', 'fi/f'); s = 'fi/f/'; set_param([s 'For Iterator'], 'ResetStates', 'reset');
 add_block('built-in/Sum', [s 'p']); add_block('built-in/UnitDelay', [s 'z']); delete_line('fi/f', 'In1/1', 'Out1/1');
 add_line('fi/f', {'For Iterator/1', 'z/1', 'p/1', 'p/1'}, {'p/1', 'p/2', 'z/1', 'Out1/1'}); add_block('built-in/Clock', 'fi/t'); add_block('built-in/Outport', 'fi/y'); add_line('fi', {'t/1', 'f/1'}, {'f/1', 'y/1'});
 o = sim('fi', 'Solver', 'FixedStepDiscrete', 'FixedStep', '1', 'StopTime', '3'); near(o.yout, 15*ones(4, 1)); set_param([s 'For Iterator'], 'ResetStates', 'held'); o = sim('fi', 'Solver', 'FixedStepDiscrete', 'FixedStep', '1', 'StopTime', '3'); near(o.yout, 15*(1:4)'); close_system('fi', 0);
 % While: double until the value passes 100.
-new_system('wh'); add_block('simulink/Ports & Subsystems/While Iterator Subsystem', 'wh/w'); s = 'wh/w/'; set_param([s 'While Iterator'], 'ResetStates', 'reset', 'MaxIters', '50', 'WhileBlockType', 'do-while');
+new_system('wh'); set_param('wh', 'SaveFormat', 'Array'); add_block('simulink/Ports & Subsystems/While Iterator Subsystem', 'wh/w'); s = 'wh/w/'; set_param([s 'While Iterator'], 'ResetStates', 'reset', 'MaxIters', '50', 'WhileBlockType', 'do-while');
 add_block('built-in/Gain', [s 'k'], 'Gain', '2'); add_block('built-in/UnitDelay', [s 'z'], 'InitialCondition', '1'); add_block('built-in/CompareToConstant', [s 'c'], 'relop', '<', 'const', '100'); delete_line('wh/w', 'In1/1', 'Out1/1');
 add_line('wh/w', {'z/1', 'k/1', 'k/1', 'c/1', 'k/1'}, {'k/1', 'z/1', 'c/1', 'While Iterator/1', 'Out1/1'}); add_block('built-in/Constant', 'wh/c'); add_block('built-in/Outport', 'wh/y'); add_line('wh', {'c/1', 'w/1'}, {'w/1', 'y/1'});
 o = sim('wh', 'Solver', 'FixedStepDiscrete', 'FixedStep', '1', 'StopTime', '2'); near(o.yout, [128 128 128]'); close_system('wh', 0);
 % A function-call generator, a resettable subsystem and variants.
-new_system('fc'); add_block('simulink/Ports & Subsystems/Function-Call Generator', 'fc/g', 'sample_time', '0.5'); add_block('simulink/Ports & Subsystems/Function-Call Subsystem', 'fc/f');
+new_system('fc'); set_param('fc', 'SaveFormat', 'Array'); add_block('simulink/Ports & Subsystems/Function-Call Generator', 'fc/g', 'sample_time', '0.5'); add_block('simulink/Ports & Subsystems/Function-Call Subsystem', 'fc/f');
 add_block('built-in/Bias', 'fc/f/b', 'Bias', '1'); add_block('built-in/UnitDelay', 'fc/f/z'); delete_line('fc/f', 'In1/1', 'Out1/1'); add_line('fc/f', {'z/1', 'b/1', 'b/1'}, {'b/1', 'z/1', 'Out1/1'});
 add_block('built-in/Clock', 'fc/t'); add_block('built-in/Outport', 'fc/y'); add_line('fc', {'g/1', 't/1', 'f/1'}, {'f/Trigger', 'f/1', 'y/1'}); o = sim('fc', 'StopTime', '2', 'MaxStep', '0.1'); near(o.yout, floor(o.tout*2 + 1e-9) + 1); close_system('fc', 0);
-new_system('re'); add_block('simulink/Ports & Subsystems/Resettable Subsystem', 're/r'); add_block('built-in/Integrator', 're/r/i'); delete_line('re/r', 'In1/1', 'Out1/1'); add_line('re/r', {'In1/1', 'i/1'}, {'i/1', 'Out1/1'});
+new_system('re'); set_param('re', 'SaveFormat', 'Array'); add_block('simulink/Ports & Subsystems/Resettable Subsystem', 're/r'); add_block('built-in/Integrator', 're/r/i'); delete_line('re/r', 'In1/1', 'Out1/1'); add_line('re/r', {'In1/1', 'i/1'}, {'i/1', 'Out1/1'});
 add_block('built-in/Constant', 're/c'); add_block('built-in/Step', 're/s', 'Time', '1.5'); add_block('built-in/Outport', 're/y'); add_line('re', {'c/1', 's/1', 'r/1'}, {'r/1', 'r/Reset', 'y/1'}); o = sim('re', 'StopTime', '2'); near(o.yout(end), 0.5, 1e-9); close_system('re', 0);
-new_system('va'); add_block('simulink/Ports & Subsystems/Variant Subsystem', 'va/v'); add_block('built-in/Constant', 'va/c', 'Value', '3'); add_block('built-in/Outport', 'va/y'); add_line('va', {'c/1', 'v/1'}, {'v/1', 'y/1'});
+new_system('va'); set_param('va', 'SaveFormat', 'Array'); add_block('simulink/Ports & Subsystems/Variant Subsystem', 'va/v'); add_block('built-in/Constant', 'va/c', 'Value', '3'); add_block('built-in/Outport', 'va/y'); add_line('va', {'c/1', 'v/1'}, {'v/1', 'y/1'});
 for k = 1:2, s = sprintf('va/v/Choice%d', k); add_block('built-in/Gain', [s '/k'], 'Gain', num2str(k*10)); delete_line(s, 'In1/1', 'Out1/1'); add_line(s, {'In1/1', 'k/1'}, {'k/1', 'Out1/1'}); end
 o = sim('va', 'StopTime', '0'); near(o.yout, 30); set_param('va/v', 'LabelModeActiveChoice', 'Choice2'); o = sim('va', 'StopTime', '0'); near(o.yout, 60); close_system('va', 0);
 % Commented blocks: left out, or passed through.
-new_system('cm'); add_block('built-in/Constant', 'cm/c', 'Value', '3'); add_block('built-in/Gain', 'cm/k', 'Gain', '5'); add_block('built-in/Outport', 'cm/y'); add_line('cm', {'c/1', 'k/1'}, {'k/1', 'y/1'});
+new_system('cm'); set_param('cm', 'SaveFormat', 'Array'); add_block('built-in/Constant', 'cm/c', 'Value', '3'); add_block('built-in/Gain', 'cm/k', 'Gain', '5'); add_block('built-in/Outport', 'cm/y'); add_line('cm', {'c/1', 'k/1'}, {'k/1', 'y/1'});
 set_param('cm/k', 'Commented', 'through'); o = sim('cm', 'StopTime', '0'); near(o.yout, 3); set_param('cm/k', 'Commented', 'on'); o = sim('cm', 'StopTime', '0'); near(o.yout, 0); close_system('cm', 0);
 
 % --- user code ---
@@ -194,7 +194,7 @@ end
 function o = wired(m, kind, n, args)
 % A block with its outputs led to the model's outputs.
 if exist('bdIsLoaded') && bdIsLoaded(m), close_system(m, 0); end
-new_system(m); add_block(['simulink/x/' kind], [m '/b'], args{:}); q = get_param([m '/b'], 'Ports');
+new_system(m); set_param(m, 'SaveFormat', 'Array'); add_block(['simulink/x/' kind], [m '/b'], args{:}); q = get_param([m '/b'], 'Ports');
 for k = 1:q(2), add_block('built-in/Outport', sprintf('%s/y%d', m, k)); add_line(m, sprintf('b/%d', k), sprintf('y%d/1', k)); end
 assert(q(1) == n, sprintf('%s has %d inputs.', kind, q(1))); o = q(2);
 end
@@ -207,7 +207,7 @@ function y = at0(kind, u, varargin)
 outof(kind, u, varargin{:}); o = sim('t0', 'StopTime', '0'); y = double(o.yout(1, :));
 end
 function y = chain(kinds, u, args)
-new_system('ch');
+new_system('ch'); set_param('ch', 'SaveFormat', 'Array');
 for k = 1:numel(kinds), add_block(['simulink/x/' kinds{k}], sprintf('ch/b%d', k), args{k}{:}); q = get_param(sprintf('ch/b%d', k), 'Ports');
   if k > 1, for j = 1:q(1), add_line('ch', sprintf('b%d/%d', k-1, j), sprintf('b%d/%d', k, j)); end, end, end
 for k = 1:numel(u), add_block('built-in/Constant', sprintf('ch/u%d', k), 'Value', mat2str(u{k})); add_line('ch', sprintf('u%d/1', k), sprintf('b1/%d', k)); end
