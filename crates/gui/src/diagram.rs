@@ -1452,9 +1452,9 @@ fn search(text: &str) -> Vec<&'static sim::Spec> {
             s.about.to_lowercase().contains(&t).then_some(3)
         }
     };
-    let mut v: Vec<_> = LIBRARY.iter().filter_map(|s| Some((rank(s)?, s.name.len(), s))).collect();
-    v.sort_by_key(|x| (x.0, x.1));
-    v.into_iter().map(|x| x.2).collect()
+    let mut v: Vec<_> = LIBRARY.iter().filter_map(|s| Some((rank(s)?, !COMMON.contains(&s.kind), s.name.len(), s))).collect();
+    v.sort_by_key(|x| (x.0, x.1, x.2));
+    v.into_iter().map(|x| x.3).collect()
 }
 fn corners(r: Rect) -> [Pos2; 4] {
     [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()]

@@ -1397,7 +1397,7 @@ pub fn register(t: &mut Table) {
         }
         Ok(vec![])
     });
-    def!(t, "get", 2, 2, |it, a, n| one(get_prop(it, a[0].scalar()?, &a[1].str()?)?));
+    def!(t, "get", 2, 2, |it, a, n| if matches!(&a[0], Value::Struct(_)) { crate::sim::commands::method(it, "get", a) } else { one(get_prop(it, a[0].scalar()?, &a[1].str()?)?) });
     def!(t, "ishandle" | "isgraphics", 1, 1, |it, a, n| {
         let h = a[0].scalar()?;
         one(it.gfx.figs.contains_key(&(h as u32)) || it.gfx.item(h as u32).is_some() || it.gfx.axes_by_id(h as u32).is_some())

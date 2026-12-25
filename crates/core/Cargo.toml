@@ -7,8 +7,10 @@ license.workspace = true
 
 [features]
 default = ["png"]
-# PNG export of figures; the rest of the crate has no dependencies.
+# PNG export of figures.
 png = ["dep:resvg"]
 
 [dependencies]
+# Reads and writes the compressed parts of .slx files; pure Rust, and resvg uses it too.
+miniz_oxide = "0.9"
 resvg = { version = "0.47", optional = true }

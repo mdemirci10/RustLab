@@ -1,9 +1,10 @@
-//! Runs a model. Subsystems are flattened into nodes with one output vector each,
-//! sorted by dependence, then stepped with fixed or error-controlled solvers.
+//! Runs a model. `make` flattens it into nodes with one output vector each; here they
+//! are sorted by dependence, given types and rates, and stepped with the methods of `solver`.
 //!
 //! At each major step every node is evaluated, signals are recorded and discrete
 //! states advance. Between major steps only continuous signals are re-evaluated;
 //! anything that jumps keeps its value, and zero-crossing search ends the step there.
+use super::kernel::*;
 use super::*;
 use crate::interp::Interp;
 use crate::linalg as la;
@@ -11,28 +12,10 @@ use crate::value::*;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Edge {
-    Rising,
-    Falling,
-    Either,
-    Level,
-}
-impl Edge {
-    fn hit(self, a: f64, b: f64) -> bool {
-        let up = (a <= 0.0 && b > 0.0) || (a < 0.0 && b == 0.0);
-        let down = (a >= 0.0 && b < 0.0) || (a > 0.0 && b == 0.0);
-        match self {
-            Edge::Rising => up,
-            Edge::Falling => down,
-            Edge::Either => up || down,
-            Edge::Level => b != 0.0,
-        }
-    }
-}
-#[derive(Clone, Copy, PartialEq)]
-enum Rel {
+pub(super) enum Rel {
     Eq,
     Ne,
     Lt,
@@ -41,7 +24,7 @@ enum Rel {
     Gt,
 }
 impl Rel {
-    fn new(s: &str) -> R<Rel> {
+    pub fn new(s: &str) -> R<Rel> {
         Ok(match s {
             "==" => Rel::Eq,
             "~=" => Rel::Ne,
@@ -52,7 +35,7 @@ impl Rel {
             _ => return err(format!("Unknown relational operator '{s}'.")),
         })
     }
-    fn test(self, a: f64, b: f64) -> bool {
+    pub fn test(self, a: f64, b: f64) -> bool {
         match self {
             Rel::Eq => a == b,
             Rel::Ne => a != b,
@@ -64,15 +47,16 @@ impl Rel {
     }
 }
 /// Matrices of a linear system, stored by columns.
-struct Lin {
-    a: Tensor,
-    b: Tensor,
-    c: Tensor,
-    d: Tensor,
-    x0: Vec<f64>,
+pub(super) struct Lin {
+    pub a: Tensor,
+    pub b: Tensor,
+    pub c: Tensor,
+    pub d: Tensor,
+    pub x0: Vec<f64>,
 }
-enum Op {
-    Constant(Vec<f64>),
+/// What a node does. Common blocks are computed here; all others are kernels.
+pub(super) enum Op {
+    Constant(Vec<f64>, Ty),
     Step { time: Vec<f64>, before: Vec<f64>, after: Vec<f64> },
     Ramp { slope: Vec<f64>, start: Vec<f64>, y0: Vec<f64> },
     Sine { amp: Vec<f64>, bias: Vec<f64>, freq: Vec<f64>, phase: Vec<f64> },
@@ -82,19 +66,19 @@ enum Op {
     Repeat { t: Vec<f64>, y: Vec<f64> },
     Chirp { f1: f64, t: f64, f2: f64 },
     Clock,
-    Random { a: Vec<f64>, b: Vec<f64>, normal: bool, seed: u32 },
+    Random { a: Vec<f64>, b: Vec<f64>, normal: bool, seed: Vec<f64> },
     Table { t: Vec<f64>, y: Vec<f64>, width: usize, after: u8 },
     /// Input of the whole model.
     External { port: usize },
     /// Passes its input on.
     Wire,
-    Out { reset: Option<Vec<f64>> },
-    Slice { part: usize, of: usize },
+    Out { reset: bool, first: Vec<f64> },
+    /// One output of a block with several.
+    Slice(usize),
     Integrator { x0: Vec<f64>, reset: Option<Edge>, ic: bool, lim: Option<(Vec<f64>, Vec<f64>)>, state: Option<usize> },
     StatePort(usize),
     Derivative,
     Linear(Lin),
-    Pid { p: f64, i: f64, d: f64, n: f64, x0: f64, lim: Option<(f64, f64)>, clamp: bool },
     Transport { delay: f64, y0: f64 },
     Delay { n: usize, x0: Vec<f64> },
     Memory { x0: Vec<f64> },
@@ -112,7 +96,6 @@ enum Op {
     Bias(Vec<f64>),
     MinMax(bool),
     Dot,
-    Total,
     Compare(Rel, Option<Vec<f64>>),
     Logic(String),
     Saturate(Vec<f64>, Vec<f64>),
@@ -123,55 +106,116 @@ enum Op {
     Backlash { width: f64, y0: Vec<f64> },
     Coulomb { offset: Vec<f64>, gain: Vec<f64> },
     Lookup { x: Vec<f64>, y: Vec<f64>, clip: bool },
-    Lookup2 { r: Vec<f64>, c: Vec<f64>, z: Vec<f64>, clip: bool },
     Mux,
     Switch { criterion: u8, threshold: Vec<f64> },
-    Choose,
-    Select(Vec<usize>),
-    Call { f: Value, outs: usize, widths: Vec<usize> },
-    /// Whether an enabled or triggered subsystem runs.
-    Gate { enable: bool, trigger: Option<Edge>, reset: bool },
+    /// Whether a conditional subsystem runs: how often, and whether its states start anew.
+    Gate { enable: bool, trigger: Option<Edge>, call: bool, action: bool, fresh: bool, reset: Option<Edge> },
+    /// The latest of several sources that take turns, with the gates they are behind.
+    Merge { first: Vec<f64>, gates: Vec<Option<usize>> },
+    /// Memory shared by reads and writes.
+    Store(Vec<f64>, Ty),
+    Write(usize),
+    /// Number of the pass through an iterated subsystem.
+    Count,
+    /// Finds the output that makes the input zero.
+    Constraint(Vec<f64>),
     Sink,
+    Kernel(Boxed),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Rate {
+pub(super) enum Rate {
     Continuous,
     /// Sample time and offset.
     Every(f64, f64),
     Inherit,
 }
-struct Node {
-    op: Op,
-    path: String,
-    ins: Vec<usize>,
-    gate: Option<usize>,
-    rate: Rate,
-    /// Continuous states.
-    x: Range<usize>,
-    /// Discrete memory.
-    d: Vec<f64>,
-    /// Time of the last major step, for nodes that need it.
-    last: f64,
-    /// Output cannot change between major steps.
-    held: bool,
+/// Rounding and range of an output that is not double.
+#[derive(Clone)]
+pub(super) struct Fit {
+    pub class: Class,
+    pub saturate: bool,
+    pub round: fn(f64) -> f64,
 }
-
+impl Fit {
+    fn apply(&self, v: f64) -> f64 {
+        match self.class.int_range() {
+            None if self.class == Class::Logical => (v != 0.0) as u8 as f64,
+            None if self.class == Class::Single => v as f32 as f64,
+            None => v,
+            Some(_) if v.is_nan() => 0.0,
+            Some((lo, hi)) if self.saturate || v.is_infinite() => (self.round)(v).min(hi).max(lo),
+            // Numbers beyond the range wrap around.
+            Some((lo, hi)) => {
+                let (r, span) = ((self.round)(v), hi - lo + 1.0);
+                if r >= lo && r <= hi { r } else { (r - lo).rem_euclid(span) + lo }
+            }
+        }
+    }
+}
+pub(super) struct Node {
+    pub op: Op,
+    pub path: String,
+    pub ins: Vec<usize>,
+    pub gate: Option<usize>,
+    pub unit: Option<usize>,
+    pub rate: Rate,
+    /// Continuous states.
+    pub x: Range<usize>,
+    /// Discrete memory.
+    pub d: Vec<f64>,
+    /// Time of the last major step, for nodes that need it.
+    pub last: f64,
+    /// Output cannot change between major steps.
+    pub held: bool,
+    pub fit: Option<Fit>,
+    /// The same block as a program, for signals the fast path does not know.
+    pub formula: Option<(String, Vec<Value>)>,
+}
+/// A subsystem that may run several times within one step.
+pub(super) struct Unit {
+    pub parent: Option<usize>,
+    pub kind: Loop,
+    pub path: String,
+    /// States start anew at each step.
+    pub reset: bool,
+    pub gate: Option<usize>,
+    /// It did not run at this step.
+    pub idle: bool,
+}
+pub(super) enum Loop {
+    /// As often as its gate says.
+    Calls,
+    For { count: usize, limit: Option<f64>, base: f64 },
+    While { count: usize, max: f64, before: bool },
+}
 enum Item {
     Node(usize),
     /// An algebraic loop: nodes in order, and those whose outputs are guessed.
     Loop { order: Vec<usize>, tears: Vec<usize> },
+    Repeat { unit: usize, items: Vec<Item>, nodes: Vec<usize> },
 }
 
-struct ScopeAt {
-    path: String,
-    ins: Vec<usize>,
+pub(super) struct ScopeAt {
+    pub path: String,
+    pub ins: Vec<usize>,
 }
+/// A signal kept for the caller.
 pub struct Stored {
     pub name: String,
+    /// The block it comes from.
+    pub path: String,
     pub format: String,
-    pub width: usize,
+    pub ty: Ty,
     pub data: Vec<f64>,
+    /// Where to: a variable, the log, or a file.
+    pub to: To,
+}
+#[derive(Clone, PartialEq)]
+pub enum To {
+    Variable,
+    Log,
+    File(String),
 }
 #[derive(Default)]
 pub struct Outcome {
@@ -179,8 +223,12 @@ pub struct Outcome {
     /// One row per time.
     pub y: Vec<f64>,
     pub ny: usize,
+    /// Name, path and type of each output of the model.
+    pub outs: Vec<(String, String, Ty)>,
     pub x: Vec<f64>,
     pub nx: usize,
+    /// Block and number of states, in order.
+    pub states: Vec<(String, usize)>,
     pub scopes: Vec<(String, Trace)>,
     pub stored: Vec<Stored>,
     pub displays: Vec<(String, Vec<f64>)>,
@@ -188,487 +236,45 @@ pub struct Outcome {
     pub open: Vec<String>,
 }
 
+struct Watch {
+    next: Instant,
+}
+#[derive(Default)]
 pub struct Sim {
-    nodes: Vec<Node>,
+    pub(super) model: String,
+    pub(super) nodes: Vec<Node>,
     order: Vec<Item>,
-    y: Vec<Vec<f64>>,
-    nx: usize,
+    pub(super) ty: Vec<Ty>,
+    pub(super) y: Vec<Vec<f64>>,
+    pub nx: usize,
+    pub(super) units: Vec<Unit>,
     rates: Vec<(f64, f64, i64)>,
-    scopes: Vec<ScopeAt>,
-    stores: Vec<(String, String, usize)>,
-    displays: Vec<(String, usize)>,
-    stops: Vec<usize>,
-    outs: Vec<usize>,
-    open: Vec<String>,
+    pub(super) scopes: Vec<ScopeAt>,
+    pub(super) stores: Vec<(Stored, usize)>,
+    pub(super) displays: Vec<(String, usize)>,
+    pub(super) stops: Vec<usize>,
+    pub(super) outs: Vec<usize>,
+    pub(super) names: Vec<(String, String)>,
+    pub(super) open: Vec<String>,
     /// Values of the model's own inputs.
     pub external: Vec<Vec<f64>>,
-    config: HashMap<String, String>,
+    pub(super) external_ty: Vec<Ty>,
+    pub(super) config: HashMap<String, String>,
     pub warnings: Vec<String>,
+    /// States to start from.
+    pub x0: Option<Vec<f64>>,
     t0: f64,
     free: bool,
+    /// Step of a fixed-step solver.
+    pub(super) step: Option<f64>,
+    pub(super) past: super::solver::Past,
 }
-
-/// Evaluate text in the base workspace, as block settings are.
-pub fn eval_base(it: &mut Interp, src: &str) -> R<Value> {
-    let rest = it.frames.split_off(1);
-    let r = it.call("eval", vec![src.into()], 1);
-    it.frames.truncate(1);
-    it.frames.extend(rest);
-    r?.into_iter().next().ok_or_else(|| MError::new("", "The expression has no value."))
-}
-fn poly(roots: &Tensor) -> Vec<f64> {
-    let (mut re, mut im) = (vec![1.0], vec![0.0]);
-    for k in 0..roots.re.len() {
-        let (a, b) = (roots.re[k], roots.imag(k));
-        re.push(0.0);
-        im.push(0.0);
-        for i in (1..re.len()).rev() {
-            let (p, q) = (re[i - 1], im[i - 1]);
-            re[i] -= a * p - b * q;
-            im[i] -= a * q + b * p;
-        }
-    }
-    re
-}
-/// Controllable canonical form of num/den.
-fn realize(num: &[f64], den: &[f64], at: &str) -> R<Lin> {
-    let den: Vec<f64> = den.iter().copied().skip_while(|x| *x == 0.0).collect();
-    let num: Vec<f64> = num.iter().copied().skip_while(|x| *x == 0.0).collect();
-    if den.is_empty() {
-        return err(format!("Error in '{at}': the denominator must not be zero."));
-    }
-    if num.len() > den.len() {
-        return err(format!("Error in '{at}': the order of the numerator must not exceed the order of the denominator."));
-    }
-    let n = den.len() - 1;
-    let a0 = den[0];
-    let mut b = vec![0.0; den.len() - num.len()];
-    b.extend(num.iter().map(|x| x / a0));
-    let d = b[0];
-    let (mut a, mut c) = (Tensor::zeros(&[n, n]), Tensor::zeros(&[1, n]));
-    for j in 0..n {
-        a.re[j * n] = -den[j + 1] / a0;
-        if j + 1 < n {
-            a.re[j * n + j + 1] = 1.0;
-        }
-        c.re[j] = b[j + 1] - d * den[j + 1] / a0;
-    }
-    let mut bm = Tensor::zeros(&[n, 1]);
-    if n > 0 {
-        bm.re[0] = 1.0;
-    }
-    Ok(Lin { a, b: bm, c, d: Tensor::new(vec![1, 1], vec![d]), x0: vec![0.0; n] })
-}
-
-/// Reads one block's settings.
-struct Args<'a> {
-    it: &'a mut Interp,
-    b: &'a Block,
-    path: &'a str,
-}
-impl Args<'_> {
-    fn value(&mut self, n: &str) -> R<Value> {
-        let s = self.b.get(n).to_string();
-        eval_base(self.it, &s).map_err(|e| if e.id == "RustLab:interrupt" { e } else { MError::new("Simulink:Parameters:InvParamSetting", format!("Error evaluating parameter '{n}' in '{}': {}", self.path, e.msg)) })
-    }
-    fn tensor(&mut self, n: &str) -> R<Tensor> {
-        let v = self.value(n)?;
-        let t = v.tensor().map_err(|_| MError::new("Simulink:Parameters:InvParamSetting", format!("Invalid setting in '{}' for parameter '{n}': it must be numeric.", self.path)))?;
-        Ok((**t).clone())
-    }
-    fn vec(&mut self, n: &str) -> R<Vec<f64>> {
-        let t = self.tensor(n)?;
-        if t.re.is_empty() || t.im.is_some() {
-            return err_id("Simulink:Parameters:InvParamSetting", format!("Invalid setting in '{}' for parameter '{n}'.", self.path));
-        }
-        Ok(t.re)
-    }
-    fn num(&mut self, n: &str) -> R<f64> {
-        let v = self.vec(n)?;
-        if v.len() != 1 || v[0].is_nan() {
-            return err_id("Simulink:Parameters:InvParamSetting", format!("Invalid setting in '{}' for parameter '{n}': it must be a scalar.", self.path));
-        }
-        Ok(v[0])
-    }
-    fn limits(&mut self) -> R<Option<(Vec<f64>, Vec<f64>)>> {
-        Ok(if self.b.on("LimitOutput") { Some((self.vec("LowerSaturationLimit")?, self.vec("UpperSaturationLimit")?)) } else { None })
-    }
-    fn fail<T>(&self, m: &str) -> R<T> {
-        err(format!("Error in '{}': {m}", self.path))
-    }
-    fn linear(&mut self) -> R<Lin> {
-        let (a, b, c, d) = (self.tensor("A")?, self.tensor("B")?, self.tensor("C")?, self.tensor("D")?);
-        let n = a.rows();
-        let (nu, ny) = (if n > 0 { b.cols() } else { d.cols() }, if n > 0 { c.rows() } else { d.rows() });
-        // A scalar zero stands for a matrix of any size.
-        let d = if d.re == [0.0] { Tensor::zeros(&[ny, nu]) } else { d };
-        if a.cols() != n || b.rows() != n || c.cols() != n || d.rows() != ny || d.cols() != nu {
-            return self.fail("the sizes of A, B, C and D do not match.");
-        }
-        let x0 = self.vec("InitialCondition")?;
-        Ok(Lin { a, b, c, d, x0: self.fit(x0, n)? })
-    }
-    fn fit(&self, v: Vec<f64>, n: usize) -> R<Vec<f64>> {
-        match v.len() {
-            1 => Ok(vec![v[0]; n]),
-            k if k == n => Ok(v),
-            _ => self.fail("the number of initial conditions does not match the number of states."),
-        }
+impl Node {
+    pub fn new(op: Op, path: &str, ins: usize) -> Node {
+        Node { op, path: path.into(), ins: vec![OPEN_INPUT; ins], gate: None, unit: None, rate: Rate::Inherit, x: 0..0, d: vec![], last: 0.0, held: false, fit: None, formula: None }
     }
 }
-
-/// One flattened diagram: what lies behind each port.
-#[derive(Default)]
-struct Ends {
-    outs: HashMap<(u32, usize), usize>,
-    ins: HashMap<(u32, usize), Vec<(usize, usize)>>,
-}
-struct Builder<'a> {
-    it: &'a mut Interp,
-    s: Sim,
-    /// Tag, diagram and node of Goto blocks; the same for From blocks.
-    gotos: Vec<(String, String, bool, usize)>,
-    froms: Vec<(String, String, usize)>,
-}
-const OPEN_INPUT: usize = usize::MAX;
-
-impl Builder<'_> {
-    fn node(&mut self, op: Op, path: &str, ins: usize, gate: Option<usize>, rate: Rate) -> usize {
-        self.s.nodes.push(Node { op, path: path.into(), ins: vec![OPEN_INPUT; ins], gate, rate, x: 0..0, d: vec![], last: 0.0, held: false });
-        self.s.nodes.len() - 1
-    }
-    fn system(&mut self, sys: &System, path: &str, gate: Option<usize>, top: bool) -> R<Ends> {
-        let mut e = Ends::default();
-        for (id, b) in &sys.blocks {
-            let at = format!("{path}/{}", plain_name(&b.name).replace('/', "//"));
-            self.block(*id, b, &at, path, gate, top, &mut e)?;
-        }
-        for l in &sys.lines {
-            let Some(&from) = e.outs.get(&l.from) else { continue };
-            for (n, k) in e.ins.get(&l.to).into_iter().flatten() {
-                self.s.nodes[*n].ins[*k] = from;
-            }
-        }
-        Ok(e)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn block(&mut self, id: u32, b: &Block, path: &str, parent: &str, gate: Option<usize>, top: bool, e: &mut Ends) -> R<()> {
-        let (ni, no) = b.ports();
-        let k = b.kind.as_str();
-        let map1 = |o: &str| -> Option<fn(f64) -> f64> {
-            Some(match o {
-                "exp" => f64::exp,
-                "log" => f64::ln,
-                "10^u" => |x| 10f64.powf(x),
-                "log10" => f64::log10,
-                "square" => |x| x * x,
-                "reciprocal" => |x| 1.0 / x,
-                "sin" => f64::sin,
-                "cos" => f64::cos,
-                "tan" => f64::tan,
-                "asin" => f64::asin,
-                "acos" => f64::acos,
-                "atan" => f64::atan,
-                "sinh" => f64::sinh,
-                "cosh" => f64::cosh,
-                "tanh" => f64::tanh,
-                "floor" => f64::floor,
-                "ceil" => f64::ceil,
-                "round" => f64::round,
-                "fix" => f64::trunc,
-                _ => return None,
-            })
-        };
-        if k == "SubSystem" {
-            let Some(sub) = &b.sub else { return Ok(()) };
-            let first = |k: &str| sub.blocks.values().find(|b| b.kind == k);
-            let (en, tr) = (first("EnablePort"), first("TriggerPort"));
-            let mut inner = gate;
-            if en.is_some() || tr.is_some() {
-                let trigger = tr.map(|t| match t.get("TriggerType") {
-                    "falling" => Edge::Falling,
-                    "either" => Edge::Either,
-                    _ => Edge::Rising,
-                });
-                let op = Op::Gate { enable: en.is_some(), trigger, reset: en.is_some_and(|e| e.get("StatesWhenEnabling") == "reset") };
-                let g = self.node(op, path, b.controls().len(), gate, Rate::Inherit);
-                for i in 0..b.controls().len() {
-                    e.ins.insert((id, ni + i), vec![(g, i)]);
-                }
-                inner = Some(g);
-            }
-            let x = self.system(sub, path, inner, false)?;
-            for (i, p) in sub.numbered("Inport").into_iter().enumerate() {
-                e.ins.insert((id, i), vec![(x.outs[&(p, 0)], 0)]);
-            }
-            for (i, p) in sub.numbered("Outport").into_iter().enumerate() {
-                e.outs.insert((id, i), x.ins[&(p, 0)][0].0);
-            }
-            return Ok(());
-        }
-        let mut a = Args { it: self.it, b, path };
-        let mut rate = Rate::Inherit;
-        let op = match k {
-            "EnablePort" | "TriggerPort" => return Ok(()),
-            "Constant" => Op::Constant(a.vec("Value")?),
-            "Ground" => Op::Constant(vec![0.0]),
-            "Step" => Op::Step { time: a.vec("Time")?, before: a.vec("Before")?, after: a.vec("After")? },
-            "Ramp" => Op::Ramp { slope: a.vec("slope")?, start: a.vec("start")?, y0: a.vec("InitialOutput")? },
-            "Sin" => {
-                let ts = a.num("SampleTime")?;
-                rate = if ts > 0.0 { Rate::Every(ts, 0.0) } else { Rate::Continuous };
-                Op::Sine { amp: a.vec("Amplitude")?, bias: a.vec("Bias")?, freq: a.vec("Frequency")?, phase: a.vec("Phase")? }
-            }
-            "DiscretePulseGenerator" => {
-                let (period, w) = (a.num("Period")?, a.num("PulseWidth")?);
-                if !(period > 0.0 && period.is_finite() && (0.0..=100.0).contains(&w)) {
-                    return a.fail("the period must be positive and the pulse width between 0 and 100.");
-                }
-                Op::Pulse { amp: a.vec("Amplitude")?, period, width: period * w / 100.0, delay: a.num("PhaseDelay")? }
-            }
-            "SignalGenerator" => {
-                let (amp, f) = (a.num("Amplitude")?, a.num("Frequency")?);
-                let freq = if b.get("Units") == "rad/sec" { f / std::f64::consts::TAU } else { f };
-                match b.get("WaveForm") {
-                    "square" => Op::Square { amp, freq },
-                    "sawtooth" => Op::Sawtooth { amp, freq },
-                    "random" => {
-                        rate = Rate::Every(0.1, 0.0);
-                        Op::Random { a: vec![-amp], b: vec![amp], normal: false, seed: 0 }
-                    }
-                    _ => Op::Sine { amp: vec![amp], bias: vec![0.0], freq: vec![freq * std::f64::consts::TAU], phase: vec![0.0] },
-                }
-            }
-            "RepeatingSequence" => {
-                let (t, y) = (a.vec("rep_seq_t")?, a.vec("rep_seq_y")?);
-                if t.len() != y.len() || t.len() < 2 || t[0] != 0.0 || t.windows(2).any(|w| !(w[1] > w[0])) {
-                    return a.fail("the time values must start at 0, increase, and match the output values.");
-                }
-                Op::Repeat { t, y }
-            }
-            "ChirpSignal" => Op::Chirp { f1: a.num("f1")?, t: a.num("T")?, f2: a.num("f2")? },
-            "Clock" => {
-                rate = Rate::Continuous;
-                Op::Clock
-            }
-            "DigitalClock" => Op::Clock,
-            "RandomNumber" => {
-                let v = a.vec("Variance")?;
-                if v.iter().any(|x| *x < 0.0) {
-                    return a.fail("the variance must not be negative.");
-                }
-                Op::Random { a: a.vec("Mean")?, b: v.iter().map(|x| x.sqrt()).collect(), normal: true, seed: a.num("Seed")? as u32 }
-            }
-            "UniformRandomNumber" => Op::Random { a: a.vec("Minimum")?, b: a.vec("Maximum")?, normal: false, seed: a.num("Seed")? as u32 },
-            "FromWorkspace" => {
-                let v = a.value("VariableName")?;
-                let after = match b.get("OutputAfterFinalValue") {
-                    "Holding final value" => 1,
-                    "Setting to zero" => 2,
-                    _ => 0,
-                };
-                let Some((t, y, width)) = time_table(&v) else { return a.fail("the data must be [time, values] with increasing times, or a structure with Time and Data.") };
-                Op::Table { t, y, width, after }
-            }
-            "Inport" if top => Op::External { port: self.s.external.len() },
-            "Inport" | "From" | "Goto" => Op::Wire,
-            "Outport" => {
-                let reset = if gate.is_some() && b.get("OutputWhenDisabled") == "reset" { Some(a.vec("InitialOutput")?) } else { None };
-                Op::Out { reset }
-            }
-            "Scope" | "XYGraph" | "Display" | "ToWorkspace" | "Terminator" | "Stop" => Op::Sink,
-            "Integrator" => {
-                let reset = match b.get("ExternalReset") {
-                    "rising" => Some(Edge::Rising),
-                    "falling" => Some(Edge::Falling),
-                    "either" => Some(Edge::Either),
-                    "level" => Some(Edge::Level),
-                    _ => None,
-                };
-                Op::Integrator { x0: a.vec("InitialCondition")?, reset, ic: b.get("InitialConditionSource") == "external", lim: a.limits()?, state: None }
-            }
-            "Derivative" => Op::Derivative,
-            "TransferFcn" => Op::Linear(realize(&a.vec("Numerator")?, &a.vec("Denominator")?, path)?),
-            "ZeroPole" => {
-                let (z, q, g) = (a.tensor("Zeros")?, a.tensor("Poles")?, a.num("Gain")?);
-                let num: Vec<f64> = poly(&z).iter().map(|x| x * g).collect();
-                Op::Linear(realize(&num, &poly(&q), path)?)
-            }
-            "StateSpace" => Op::Linear(a.linear()?),
-            "PIDController" => {
-                let l = a.limits()?;
-                Op::Pid { p: a.num("P")?, i: a.num("I")?, d: a.num("D")?, n: a.num("N")?, x0: a.num("InitialConditionForIntegrator")?, lim: l.map(|l| (l.0[0], l.1[0])), clamp: b.get("AntiWindupMode") == "clamping" }
-            }
-            "TransportDelay" => {
-                let delay = a.num("DelayTime")?;
-                if !(delay >= 0.0) {
-                    return a.fail("the time delay must not be negative.");
-                }
-                Op::Transport { delay, y0: a.num("InitialOutput")? }
-            }
-            "UnitDelay" => Op::Delay { n: 1, x0: a.vec("InitialCondition")? },
-            "Delay" => {
-                let n = a.num("DelayLength")?;
-                if !(0.0..=1e7).contains(&n) || n.fract() != 0.0 {
-                    return a.fail("the delay length must be a whole number that is not negative.");
-                }
-                Op::Delay { n: n as usize, x0: a.vec("InitialCondition")? }
-            }
-            "Memory" => Op::Memory { x0: a.vec("InitialCondition")? },
-            "ZeroOrderHold" => Op::Hold,
-            "DiscreteTransferFcn" => Op::DiscreteLinear(realize(&a.vec("Numerator")?, &a.vec("Denominator")?, path)?),
-            "DiscreteStateSpace" => Op::DiscreteLinear(a.linear()?),
-            "DiscreteIntegrator" => {
-                let m = b.get("IntegratorMethod");
-                let method = if m.starts_with("Accum") { 3 } else if m.contains("Backward") { 1 } else if m.contains("Trap") { 2 } else { 0 };
-                Op::Accumulate { k: a.num("gainval")?, method, x0: a.vec("InitialCondition")?, lim: a.limits()? }
-            }
-            "DiscreteDerivative" => Op::Difference { k: a.num("gainval")? },
-            "Sum" => Op::Sum(b.signs()),
-            "Gain" => {
-                let m = b.get("Multiplication").starts_with("Matrix");
-                let t = a.tensor("Gain")?;
-                if t.re.is_empty() || t.im.is_some() {
-                    return a.fail("the gain must be a real number, vector or matrix.");
-                }
-                Op::Gain(t, m)
-            }
-            "Product" => Op::Product(b.signs()),
-            "Abs" => Op::Map(f64::abs),
-            "Sqrt" => Op::Map(f64::sqrt),
-            "Signum" => Op::Jump(|x| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }),
-            "Rounding" => Op::Jump(map1(b.get("Operator")).unwrap_or(f64::floor)),
-            "Bias" => Op::Bias(a.vec("Bias")?),
-            "Math" | "Trigonometry" => match b.get("Operator") {
-                "pow" => Op::Map2(f64::powf),
-                "hypot" => Op::Map2(f64::hypot),
-                "atan2" => Op::Map2(f64::atan2),
-                "rem" => Op::Map2(|a, b| if b == 0.0 { f64::NAN } else { a % b }),
-                "mod" => Op::Map2(|a, b| if b == 0.0 { a } else { a - (a / b).floor() * b }),
-                o => match map1(o) {
-                    Some(f) => Op::Map(f),
-                    None => return a.fail(&format!("the function '{o}' is not supported.")),
-                },
-            },
-            "MinMax" => Op::MinMax(b.get("Function") == "max"),
-            "DotProduct" => Op::Dot,
-            "SumOfElements" => Op::Total,
-            "RelationalOperator" => Op::Compare(Rel::new(b.get("Operator"))?, None),
-            "CompareToConstant" => Op::Compare(Rel::new(b.get("relop"))?, Some(a.vec("const")?)),
-            "CompareToZero" => Op::Compare(Rel::new(b.get("relop"))?, Some(vec![0.0])),
-            "Logic" => Op::Logic(b.get("Operator").into()),
-            "Saturate" => Op::Saturate(a.vec("LowerLimit")?, a.vec("UpperLimit")?),
-            "DeadZone" => Op::DeadZone(a.vec("LowerValue")?, a.vec("UpperValue")?),
-            "Relay" => {
-                let (on, off) = (a.vec("OnSwitchValue")?, a.vec("OffSwitchValue")?);
-                if on.iter().zip(&off).any(|(a, b)| a < b) {
-                    return a.fail("the switch on point must not be below the switch off point.");
-                }
-                Op::Relay { on, off, yon: a.vec("OnOutputValue")?, yoff: a.vec("OffOutputValue")? }
-            }
-            "Quantizer" => Op::Quantizer(a.vec("QuantizationInterval")?),
-            "RateLimiter" => Op::RateLimit { up: a.num("RisingSlewLimit")?, down: a.num("FallingSlewLimit")? },
-            "Backlash" => Op::Backlash { width: a.num("BacklashWidth")?, y0: a.vec("InitialOutput")? },
-            "Coulomb" => Op::Coulomb { offset: a.vec("offset")?, gain: a.vec("gain")? },
-            "Lookup_n-D" => {
-                let (x, clip) = (a.vec("BreakpointsForDimension1")?, b.get("ExtrapMethod") == "Clip");
-                let up = |v: &[f64]| v.len() >= 2 && v.windows(2).all(|w| w[1] > w[0]);
-                let t = a.tensor("Table")?;
-                if ni == 2 {
-                    let c = a.vec("BreakpointsForDimension2")?;
-                    if !up(&x) || !up(&c) || t.rows() != x.len() || t.cols() != c.len() {
-                        return a.fail("the breakpoints must increase and match the rows and columns of the table.");
-                    }
-                    Op::Lookup2 { r: x, c, z: t.re, clip }
-                } else {
-                    if !up(&x) || t.re.len() != x.len() {
-                        return a.fail("the breakpoints must increase and match the table.");
-                    }
-                    Op::Lookup { x, y: t.re, clip }
-                }
-            }
-            "Mux" => Op::Mux,
-            "Demux" => Op::Wire,
-            "Switch" => {
-                let criterion = if b.get("Criteria").contains(">=") { 0 } else if b.get("Criteria").contains('>') { 1 } else { 2 };
-                Op::Switch { criterion, threshold: a.vec("Threshold")? }
-            }
-            "MultiPortSwitch" => Op::Choose,
-            "Selector" => {
-                let v = a.vec("Indices")?;
-                if v.iter().any(|x| *x < 1.0 || x.fract() != 0.0) {
-                    return a.fail("an index must be a positive whole number.");
-                }
-                Op::Select(v.iter().map(|x| *x as usize - 1).collect())
-            }
-            "Fcn" | "MATLABFcn" => {
-                let s = b.get(if k == "Fcn" { "Expr" } else { "MATLABFcn" }).trim().to_string();
-                let name = s.chars().all(|c| c.is_alphanumeric() || c == '_') && k == "MATLABFcn" && s != "u";
-                let f = eval_base(a.it, &if name { format!("@{s}") } else { format!("@(u) {s}") }).map_err(|e| MError::new(&e.id, format!("Error in '{path}': {}", e.msg)))?;
-                Op::Call { f, outs: 1, widths: vec![] }
-            }
-            "MATLABFunction" => {
-                let f = crate::interp::function_from(b.get("Script")).map_err(|e| MError::new(&e.id, format!("Error in '{path}': {}", e.msg)))?;
-                Op::Call { f, outs: no, widths: vec![] }
-            }
-            _ => return err_id("Simulink:Engine:Unsupported", format!("Block '{path}' of type '{k}' is not supported.")),
-        };
-        if spec(k).is_some_and(|s| s.params.iter().any(|p| p.name == "SampleTime")) && k != "Sin" {
-            let v = a.vec("SampleTime")?;
-            rate = match v[0] {
-                x if x > 0.0 && x.is_finite() => Rate::Every(x, v.get(1).copied().unwrap_or(0.0)),
-                x if x == -1.0 => Rate::Inherit,
-                _ => return a.fail("the sample time must be positive, or -1 to inherit it."),
-            };
-        }
-        // Linear systems take several inputs as one vector; keep ports as drawn.
-        let n = self.node(op, path, ni, gate, rate);
-        for i in 0..ni {
-            e.ins.insert((id, i), vec![(n, i)]);
-        }
-        match k {
-            "Inport" if top => self.s.external.push(vec![0.0]),
-            // The outside connects to this wire.
-            "Inport" => self.s.nodes[n].ins = vec![OPEN_INPUT],
-            "Outport" if top => {}
-            "Goto" => self.gotos.push((b.get("GotoTag").into(), parent.into(), b.get("TagVisibility") == "global", n)),
-            "From" => {
-                self.s.nodes[n].ins = vec![OPEN_INPUT];
-                self.froms.push((b.get("GotoTag").into(), parent.into(), n));
-            }
-            "Scope" | "XYGraph" => {
-                self.s.scopes.push(ScopeAt { path: path.into(), ins: vec![n] });
-                if b.on("OpenAtSimulationStart") {
-                    self.s.open.push(path.into());
-                }
-            }
-            "Display" => self.s.displays.push((path.into(), n)),
-            "ToWorkspace" => self.s.stores.push((b.get("VariableName").into(), b.get("SaveFormat").into(), n)),
-            "Stop" => self.s.stops.push(n),
-            _ => {}
-        }
-        if k == "Demux" || k == "MATLABFunction" && no > 1 {
-            for i in 0..no {
-                let q = self.node(Op::Slice { part: i, of: no }, path, 1, gate, Rate::Inherit);
-                self.s.nodes[q].ins[0] = n;
-                e.outs.insert((id, i), q);
-            }
-            return Ok(());
-        }
-        if k == "Integrator" && no == 2 {
-            let q = self.node(Op::StatePort(n), path, 0, gate, Rate::Continuous);
-            if let Op::Integrator { state, .. } = &mut self.s.nodes[n].op {
-                *state = Some(q);
-            }
-            e.outs.insert((id, 1), q);
-        }
-        if no > 0 {
-            e.outs.insert((id, 0), n);
-        }
-        Ok(())
-    }
-}
-
+pub(super) const OPEN_INPUT: usize = usize::MAX;
 /// Times, values by rows, and width of a signal held in a workspace variable.
 pub fn time_table(v: &Value) -> Option<(Vec<f64>, Vec<f64>, usize)> {
     let (t, y) = match v {
@@ -697,16 +303,14 @@ pub fn time_table(v: &Value) -> Option<(Vec<f64>, Vec<f64>, usize)> {
     Some((t, (0..n).flat_map(|i| (0..w).map(|j| y.at(i, j)).collect::<Vec<_>>()).collect(), w))
 }
 /// Linear interpolation, or extrapolation from the outer pair.
-fn interp1(x: &[f64], y: &[f64], u: f64, clip: bool) -> f64 {
+pub(super) fn interp1(x: &[f64], y: &[f64], u: f64, clip: bool) -> f64 {
     let u = if clip { u.clamp(x[0], x[x.len() - 1]) } else { u };
     let i = x.partition_point(|v| *v <= u).clamp(1, x.len() - 1);
     let (a, b) = (x[i - 1], x[i]);
     if a == b { y[i] } else { y[i - 1] + (y[i] - y[i - 1]) * (u - a) / (b - a) }
 }
+
 #[inline]
-fn at(v: &[f64], i: usize) -> f64 {
-    if v.len() == 1 { v[0] } else { v[i] }
-}
 fn mul_add(m: &Tensor, v: &[f64], o: &mut [f64]) {
     let r = m.rows();
     for (j, x) in v.iter().enumerate() {
@@ -715,65 +319,22 @@ fn mul_add(m: &Tensor, v: &[f64], o: &mut [f64]) {
         }
     }
 }
-/// Join widths of inputs that act element by element.
-fn joint(ws: &[usize], path: &str) -> R<usize> {
-    let mut w = 1;
-    for x in ws {
-        if *x != 1 {
-            if w != 1 && w != *x {
-                return err_id("Simulink:Engine:Dimensions", format!("Error in '{path}': the inputs have different widths ({w} and {x})."));
-            }
-            w = *x;
-        }
-    }
-    Ok(w)
+/// Errors tell which block they come from.
+pub(super) fn from(path: &str, e: MError) -> MError {
+    if e.id == "RustLab:interrupt" || e.msg.starts_with("Error in '") { e } else { MError::new(&e.id, format!("Error in '{path}': {}", e.msg)) }
 }
 
 impl Sim {
-    /// Prepare a model for running.
-    pub fn new(it: &mut Interp, m: &Model) -> R<Sim> {
-        let config: HashMap<String, String> = CONFIG.iter().map(|p| (p.name.to_string(), m.get(p.name).unwrap().to_string())).collect();
-        let s = Sim { nodes: vec![], order: vec![], y: vec![], nx: 0, rates: vec![], scopes: vec![], stores: vec![], displays: vec![], stops: vec![], outs: vec![], open: vec![], external: vec![], config, warnings: vec![], t0: 0.0, free: false };
-        let mut s = s;
-        let solver = s.config["Solver"].clone();
-        let instead = match solver.as_str() {
-            "ode5" | "ode8" | "ode14x" => Some("ode4"),
-            "ode113" => Some("ode45"),
-            n if commands::SOLVERS.contains(&n) => None,
-            _ => return err_id("Simulink:Commands:SetParamInvArg", format!("Unknown solver '{solver}'. Use one of: {}.", commands::SOLVERS.join(", "))),
-        };
-        if let Some(n) = instead {
-            s.warnings.push(format!("The solver {solver} is not available; {n} is used instead."));
-            s.config.insert("Solver".into(), n.into());
-        }
-        let mut b = Builder { it, s, gotos: vec![], froms: vec![] };
-        if m.root.blocks.is_empty() {
-            return err_id("Simulink:Engine:EmptyModel", format!("Model '{}' has no blocks.", m.name));
-        }
-        let e = b.system(&m.root, &m.name, None, true)?;
-        // External inputs are numbered by port, not by the order they were added.
-        for (k, id) in m.root.numbered("Inport").into_iter().enumerate() {
-            if let Op::External { port } = &mut b.s.nodes[e.outs[&(id, 0)]].op {
-                *port = k;
-            }
-        }
-        b.s.outs = m.root.numbered("Outport").into_iter().map(|id| e.ins[&(id, 0)][0].0).collect();
-        for (tag, sys, n) in &b.froms {
-            let g = b.gotos.iter().find(|g| g.0 == *tag && g.1 == *sys).or_else(|| b.gotos.iter().find(|g| g.0 == *tag && g.2));
-            match g {
-                Some(g) => b.s.nodes[*n].ins[0] = g.3,
-                None => return err_id("Simulink:Engine:Goto", format!("No Goto block with the tag '{tag}' is visible from '{}'.", b.s.nodes[*n].path)),
-            }
-        }
-        let Builder { mut s, .. } = b;
+    /// Settle inputs without a source, then types, order and rates.
+    pub(super) fn finish(&mut self, it: &mut Interp) -> R<()> {
         // Sinks with several inputs read them directly.
-        for k in 0..s.scopes.len() {
-            let n = s.scopes[k].ins[0];
-            s.scopes[k].ins = s.nodes[n].ins.clone();
+        for k in 0..self.scopes.len() {
+            let n = self.scopes[k].ins[0];
+            self.scopes[k].ins = self.nodes[n].ins.clone();
         }
         let mut open = vec![];
-        let ground = s.nodes.len();
-        for n in &mut s.nodes {
+        let ground = self.nodes.len();
+        for n in &mut self.nodes {
             for i in &mut n.ins {
                 if *i == OPEN_INPUT {
                     *i = ground;
@@ -781,20 +342,26 @@ impl Sim {
                 }
             }
         }
-        for q in &mut s.scopes {
+        for q in &mut self.scopes {
             q.ins.iter_mut().filter(|i| **i == OPEN_INPUT).for_each(|i| *i = ground);
         }
-        s.nodes.push(Node { op: Op::Constant(vec![0.0]), path: String::new(), ins: vec![], gate: None, rate: Rate::Inherit, x: 0..0, d: vec![], last: 0.0, held: true });
+        self.nodes.push(Node::new(Op::Constant(vec![0.0], Ty::one()), "", 0));
+        for s in &mut self.stores {
+            if let Op::Sink = self.nodes[s.1].op {
+                s.1 = self.nodes[s.1].ins[0];
+            }
+        }
         open.dedup();
         for o in open {
-            s.complain("UnconnectedInputMsg", format!("An input of '{o}' is not connected."))?;
+            self.complain("UnconnectedInputMsg", format!("An input of '{o}' is not connected."))?;
         }
-        s.widths(it)?;
-        s.sort()?;
-        s.sample_times()?;
-        Ok(s)
+        self.gates();
+        self.types(it)?;
+        let all: Vec<usize> = (0..self.nodes.len()).collect();
+        self.order = self.sort(None, &all)?;
+        self.sample_times()
     }
-    fn complain(&mut self, setting: &str, m: String) -> R<()> {
+    pub(super) fn complain(&mut self, setting: &str, m: String) -> R<()> {
         match self.config[setting].as_str() {
             "none" => {}
             "error" => return err(m),
@@ -805,15 +372,39 @@ impl Sim {
 
     // ---- preparation ----
 
-    /// Find the width of each signal, and set up states that depend on it.
-    fn widths(&mut self, it: &mut Interp) -> R<()> {
+    /// Find out behind which gate each input of a merge lies.
+    fn gates(&mut self) {
+        for i in 0..self.nodes.len() {
+            if !matches!(self.nodes[i].op, Op::Merge { .. }) {
+                continue;
+            }
+            let own = self.nodes[i].gate;
+            let found = self.nodes[i].ins.iter().map(|k| {
+                let mut k = *k;
+                for _ in 0..self.nodes.len() {
+                    if self.nodes[k].gate != own || !matches!(self.nodes[k].op, Op::Wire | Op::Out { .. } | Op::Slice(_)) {
+                        break;
+                    }
+                    k = self.nodes[k].ins[0];
+                }
+                self.nodes[k].gate.filter(|_| self.nodes[k].gate != own)
+            }).collect();
+            if let Op::Merge { gates, .. } = &mut self.nodes[i].op {
+                *gates = found;
+            }
+        }
+    }
+    /// Find the type of each signal, and set up states that depend on it.
+    fn types(&mut self, it: &mut Interp) -> R<()> {
         let n = self.nodes.len();
-        let mut w: Vec<Option<usize>> = vec![None; n];
+        let mut w: Vec<Option<Ty>> = vec![None; n];
+        // Those guessed are looked at again once everything is known.
+        let mut guessed = false;
         loop {
             let mut moved = false;
             for i in 0..n {
                 if w[i].is_none() {
-                    w[i] = self.width(it, i, &w)?;
+                    w[i] = self.node_ty(it, i, &w)?;
                     moved |= w[i].is_some();
                 }
             }
@@ -822,182 +413,214 @@ impl Sim {
             }
             // Only loops are left: assume a scalar somewhere and check afterwards.
             match (0..n).find(|i| w[*i].is_none()) {
-                Some(i) => w[i] = Some(1),
+                Some(i) => (w[i], guessed) = (Some(Ty::one()), true),
                 None => break,
             }
         }
-        let w: Vec<usize> = w.into_iter().flatten().collect();
-        let known: Vec<Option<usize>> = w.iter().map(|x| Some(*x)).collect();
-        for i in 0..n {
-            if self.width(it, i, &known)?.is_some_and(|x| x != w[i]) {
-                return err_id("Simulink:Engine:Dimensions", format!("Error in '{}': cannot decide the width of the signal. Give the initial condition its full size.", self.nodes[i].path));
+        for _ in 0..if guessed { 3 } else { 0 } {
+            for i in 0..n {
+                let t = self.node_ty(it, i, &w)?;
+                if t.as_ref().is_some_and(|t| t.len() != w[i].as_ref().unwrap().len()) {
+                    return err_id("Simulink:Engine:Dimensions", format!("Error in '{}': cannot decide the width of the signal. Give the initial condition its full size.", self.nodes[i].path));
+                }
+                w[i] = t;
             }
         }
+        self.ty = w.into_iter().flatten().collect();
+        self.nx = 0;
         for i in 0..n {
-            let inw = self.nodes[i].ins.first().map_or(1, |k| w[*k]);
-            let wide = |v: &[f64], k: usize| -> Vec<f64> { (0..k).map(|i| at(v, i)).collect() };
+            let len = self.ty[i].len();
+            let inw = self.nodes[i].ins.first().map_or(1, |k| self.ty[*k].len());
+            let numel = self.ty[i].numel();
+            let complex = self.ty[i].complex;
             let nd = &mut self.nodes[i];
+            let wide = |v: &[f64], k: usize| -> Vec<f64> { (0..k).map(|i| if complex && i >= numel { 0.0 } else { at(v, i) }).collect() };
             let (mut nx, mut d) = (0, vec![]);
-            match &nd.op {
-                Op::Integrator { .. } => (nx, d) = (w[i], vec![0.0]),
+            match &mut nd.op {
+                Op::Integrator { .. } => (nx, d) = (len, vec![0.0]),
                 Op::Linear(l) => nx = l.a.rows(),
-                Op::Pid { .. } => nx = 2 * w[i],
                 Op::DiscreteLinear(l) => d = l.x0.clone(),
                 Op::Derivative => d = vec![0.0; inw],
-                Op::Transport { y0, .. } => d = vec![*y0; 0],
-                Op::Delay { n, x0 } => d = (0..n * w[i]).map(|k| if x0.len() == n * w[i] { x0[k] } else { at(x0, k % w[i]) }).collect(),
-                Op::Memory { x0 } => d = wide(x0, w[i]),
+                Op::Delay { n, x0 } => d = if x0.len() == *n * len { x0.clone() } else { let one = wide(x0, len); (0..*n).flat_map(|_| one.clone()).collect() },
+                Op::Memory { x0 } => d = wide(x0, len),
                 Op::Accumulate { x0, .. } => {
-                    d = wide(x0, w[i]);
-                    d.extend(vec![0.0; w[i]]);
+                    d = wide(x0, len);
+                    d.extend(vec![0.0; len]);
                 }
-                Op::Difference { .. } | Op::RateLimit { .. } => d = vec![0.0; w[i]],
-                Op::Backlash { y0, .. } => d = wide(y0, w[i]),
-                Op::Relay { .. } => d = vec![0.0; w[i]],
-                Op::Random { seed, .. } => d = vec![*seed as f64],
-                Op::Gate { trigger, .. } => d = vec![0.0; 1 + trigger.is_some() as usize],
+                Op::Difference { .. } | Op::RateLimit { .. } | Op::Relay { .. } => d = vec![0.0; len],
+                Op::Backlash { y0, .. } => d = wide(y0, len),
+                Op::Random { seed, .. } => d = (0..len).map(|k| if seed.len() == 1 { seed[0] + k as f64 } else { at(seed, k) }).collect(),
+                Op::Gate { .. } => d = vec![0.0; 3],
+                Op::Merge { .. } => d = vec![f64::NAN],
+                Op::Kernel(k) => {
+                    let u: Vec<&Ty> = nd.ins.iter().map(|k| &self.ty[*k]).collect();
+                    k.prepare(it, &self.ty[i], &u).map_err(|e| from(&nd.path, e))?;
+                    nx = k.states();
+                }
                 _ => {}
+            }
+            if nx > 0 && nd.unit.is_some() {
+                return err_id("Simulink:Engine:Iterated", format!("Error in '{}': a subsystem that is called or iterated cannot hold continuous states. Use a discrete block.", nd.path));
+            }
+            // Arithmetic on other classes rounds and wraps as they do.
+            let class = self.ty[i].class;
+            if nd.fit.is_none() && class != Class::Double && self.ty[i].bus.is_none() && !matches!(nd.op, Op::Wire | Op::Out { .. } | Op::Kernel(_) | Op::Slice(_) | Op::Constant(..) | Op::Compare(..) | Op::Logic(_)) {
+                nd.fit = Some(Fit { class, saturate: false, round: f64::floor });
             }
             nd.x = self.nx..self.nx + nx;
             nd.d = d;
             self.nx += nx;
         }
-        self.y = w.iter().map(|k| vec![0.0; *k]).collect();
+        self.y = self.ty.iter().map(|k| vec![0.0; k.len()]).collect();
         Ok(())
     }
-    fn width(&mut self, it: &mut Interp, i: usize, w: &[Option<usize>]) -> R<Option<usize>> {
-        let nd = &self.nodes[i];
-        let path = nd.path.clone();
-        let ins: Vec<Option<usize>> = nd.ins.iter().map(|k| w[*k]).collect();
-        let all: Option<Vec<usize>> = ins.iter().copied().collect();
-        let join = |extra: &[usize]| -> R<Option<usize>> {
-            // One wide operand already settles it.
-            let mut v: Vec<usize> = ins.iter().flatten().copied().chain(extra.iter().copied()).collect();
-            let j = joint(&v, &path)?;
-            v.clear();
-            Ok(if all.is_some() || j > 1 { Some(j) } else { None })
+    fn node_ty(&mut self, it: &mut Interp, i: usize, w: &[Option<Ty>]) -> R<Option<Ty>> {
+        let t = self.raw_ty(it, i, w).map_err(|e| from(&self.nodes[i].path, e))?;
+        let f = &self.nodes[i].fit;
+        Ok(t.map(|t| match f {
+            Some(f) if t.bus.is_none() => Ty { class: f.class, ..t },
+            _ => t,
+        }))
+    }
+    fn raw_ty(&mut self, it: &mut Interp, i: usize, w: &[Option<Ty>]) -> R<Option<Ty>> {
+        let writer = if let Op::Store(..) = self.nodes[i].op { self.nodes.iter().find(|n| matches!(n.op, Op::Write(s) if s == i)).map(|n| n.ins[0]) } else { None };
+        let nd = &mut self.nodes[i];
+        let ins: Vec<Option<&Ty>> = nd.ins.iter().map(|k| w[*k].as_ref()).collect();
+        if let Op::Kernel(k) = &mut nd.op {
+            return k.ty(it, &ins);
+        }
+        let passes = matches!(nd.op, Op::Wire | Op::Out { .. } | Op::Hold | Op::Memory { .. } | Op::Delay { .. } | Op::Merge { .. } | Op::Switch { .. } | Op::Slice(_) | Op::Sink | Op::Gate { .. } | Op::Write(_) | Op::Constraint(_));
+        let odd = ins.iter().flatten().any(|t| t.complex || t.bus.is_some());
+        let matrix = matches!(&nd.op, Op::Gain(k, true) if !k.is_scalar()) && ins[0].is_some_and(|t| t.matrix());
+        if (odd && !passes || matrix) && ins.iter().all(|t| t.is_some()) {
+            let bus = ins.iter().flatten().any(|t| t.bus.is_some());
+            let Some((f, extra)) = nd.formula.take().filter(|_| !bus) else {
+                return err_id("Simulink:Engine:Dimensions", if bus { "this block does not take a bus. Use a Bus Selector." } else { "this block does not take complex signals." });
+            };
+            let mut k = Calls::formula(it, &f, extra)?;
+            let t = k.ty(it, &ins)?;
+            nd.op = Op::Kernel(Box::new(k));
+            return Ok(t);
+        }
+        let all: Option<Vec<&Ty>> = ins.iter().copied().collect();
+        let known: Vec<&Ty> = ins.iter().flatten().copied().collect();
+        let class = joint_class(known.iter().copied());
+        // One wide operand already settles the size.
+        let join = |extra: &[usize], class: Class| -> R<Option<Ty>> {
+            let more: Vec<Ty> = extra.iter().map(|n| Ty::wide(*n)).collect();
+            let v: Vec<&Ty> = known.iter().copied().chain(&more).collect();
+            let d = joint(&v)?;
+            Ok(if all.is_some() || d.iter().product::<usize>() > 1 { Some(Ty::new(d, class)) } else { None })
         };
-        let scalar = |what: &str| -> R<Option<usize>> {
-            match ins.first() {
-                Some(Some(1)) => Ok(Some(1)),
-                Some(Some(k)) => err_id("Simulink:Engine:Dimensions", format!("Error in '{path}': {what} needs a scalar input, but the signal has width {k}.")),
-                _ => Ok(None),
+        let own = |v: &[&Vec<f64>]| -> R<Option<Ty>> {
+            let t: Vec<Ty> = v.iter().map(|x| Ty::wide(x.len())).collect();
+            Ok(Some(Ty::new(joint(&t.iter().collect::<Vec<_>>())?, Class::Double)))
+        };
+        let clash = |m: String| err_id("Simulink:Engine:Dimensions", m);
+        // A signal that is passed on keeps its whole type; an initial value may tell its width.
+        let same = |t: Option<&Ty>, first: usize| -> R<Option<Ty>> {
+            match t {
+                Some(t) if first > 1 && first != t.len() && t.len() > 1 => clash(format!("the initial value has {first} elements, but the signal has width {}.", t.len())),
+                Some(t) if t.len() >= first => Ok(Some(t.clone())),
+                _ if first > 1 => Ok(Some(Ty::wide(first))),
+                t => Ok(t.cloned()),
             }
         };
-        let own = |v: &[&Vec<f64>]| joint(&v.iter().map(|x| x.len()).collect::<Vec<_>>(), &path).map(Some);
         match &nd.op {
-            Op::Constant(v) => Ok(Some(v.len())),
+            Op::Constant(_, t) => Ok(Some(t.clone())),
+            Op::Store(v, t) => {
+                if v.len() > 1 {
+                    return Ok(Some(t.clone()));
+                }
+                // A scalar initial value takes the size of what is written.
+                Ok(match writer {
+                    None => Some(t.clone()),
+                    Some(k) => w[k].clone(),
+                })
+            }
             Op::Step { time, before, after } => own(&[time, before, after]),
             Op::Ramp { slope, start, y0 } => own(&[slope, start, y0]),
             Op::Sine { amp, bias, freq, phase } => own(&[amp, bias, freq, phase]),
-            Op::Pulse { amp, .. } => Ok(Some(amp.len())),
-            Op::Random { a, b, .. } => own(&[a, b]),
-            Op::Table { width, .. } => Ok(Some(*width)),
-            Op::External { port } => Ok(Some(self.external[*port].len())),
-            Op::Square { .. } | Op::Sawtooth { .. } | Op::Repeat { .. } | Op::Chirp { .. } | Op::Clock | Op::Gate { .. } => Ok(Some(1)),
-            Op::Sink => Ok(Some(1)),
-            Op::Out { reset } => join(&reset.iter().map(|r| r.len()).collect::<Vec<_>>()),
+            Op::Pulse { amp, .. } => Ok(Some(Ty::wide(amp.len()))),
+            Op::Random { a, b, seed, .. } => own(&[a, b, seed]),
+            Op::Table { width, .. } => Ok(Some(Ty::wide(*width))),
+            Op::External { port } => Ok(Some(self.external_ty[*port].clone())),
+            Op::Square { .. } | Op::Sawtooth { .. } | Op::Repeat { .. } | Op::Chirp { .. } | Op::Clock | Op::Count | Op::Sink | Op::Write(_) => Ok(Some(Ty::one())),
+            Op::Gate { .. } => Ok(Some(Ty::wide(2))),
+            Op::Wire => Ok(ins[0].cloned()),
+            Op::Hold => Ok(ins[0].cloned()),
+            Op::Out { first, .. } | Op::Constraint(first) | Op::Memory { x0: first } => same(ins[0], first.len()),
+            Op::Merge { first, .. } => {
+                let t = known.first().copied();
+                if let Some(o) = known.iter().find(|o| o.len() != t.unwrap().len()) {
+                    return clash(format!("the inputs have different widths ({} and {}).", t.unwrap().len(), o.len()));
+                }
+                same(t, first.len())
+            }
+            Op::Delay { n, x0 } => match ins[0] {
+                Some(t) if x0.len() == n * t.len() => Ok(Some(t.clone())),
+                t => same(t, if *n == 1 || t.is_some() { x0.len() } else { 1 }),
+            },
             Op::Integrator { x0, reset, ic, .. } => {
-                let mut v: Vec<usize> = vec![x0.len()];
+                let more = Ty::wide(x0.len());
+                let mut v: Vec<&Ty> = vec![&more];
                 v.extend(ins[0]);
                 if *ic {
                     v.extend(ins[1 + reset.is_some() as usize]);
                 }
-                let j = joint(&v, &path)?;
-                Ok(if ins[0].is_some() || j > 1 { Some(j) } else { None })
+                let d = joint(&v)?;
+                Ok(if ins[0].is_some() || d.iter().product::<usize>() > 1 { Some(Ty::new(d, Class::Double)) } else { None })
             }
-            Op::StatePort(n) => Ok(w[*n]),
+            Op::StatePort(n) => Ok(w[*n].clone()),
             Op::Linear(l) | Op::DiscreteLinear(l) => {
                 let (nu, ny) = (l.d.cols(), l.d.rows());
                 match ins[0] {
-                    Some(k) if k != nu => err_id("Simulink:Engine:Dimensions", format!("Error in '{path}': the input has width {k}, but the system needs {nu}.")),
-                    _ => Ok(Some(ny)),
+                    Some(t) if t.len() != nu => clash(format!("the input has width {}, but the system needs {nu}.", t.len())),
+                    _ => Ok(Some(Ty::wide(ny))),
                 }
             }
-            Op::Transport { .. } => scalar("the delay"),
-            Op::Lookup2 { .. } | Op::Lookup { .. } => join(&[]),
-            Op::Delay { n, x0 } => {
-                let j = join(&[])?;
-                match j {
-                    Some(k) if x0.len() != 1 && x0.len() != k && x0.len() != n * k => err(format!("Error in '{path}': the initial condition does not match the width of the signal.")),
-                    None if x0.len() > 1 && *n == 1 => Ok(Some(x0.len())),
-                    j => Ok(j),
-                }
-            }
-            Op::Memory { x0 } | Op::Accumulate { x0, .. } | Op::Backlash { y0: x0, .. } | Op::Bias(x0) | Op::Quantizer(x0) => join(&[x0.len()]),
-            Op::Saturate(a, b) | Op::DeadZone(a, b) | Op::Coulomb { offset: a, gain: b } => join(&[a.len(), b.len()]),
-            Op::Relay { on, off, yon, yoff } => join(&[on.len(), off.len(), yon.len(), yoff.len()]),
-            Op::Compare(_, c) => join(&c.iter().map(|c| c.len()).collect::<Vec<_>>()),
+            Op::Transport { .. } => match ins[0] {
+                Some(t) if t.len() != 1 => clash(format!("the delay needs a scalar input, but the signal has width {}.", t.len())),
+                t => Ok(t.map(|_| Ty::one())),
+            },
+            Op::Accumulate { x0, .. } | Op::Backlash { y0: x0, .. } | Op::Bias(x0) | Op::Quantizer(x0) => join(&[x0.len()], class),
+            Op::Saturate(a, b) | Op::DeadZone(a, b) | Op::Coulomb { offset: a, gain: b } => join(&[a.len(), b.len()], class),
+            Op::Relay { on, off, yon, yoff } => join(&[on.len(), off.len(), yon.len(), yoff.len()], Class::Double),
+            Op::Compare(_, c) => join(&c.iter().map(|c| c.len()).collect::<Vec<_>>(), Class::Logical),
             Op::Sum(s) | Op::Product(s) if s.len() == 1 => {
                 let sum = matches!(nd.op, Op::Sum(_)) || s[0] == '*';
-                Ok(if sum { Some(1) } else { ins[0] })
+                Ok(if sum { Some(Ty::new(vec![1], class)) } else { ins[0].cloned() })
             }
-            Op::Gain(k, true) => {
-                if k.is_scalar() {
-                    return join(&[]);
-                }
-                match ins[0] {
-                    Some(n) if n != k.cols() => err_id("Simulink:Engine:Dimensions", format!("Error in '{path}': the gain has {} columns, but the input has width {n}.", k.cols())),
-                    _ => Ok(Some(k.rows())),
-                }
+            Op::Gain(k, true) if !k.is_scalar() => match ins[0] {
+                Some(t) if t.len() != k.cols() => clash(format!("the gain has {} columns, but the input has width {}.", k.cols(), t.len())),
+                _ => Ok(Some(Ty::new(vec![k.rows()], class))),
+            },
+            Op::Gain(k, _) => {
+                let g = Ty::of(&k.clone().into())?;
+                let v: Vec<&Ty> = known.iter().copied().chain([&g]).collect();
+                let d = joint(&v)?;
+                Ok(if all.is_some() || g.len() > 1 { Some(Ty::new(d, class)) } else { None })
             }
-            Op::Gain(k, false) => join(&[k.re.len()]),
-            Op::MinMax(_) if ins.len() == 1 => Ok(Some(1)),
-            Op::Logic(o) if ins.len() == 1 && o != "NOT" => Ok(Some(1)),
+            Op::MinMax(_) if ins.len() == 1 => Ok(Some(Ty::new(vec![1], class))),
+            Op::Logic(o) if ins.len() == 1 && o != "NOT" => Ok(Some(Ty::logical(1))),
+            Op::Logic(_) => join(&[], Class::Logical),
             Op::Dot => {
                 if let Some(v) = &all {
-                    joint(v, &path)?;
+                    joint(v)?;
                 }
-                Ok(Some(1))
+                Ok(Some(Ty::one()))
             }
-            Op::Total => Ok(Some(1)),
-            Op::Mux => Ok(all.map(|v| v.iter().sum())),
-            Op::Slice { part, of } => {
-                if let Op::Call { widths, .. } = &self.nodes[nd.ins[0]].op {
-                    return Ok(widths.get(*part).copied());
-                }
-                match ins[0] {
-                    Some(k) if k < *of => err_id("Simulink:Engine:Dimensions", format!("Error in '{path}': a signal of width {k} cannot be split into {of} parts.")),
-                    // The first outputs take what does not divide evenly.
-                    Some(k) => Ok(Some(k / of + (*part < k % of) as usize)),
-                    None => Ok(None),
-                }
-            }
+            Op::Mux => Ok(all.map(|v| Ty::new(vec![v.iter().map(|t| t.len()).sum()], class))),
+            Op::Slice(k) => Ok(ins[0].map(|t| t.bus.as_ref().map_or(t.clone(), |b| b[*k].1.clone()))),
             Op::Switch { threshold, .. } => {
-                let mut v: Vec<usize> = [ins[0], ins[2]].into_iter().flatten().collect();
-                if let Some(c) = ins[1] {
-                    v.push(c);
+                if odd {
+                    return Ok(ins[0].or(ins[2]).cloned());
                 }
-                v.push(threshold.len());
-                let j = joint(&v, &path)?;
-                Ok(if all.is_some() || j > 1 { Some(j) } else { None })
+                let class = joint_class([ins[0], ins[2]].into_iter().flatten());
+                join(&[threshold.len()], class)
             }
-            Op::Choose => {
-                if ins[0].is_some_and(|k| k != 1) {
-                    return scalar("the control port");
-                }
-                let v: Vec<usize> = ins[1..].iter().flatten().copied().collect();
-                let j = joint(&v, &path)?;
-                Ok(if all.is_some() || j > 1 { Some(j) } else { None })
-            }
-            Op::Select(ix) => match ins[0] {
-                Some(k) if ix.iter().any(|i| *i >= k) => err_id("Simulink:Engine:Dimensions", format!("Error in '{path}': an index exceeds the width of the signal, which is {k}.")),
-                _ => Ok(Some(ix.len())),
-            },
-            Op::Call { f, outs, widths } => {
-                if !widths.is_empty() {
-                    return Ok(Some(widths.iter().sum()));
-                }
-                let Some(v) = all else { return Ok(None) };
-                let (f, outs) = (f.clone(), *outs);
-                let args: Vec<Value> = v.iter().map(|k| Tensor::zeros(&[*k, 1]).into()).collect();
-                let (_, got) = call(it, &f, args, outs, &path)?;
-                if let Op::Call { widths, .. } = &mut self.nodes[i].op {
-                    *widths = got.clone();
-                }
-                Ok(Some(got.iter().sum::<usize>().max(1)))
-            }
-            _ => join(&[]),
+            Op::Map(_) | Op::Map2(_) | Op::Lookup { .. } => join(&[], if class == Class::Single { class } else { Class::Double }),
+            _ => join(&[], class),
         }
     }
 
@@ -1011,22 +634,68 @@ impl Sim {
             Op::Transport { delay, .. } if *delay > 0.0 => vec![],
             Op::Delay { n, .. } if *n > 0 => vec![],
             Op::Accumulate { method: 0 | 3, .. } | Op::Memory { .. } => vec![],
+            // What was stored before is read before it is replaced.
+            Op::Write(s) => nd.ins.iter().copied().chain((0..self.nodes.len()).filter(|k| self.nodes[*k].unit == nd.unit && matches!(self.nodes[*k].op, Op::Hold | Op::Wire) && self.nodes[*k].ins == [*s])).collect(),
+            Op::Merge { gates, .. } => nd.ins.iter().copied().chain(gates.iter().flatten().copied()).collect(),
+            Op::Constraint(_) => nd.ins.iter().copied().chain([i]).collect(),
+            Op::Kernel(k) => (0..nd.ins.len()).filter(|j| k.feeds(*j)).map(|j| nd.ins[j]).collect(),
             _ => nd.ins.clone(),
         };
         v.extend(nd.gate);
         v
     }
-    fn sort(&mut self) -> R<()> {
+    /// The unit just below `level` that holds node `i`, if it is not on the level itself.
+    fn below(&self, i: usize, level: Option<usize>) -> Option<usize> {
+        let mut u = self.nodes[i].unit;
+        while u != level {
+            let p = self.units[u?].parent;
+            if p == level {
+                return u;
+            }
+            u = p;
+        }
+        None
+    }
+    /// Put nodes in an order in which each finds its inputs ready. Iterated subsystems
+    /// count as one node here and are sorted for themselves.
+    fn sort(&mut self, level: Option<usize>, set: &[usize]) -> R<Vec<Item>> {
         let n = self.nodes.len();
-        let deps: Vec<Vec<usize>> = (0..n).map(|i| self.through(i)).collect();
+        let key = |s: &Sim, i: usize| s.below(i, level).map_or(i, |u| n + u);
+        let mut deps: Vec<Vec<usize>> = vec![vec![]; n + self.units.len()];
+        let (mut keys, mut member) = (vec![], vec![false; n]);
+        set.iter().for_each(|i| member[*i] = true);
+        for i in set {
+            let k = key(self, *i);
+            if !keys.contains(&k) || k < n {
+                keys.push(k);
+            }
+            for d in self.through(*i).into_iter().filter(|d| member[*d]) {
+                let d = key(self, d);
+                if d != k || k < n {
+                    deps[k].push(d);
+                }
+            }
+        }
         let mut order = vec![];
-        for c in components(&(0..n).collect::<Vec<_>>(), &deps, &[]) {
+        for c in components(&keys, &deps, &[]) {
             if c.len() == 1 && !deps[c[0]].contains(&c[0]) {
-                order.push(Item::Node(c[0]));
+                if c[0] < n {
+                    order.push(Item::Node(c[0]));
+                    continue;
+                }
+                let unit = c[0] - n;
+                let nodes: Vec<usize> = set.iter().copied().filter(|i| self.below(*i, level) == Some(unit)).collect();
+                order.push(Item::Repeat { unit, items: self.sort(Some(unit), &nodes)?, nodes });
                 continue;
             }
+            if let Some(u) = c.iter().find(|k| **k >= n) {
+                return err_id("Simulink:Engine:AlgLoopTrouble", format!("The subsystem '{}' is part of an algebraic loop. Put a Unit Delay or Memory block into the loop.", self.units[u - n].path));
+            }
             // Guess outputs until the rest can be put in order.
-            let mut tears = vec![];
+            let mut tears: Vec<usize> = c.iter().copied().filter(|i| matches!(self.nodes[*i].op, Op::Constraint(_))).collect();
+            if c.len() == 1 && !tears.is_empty() {
+                return err(format!("Error in '{}': the input does not depend on the output.", self.nodes[c[0]].path));
+            }
             let sorted = loop {
                 let parts = components(&c, &deps, &tears);
                 match parts.iter().find(|p| p.len() > 1 || deps[p[0]].contains(&p[0]) && !tears.contains(&p[0])) {
@@ -1038,24 +707,30 @@ impl Sim {
                     }
                 }
             };
+            let asked = c.iter().any(|i| matches!(self.nodes[*i].op, Op::Constraint(_)));
             let mut names: Vec<&str> = c.iter().map(|i| self.nodes[*i].path.as_str()).collect();
             names.dedup();
             let m = format!("Found an algebraic loop containing '{}'.", names.join("', '"));
             order.push(Item::Loop { order: sorted, tears });
-            self.complain("AlgebraicLoopMsg", m)?;
+            if !asked {
+                self.complain("AlgebraicLoopMsg", m)?;
+            }
         }
-        self.order = order;
-        Ok(())
+        Ok(order)
     }
     fn sample_times(&mut self) -> R<()> {
         let n = self.nodes.len();
         let fixed = self.fixed();
-        let sampled = |o: &Op| matches!(o, Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Difference { .. } | Op::Hold);
+        let sampled = |o: &Op| match o {
+            Op::Kernel(k) => k.sampled(),
+            o => matches!(o, Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Difference { .. } | Op::Hold),
+        };
         // Signals that follow the solver's own steps, and everything they reach.
         let mut smooth: Vec<bool> = self.nodes.iter().map(|n| match n.rate {
             Rate::Every(..) => false,
             Rate::Continuous => true,
-            Rate::Inherit => !n.x.is_empty() || n.ins.is_empty() && !matches!(n.op, Op::Constant(_)),
+            Rate::Inherit if n.unit.is_some() => false,
+            Rate::Inherit => !n.x.is_empty() || n.ins.is_empty() && !matches!(n.op, Op::Constant(..) | Op::Store(..) | Op::Kernel(_)),
         }).collect();
         // The fastest sampled input sets the pace of what inherits.
         let mut pace: Vec<Option<(f64, f64)>> = self.nodes.iter().map(|n| if let Rate::Every(a, b) = n.rate { Some((a, b)) } else { None }).collect();
@@ -1092,7 +767,7 @@ impl Sim {
                 if !rates.contains(&(a, b)) {
                     rates.push((a, b));
                 }
-            } else if sampled(&nd.op) && !matches!(nd.op, Op::Hold) && !fixed && nd.gate.is_none_or(|g| !matches!(self.nodes[g].op, Op::Gate { trigger: Some(_), .. })) {
+            } else if sampled(&nd.op) && !matches!(nd.op, Op::Hold) && !fixed && nd.unit.is_none() && nd.gate.is_none_or(|g| !matches!(self.nodes[g].op, Op::Gate { trigger: Some(_), .. })) {
                 // Without a rate it would depend on the solver's step.
                 let only = self.nodes.iter().filter_map(|n| if let Rate::Every(a, b) = n.rate { Some((a, b)) } else { None }).next();
                 let pure = self.nx == 0 && only.is_none();
@@ -1106,7 +781,7 @@ impl Sim {
             // Nothing sets a rate: count in steps as a discrete model does.
             let h = self.step_setting("FixedStep")?.unwrap_or(0.2);
             for nd in &mut self.nodes {
-                if matches!(nd.op, Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Difference { .. }) {
+                if sampled(&nd.op) && !matches!(nd.op, Op::Hold) && nd.rate == Rate::Inherit && nd.unit.is_none() {
                     nd.rate = Rate::Every(h, 0.0);
                 }
             }
@@ -1127,11 +802,16 @@ impl Sim {
             let mut moved = false;
             for i in 0..n {
                 let nd = &self.nodes[i];
-                let own = match &nd.op {
+                let own = nd.unit.is_some() || match &nd.op {
+                    Op::Kernel(k) => match k.held() {
+                        Held::Jumps => true,
+                        Held::Smooth => false,
+                        Held::Inputs => matches!(nd.rate, Rate::Every(..)) || nd.ins.iter().all(|k| held[*k]),
+                    },
                     Op::Compare(..) | Op::Logic(_) | Op::Jump(_) | Op::Relay { .. } | Op::Quantizer(_) if free => nd.ins.iter().all(|k| held[*k]),
-                    Op::Constant(_) | Op::Step { .. } | Op::Pulse { .. } | Op::Square { .. } | Op::Hold | Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Difference { .. } | Op::Random { .. } | Op::Compare(..) | Op::Logic(_) | Op::Jump(_) | Op::Relay { .. } | Op::Quantizer(_) | Op::Gate { .. } | Op::Memory { .. } | Op::Derivative => true,
+                    Op::Constant(..) | Op::Store(..) | Op::Write(_) | Op::Count | Op::Step { .. } | Op::Pulse { .. } | Op::Square { .. } | Op::Hold | Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Difference { .. } | Op::Random { .. } | Op::Compare(..) | Op::Logic(_) | Op::Jump(_) | Op::Relay { .. } | Op::Quantizer(_) | Op::Gate { .. } | Op::Memory { .. } | Op::Derivative => true,
                     Op::Sine { .. } | Op::Clock => matches!(nd.rate, Rate::Every(..)),
-                    Op::External { .. } | Op::Ramp { .. } | Op::Sawtooth { .. } | Op::Repeat { .. } | Op::Chirp { .. } | Op::Table { .. } | Op::Transport { .. } | Op::Integrator { .. } | Op::StatePort(_) | Op::Linear(_) | Op::Pid { .. } | Op::RateLimit { .. } => false,
+                    Op::External { .. } | Op::Ramp { .. } | Op::Sawtooth { .. } | Op::Repeat { .. } | Op::Chirp { .. } | Op::Table { .. } | Op::Transport { .. } | Op::Integrator { .. } | Op::StatePort(_) | Op::Linear(_) | Op::RateLimit { .. } => false,
                     _ => nd.ins.iter().all(|k| held[*k]),
                 };
                 if held[i] && !own {
@@ -1148,20 +828,20 @@ impl Sim {
             n.held = h && !matches!(n.op, Op::Derivative);
         }
     }
-    fn fixed(&self) -> bool {
-        matches!(self.config["Solver"].as_str(), "ode1" | "ode2" | "ode3" | "ode4" | "ode5" | "ode8" | "ode14x" | "FixedStepDiscrete")
+    pub(super) fn fixed(&self) -> bool {
+        super::solver::FIXED.contains(&self.config["Solver"].as_str())
     }
     fn step_setting(&self, n: &str) -> R<Option<f64>> {
         self.config.get(&format!("={n}")).map_or(Ok(None), |v| v.parse().map(Some).map_err(|_| MError::new("", format!("Invalid setting for '{n}'."))))
     }
     /// Evaluate the numeric settings of the solver.
     fn settings(&mut self, it: &mut Interp) -> R<()> {
-        for n in ["StartTime", "StopTime", "FixedStep", "MaxStep", "InitialStep", "RelTol", "AbsTol"] {
+        for n in ["StartTime", "StopTime", "FixedStep", "MaxStep", "InitialStep", "RelTol", "AbsTol", "MaxOrder", "ExtrapolationOrder"] {
             let s = self.config[n].clone();
             if s.trim() == "auto" {
                 continue;
             }
-            let v = eval_base(it, &s).and_then(|v| v.scalar()).map_err(|e| MError::new("Simulink:Parameters:InvParamSetting", format!("Invalid setting for '{n}': {}", e.msg)))?;
+            let v = eval_in(it, &vec![], &s).and_then(|v| v.scalar()).map_err(|e| MError::new("Simulink:Parameters:InvParamSetting", format!("Invalid setting for '{n}': {}", e.msg)))?;
             if v.is_nan() || !n.ends_with("Time") && !(v > 0.0) {
                 return err_id("Simulink:Parameters:InvParamSetting", format!("Invalid setting for '{n}': it must be positive."));
             }
@@ -1189,9 +869,71 @@ impl Sim {
             match o {
                 Item::Node(i) => self.output(it, *i, t, x, hit)?,
                 Item::Loop { order, tears } => self.solve_loop(it, order, tears, t, x, hit)?,
+                Item::Repeat { unit, items, nodes } => {
+                    if let Some(h) = hit {
+                        self.repeat(it, *unit, items, nodes, t, x, h)?;
+                    }
+                }
             }
         }
         Ok(())
+    }
+    /// Run an iterated subsystem as often as it asks for. All passes but the last are
+    /// made final here, so the next one finds the states they left.
+    #[allow(clippy::too_many_arguments)]
+    fn repeat(&mut self, it: &mut Interp, unit: usize, items: &[Item], nodes: &[usize], t: f64, x: &mut Vec<f64>, hit: &[bool]) -> R<()> {
+        let u = &self.units[unit];
+        let runs = u.gate.map_or(1.0, |g| self.y[g][0]);
+        self.units[unit].idle = runs == 0.0;
+        if runs == 0.0 {
+            // Outputs that reset still have to.
+            return self.evaluate(it, items, t, x, Some(hit));
+        }
+        if self.units[unit].reset || self.units[unit].gate.is_some_and(|g| self.y[g][1] != 0.0) {
+            nodes.iter().for_each(|i| self.reset(*i, x));
+        }
+        let mut k = 0.0;
+        loop {
+            if it.interrupt.load(Ordering::Relaxed) {
+                return err_id("RustLab:interrupt", "Operation terminated by user");
+            }
+            let go = match self.units[unit].kind {
+                Loop::Calls => k < runs,
+                Loop::For { count, limit, base } => {
+                    self.y[count][0] = k + base;
+                    // A limit from outside is ready before the first pass.
+                    let n = limit.unwrap_or_else(|| self.outside(count, 0));
+                    k < n.floor()
+                }
+                Loop::While { count, max, before } => {
+                    self.y[count][0] = k + 1.0;
+                    let ins = &self.nodes[count].ins;
+                    let on = if k > 0.0 { self.y[ins[0]][0] != 0.0 } else { !before || self.outside(count, 1) != 0.0 };
+                    on && (max < 0.0 || k < max)
+                }
+            };
+            if !go {
+                break;
+            }
+            if k > 0.0 {
+                self.commit_nodes(it, t, hit, x, nodes)?;
+            }
+            self.evaluate(it, items, t, x, Some(hit))?;
+            k += 1.0;
+            if k > 1e7 {
+                return err(format!("Error in '{}': the subsystem does not stop iterating.", self.units[unit].path));
+            }
+        }
+        self.units[unit].idle = k == 0.0;
+        Ok(())
+    }
+    /// The value of an input that comes from outside its unit, followed through its ports.
+    fn outside(&self, i: usize, k: usize) -> f64 {
+        let mut n = self.nodes[i].ins[k];
+        while self.nodes[n].unit == self.nodes[i].unit && matches!(self.nodes[n].op, Op::Wire) {
+            n = self.nodes[n].ins[0];
+        }
+        self.y[n][0]
     }
     /// Newton's method on the guessed outputs.
     fn solve_loop(&mut self, it: &mut Interp, order: &[usize], tears: &[usize], t: f64, x: &mut Vec<f64>, hit: Option<&[bool]>) -> R<()> {
@@ -1266,14 +1008,14 @@ impl Sim {
             return Ok(());
         }
         if let Some(g) = nd.gate {
-            let on = self.y[g][0];
-            if on == 0.0 {
-                if let Op::Out { reset: Some(v) } = &nd.op {
-                    let v = v.clone();
-                    self.y[i].iter_mut().enumerate().for_each(|(k, o)| *o = at(&v, k));
-                }
-                if let Op::Gate { .. } = nd.op {
-                    self.y[i][0] = 0.0;
+            if self.y[g][0] == 0.0 {
+                match &nd.op {
+                    Op::Out { reset: true, first } => {
+                        let v = first.clone();
+                        self.y[i].iter_mut().enumerate().for_each(|(k, o)| *o = at(&v, k));
+                    }
+                    Op::Gate { .. } => self.y[i].fill(0.0),
+                    _ => {}
                 }
                 return Ok(());
             }
@@ -1281,41 +1023,73 @@ impl Sim {
             if !major && matches!(self.nodes[g].op, Op::Gate { trigger: Some(_), .. }) {
                 return Ok(());
             }
-            if on == 2.0 && major {
+            if self.y[g][1] != 0.0 && major && nd.unit.is_none_or(|u| self.nodes[g].unit == Some(u)) {
                 self.reset(i, x);
             }
         }
         let nd = &self.nodes[i];
+        let mut on = true;
         if let (Some(h), Rate::Every(a, b)) = (hit, nd.rate) {
             // Sampled blocks speak only at their own times.
-            let r = self.rates.iter().position(|r| (r.0, r.1) == (a, b));
-            if !r.is_some_and(|r| h[r]) {
+            on = self.rates.iter().position(|r| (r.0, r.1) == (a, b)).is_some_and(|r| h[r]);
+            if !on && !matches!(&nd.op, Op::Kernel(k) if k.always()) {
                 return Ok(());
             }
         }
+        if let Op::Write(s) = nd.op {
+            if major {
+                let (v, n) = (self.y[nd.ins[0]].clone(), self.y[s].len());
+                if v.len() != 1 && v.len() != n {
+                    return err_id("Simulink:Engine:Dimensions", format!("Error in '{}': the data store has {n} elements, but the signal has width {}.", nd.path, v.len()));
+                }
+                self.y[s].iter_mut().enumerate().for_each(|(k, o)| *o = at(&v, k));
+            }
+            return Ok(());
+        }
         // A block wired to itself reads its output while writing it.
-        let mut o = if self.nodes[i].ins.contains(&i) { self.y[i].clone() } else { std::mem::take(&mut self.y[i]) };
-        let r = self.compute(it, i, t, x, major, &mut o);
+        let mut o = if nd.ins.contains(&i) { self.y[i].clone() } else { std::mem::take(&mut self.y[i]) };
+        let r = if matches!(self.nodes[i].op, Op::Kernel(_)) {
+            let Op::Kernel(mut k) = std::mem::replace(&mut self.nodes[i].op, Op::Sink) else { unreachable!() };
+            let nd = &self.nodes[i];
+            let mut c = self.ctx(it, nd, t, major, on);
+            let r = k.output(&mut c, &In { y: &self.y, ty: &self.ty, ins: &nd.ins }, &mut x[nd.x.clone()], &mut o).map_err(|e| from(&nd.path, e));
+            self.nodes[i].op = Op::Kernel(k);
+            r
+        } else {
+            self.compute(i, t, x, major, &mut o)
+        };
+        if let Some(f) = &self.nodes[i].fit {
+            o.iter_mut().for_each(|v| *v = f.apply(*v));
+        }
         self.y[i] = o;
         r
     }
+    fn ctx<'a>(&self, it: &'a mut Interp, nd: &Node, t: f64, major: bool, hit: bool) -> Ctx<'a> {
+        let ts = match nd.rate {
+            Rate::Every(a, _) => Some(a),
+            _ if nd.gate.is_none() && nd.unit.is_none() => self.step,
+            _ => None,
+        };
+        Ctx { it, t, major, hit, last: nd.last, ts }
+    }
     fn reset(&mut self, i: usize, x: &mut [f64]) {
+        let (len, numel, complex) = (self.ty[i].len(), self.ty[i].numel(), self.ty[i].complex);
         let nd = &mut self.nodes[i];
         let r = nd.x.clone();
-        match &nd.op {
+        match &mut nd.op {
             Op::Integrator { x0, .. } => r.enumerate().for_each(|(k, j)| x[j] = at(x0, k)),
             Op::Linear(l) => x[r].copy_from_slice(&l.x0),
-            Op::Pid { x0, .. } => x[r].iter_mut().enumerate().for_each(|(k, v)| *v = if k % 2 == 0 { *x0 } else { 0.0 }),
             Op::DiscreteLinear(l) => nd.d = l.x0.clone(),
-            Op::Delay { x0, .. } | Op::Memory { x0 } => nd.d.iter_mut().enumerate().for_each(|(k, v)| *v = if x0.len() == 1 { x0[0] } else { x0[k % x0.len()] }),
-            Op::Accumulate { x0, .. } => {
-                let w = nd.d.len() / 2;
-                (0..w).for_each(|k| nd.d[k] = at(x0, k));
+            Op::Delay { x0, .. } | Op::Memory { x0 } => {
+                let full = x0.len() == nd.d.len();
+                nd.d.iter_mut().enumerate().for_each(|(k, v)| *v = if full { x0[k] } else if complex && k % len >= numel { 0.0 } else { at(x0, k % len) });
             }
+            Op::Accumulate { x0, .. } => (0..nd.d.len() / 2).for_each(|k| nd.d[k] = at(x0, k)),
+            Op::Kernel(k) => k.init(&mut x[r]),
             _ => {}
         }
     }
-    fn compute(&mut self, it: &mut Interp, i: usize, t: f64, x: &mut [f64], major: bool, o: &mut Vec<f64>) -> R<()> {
+    fn compute(&mut self, i: usize, t: f64, x: &mut [f64], major: bool, o: &mut Vec<f64>) -> R<()> {
         let nd = &self.nodes[i];
         let y = &self.y;
         let u = |k: usize| -> &[f64] { &y[nd.ins[k]] };
@@ -1328,7 +1102,7 @@ impl Sim {
             };
         }
         match &nd.op {
-            Op::Constant(v) => o.copy_from_slice(v),
+            Op::Constant(v, _) => o.copy_from_slice(v),
             Op::Step { time, before, after } => each!(|k| if t >= at(time, k) { at(after, k) } else { at(before, k) }),
             Op::Ramp { slope, start, y0 } => each!(|k| at(y0, k) + at(slope, k) * (t - at(start, k)).max(0.0)),
             Op::Sine { amp, bias, freq, phase } => each!(|k| at(amp, k) * (at(freq, k) * t + at(phase, k)).sin() + at(bias, k)),
@@ -1356,9 +1130,9 @@ impl Sim {
             Op::Clock => o[0] = t,
             Op::Random { a, b, normal, .. } => {
                 if major {
-                    // Drawn from the committed seed, so evaluating twice agrees.
-                    let mut r = Lehmer(nd.d[0]);
+                    // Drawn from the committed seeds, so evaluating twice agrees.
                     for k in 0..o.len() {
+                        let mut r = Lehmer(nd.d[k]);
                         o[k] = if *normal { at(a, k) + at(b, k) * r.normal() } else { at(a, k) + (at(b, k) - at(a, k)) * r.next() };
                     }
                 }
@@ -1387,18 +1161,6 @@ impl Sim {
             Op::Wire | Op::Out { .. } => {
                 let v = u(0);
                 each!(|k| at(v, k))
-            }
-            Op::Slice { part, .. } => {
-                // Offsets follow from the widths of the parts before.
-                let v = u(0);
-                let start = if let Op::Call { widths, .. } = &self.nodes[nd.ins[0]].op {
-                    widths[..*part].iter().sum()
-                } else {
-                    let Op::Slice { part, of } = nd.op else { unreachable!() };
-                    part * (v.len() / of) + part.min(v.len() % of)
-                };
-                let n = o.len();
-                o.copy_from_slice(&v[start..start + n]);
             }
             Op::Integrator { reset, ic, lim, .. } => {
                 if major {
@@ -1448,13 +1210,6 @@ impl Sim {
                 o.fill(0.0);
                 mul_add(&l.c, &nd.d, o);
                 mul_add(&l.d, u(0), o);
-            }
-            Op::Pid { p, d, n, lim, .. } => {
-                let e = u(0);
-                each!(|k| {
-                    let v = p * e[k] + x[xs.start + 2 * k] + n * (d * e[k] - x[xs.start + 2 * k + 1]);
-                    lim.map_or(v, |(lo, hi)| v.min(hi).max(lo))
-                })
             }
             Op::Transport { delay, y0 } => {
                 let v = if *delay == 0.0 { u(0)[0] } else { delayed(&nd.d, t - delay, *y0) };
@@ -1537,7 +1292,6 @@ impl Sim {
                 let (a, b) = (u(0), u(1));
                 o[0] = (0..a.len().max(b.len())).map(|k| at(a, k) * at(b, k)).sum();
             }
-            Op::Total => o[0] = u(0).iter().sum(),
             Op::Compare(r, c) => each!(|k| r.test(at(u(0), k), c.as_ref().map_or_else(|| at(u(1), k), |c| at(c, k))) as u8 as f64),
             Op::Logic(f) => {
                 let w = if nd.ins.len() == 1 && f != "NOT" { u(0).len() } else { 1 };
@@ -1579,10 +1333,6 @@ impl Sim {
                 if v == 0.0 { 0.0 } else { v.signum() * (at(gain, k) * v.abs() + at(offset, k)) }
             }),
             Op::Lookup { x: xs, y: ys, clip } => each!(|k| interp1(xs, ys, u(0)[k], *clip)),
-            Op::Lookup2 { r, c, z, clip } => each!(|k| {
-                let col: Vec<f64> = (0..c.len()).map(|j| interp1(r, &z[j * r.len()..(j + 1) * r.len()], at(u(0), k), *clip)).collect();
-                interp1(c, &col, at(u(1), k), *clip)
-            }),
             Op::Mux => {
                 let mut k = 0;
                 for j in 0..nd.ins.len() {
@@ -1592,7 +1342,8 @@ impl Sim {
             }
             Op::Switch { criterion, threshold } => each!(|k| {
                 // Between major steps the choice stays as it was.
-                let c = if major || self.free { at(u(1), k) } else { at(&nd.d, k) };
+                let q = if u(1).len() == 1 { 0 } else { k };
+                let c = if major || self.free { u(1)[q] } else { nd.d[q] };
                 let first = match criterion {
                     0 => c >= at(threshold, k),
                     1 => c > at(threshold, k),
@@ -1600,42 +1351,63 @@ impl Sim {
                 };
                 at(u(if first { 0 } else { 2 }), k)
             }),
-            Op::Choose => {
-                let n = nd.ins.len() - 1;
-                let c = u(0)[0].trunc();
-                if !(1.0..=n as f64).contains(&c) {
-                    return err(format!("Error in '{}': the control input is {}, but there are {n} data ports.", nd.path, crate::format::g(u(0)[0], 6)));
-                }
-                let v = u(c as usize);
-                each!(|k| at(v, k))
+            Op::Slice(part) => {
+                let start = match &self.ty[nd.ins[0]].bus {
+                    Some(b) => b[..*part].iter().map(|t| t.1.len()).sum(),
+                    None => 0,
+                };
+                let n = o.len();
+                o.copy_from_slice(&u(0)[start..start + n]);
             }
-            Op::Select(ix) => each!(|k| u(0)[ix[k]]),
-            Op::Call { f, outs, widths } => {
-                let args: Vec<Value> = nd.ins.iter().map(|k| if y[*k].len() == 1 { y[*k][0].into() } else { Tensor::col(y[*k].clone()).into() }).collect();
-                let (v, w) = call(it, f, args, *outs, &nd.path)?;
-                if w != *widths {
-                    return err(format!("Error in '{}': the size of an output changed during the simulation.", nd.path));
+            Op::Gate { enable, trigger, call, action, fresh, reset } if major => {
+                let begun = nd.last != f64::NEG_INFINITY;
+                let mut k = 0;
+                let mut next = || {
+                    k += 1;
+                    &y[nd.ins[k - 1]]
+                };
+                let (mut n, mut anew) = (1.0, false);
+                if *enable && !next().iter().any(|v| *v > 0.0) {
+                    n = 0.0;
                 }
-                if *outs > 0 {
-                    o.copy_from_slice(&v);
+                if *call {
+                    n *= next()[0].max(0.0).floor();
+                } else if let Some(e) = trigger {
+                    let v = next()[0];
+                    n *= (begun && e.hit(nd.d[1], v)) as u8 as f64;
+                }
+                if *action && next()[0] <= 0.0 {
+                    n = 0.0;
+                }
+                if let Some(e) = reset {
+                    anew = e.hit(nd.d[2], next()[0]) && (begun || *e == Edge::Level);
+                }
+                anew |= *fresh && nd.d[0] == 0.0 && begun;
+                // An inner gate passes on that the outer states start anew.
+                anew |= nd.gate.is_some_and(|g| y[g][1] != 0.0);
+                (o[0], o[1]) = (n, (anew && n > 0.0) as u8 as f64);
+            }
+            Op::Merge { gates, .. } => {
+                let now = gates.iter().rposition(|g| g.is_none_or(|g| y[g][0] != 0.0));
+                let pick = if major { now } else { Some(nd.d[0]).filter(|v| !v.is_nan()).map(|v| v as usize) };
+                if let Some(k) = pick {
+                    o.copy_from_slice(u(k));
                 }
             }
-            Op::Gate { enable, trigger, reset } => {
-                if major {
-                    let en = !*enable || u(0).iter().any(|v| *v > 0.0);
-                    let tr = trigger.is_none_or(|e| nd.last != f64::NEG_INFINITY && e.hit(nd.d[1], u(*enable as usize)[0]));
-                    let fresh = *reset && nd.d[0] == 0.0 && nd.last != f64::NEG_INFINITY;
-                    o[0] = if !(en && tr) { 0.0 } else if fresh { 2.0 } else { 1.0 };
-                }
-            }
-            Op::Sink => {}
+            // The loop solver looks for the output that leaves no difference.
+            Op::Constraint(_) => each!(|k| o[k] + at(u(0), k)),
+            Op::Gate { .. } | Op::Store(..) | Op::Count | Op::Write(_) | Op::Kernel(_) | Op::Sink => {}
         }
         Ok(())
     }
     /// Remember what the next major step needs.
-    fn commit(&mut self, t: f64, hit: &[bool]) {
-        for i in 0..self.nodes.len() {
-            let on = self.nodes[i].gate.is_none_or(|g| self.y[g][0] != 0.0);
+    fn commit(&mut self, it: &mut Interp, t: f64, hit: &[bool], x: &[f64]) -> R<()> {
+        let all: Vec<usize> = (0..self.nodes.len()).collect();
+        self.commit_nodes(it, t, hit, x, &all)
+    }
+    fn commit_nodes(&mut self, it: &mut Interp, t: f64, hit: &[bool], x: &[f64], set: &[usize]) -> R<()> {
+        for i in set.iter().copied() {
+            let on = self.nodes[i].gate.is_none_or(|g| self.y[g][0] != 0.0) && self.nodes[i].unit.is_none_or(|u| !self.units[u].idle);
             let y = &self.y;
             let nd = &mut self.nodes[i];
             let u0 = nd.ins.first().map(|k| &y[*k]);
@@ -1644,13 +1416,42 @@ impl Sim {
                 _ => true,
             };
             match &nd.op {
-                Op::Gate { enable, trigger, .. } => {
-                    nd.d[0] = (!*enable || y[nd.ins[0]].iter().any(|v| *v > 0.0)) as u8 as f64;
-                    if trigger.is_some() {
-                        nd.d[1] = y[nd.ins[*enable as usize]][0];
+                Op::Gate { enable, trigger, call, action, reset, .. } => {
+                    let mut u = nd.ins.iter().map(|k| &y[*k]);
+                    let mut open = true;
+                    if *enable {
+                        open &= u.next().unwrap().iter().any(|v| *v > 0.0);
                     }
+                    if trigger.is_some() || *call {
+                        nd.d[1] = u.next().unwrap()[0];
+                    }
+                    if *action {
+                        open &= u.next().unwrap()[0] > 0.0;
+                    }
+                    if reset.is_some() {
+                        nd.d[2] = u.next().unwrap()[0];
+                    }
+                    nd.d[0] = open as u8 as f64;
                 }
                 _ if !on => continue,
+                Op::Kernel(_) => {
+                    let Op::Kernel(mut k) = std::mem::replace(&mut nd.op, Op::Sink) else { unreachable!() };
+                    let nd = &self.nodes[i];
+                    let mut c = self.ctx(it, nd, t, true, sampled);
+                    let r = k.commit(&mut c, &In { y: &self.y, ty: &self.ty, ins: &nd.ins }, &x[nd.x.clone()], &self.y[i]).map_err(|e| from(&nd.path, e));
+                    self.nodes[i].op = Op::Kernel(k);
+                    r?;
+                    // A sampled block measures from its own last sample.
+                    if sampled {
+                        self.nodes[i].last = t;
+                    }
+                    continue;
+                }
+                Op::Merge { gates, .. } => {
+                    if let Some(k) = gates.iter().rposition(|g| g.is_none_or(|g| y[g][0] != 0.0)) {
+                        nd.d[0] = k as f64;
+                    }
+                }
                 Op::Integrator { reset: Some(_), .. } => nd.d[0] = y[nd.ins[1]][0],
                 Op::Derivative | Op::Memory { .. } => {
                     let v = u0.unwrap();
@@ -1672,11 +1473,11 @@ impl Sim {
                 Op::RateLimit { .. } | Op::Backlash { .. } => nd.d = y[i].clone(),
                 _ if !sampled => continue,
                 Op::Random { normal, .. } => {
-                    let mut r = Lehmer(nd.d[0]);
-                    (0..y[i].len()).for_each(|_| {
+                    for d in &mut nd.d {
+                        let mut r = Lehmer(*d);
                         if *normal { r.normal() } else { r.next() };
-                    });
-                    nd.d[0] = r.0;
+                        *d = r.0;
+                    }
                 }
                 Op::Delay { n, .. } if *n > 0 => {
                     let (v, w) = (u0.unwrap(), y[i].len());
@@ -1712,18 +1513,20 @@ impl Sim {
             }
             nd.last = t;
         }
+        Ok(())
     }
-    fn derivative(&mut self, it: &mut Interp, t: f64, x: &mut Vec<f64>, first: bool) -> R<Vec<f64>> {
+    pub(super) fn derivative(&mut self, it: &mut Interp, t: f64, x: &mut Vec<f64>, first: bool) -> R<Vec<f64>> {
         // At the start of a step the major evaluation is still valid.
         if !first {
             self.minor(it, t, x)?;
         }
         let mut dx = vec![0.0; self.nx];
-        for nd in &self.nodes {
+        for i in 0..self.nodes.len() {
+            let nd = &self.nodes[i];
             if nd.x.is_empty() || nd.gate.is_some_and(|g| self.y[g][0] == 0.0 || matches!(self.nodes[g].op, Op::Gate { trigger: Some(_), .. })) {
                 continue;
             }
-            let (s, u) = (nd.x.start, &self.y[nd.ins[0]]);
+            let (s, u) = (nd.x.start, nd.ins.first().map_or(&[][..], |k| &self.y[*k]));
             match &nd.op {
                 Op::Integrator { reset, lim, .. } => {
                     let stop = *reset == Some(Edge::Level) && self.y[nd.ins[1]][0] != 0.0;
@@ -1738,15 +1541,13 @@ impl Sim {
                     mul_add(&l.a, &x[nd.x.clone()], o);
                     mul_add(&l.b, u, o);
                 }
-                Op::Pid { p, i, d, n, lim, clamp, .. } => {
-                    for k in 0..nd.x.len() / 2 {
-                        let (e, xi, xd) = (u[k], x[s + 2 * k], x[s + 2 * k + 1]);
-                        let filter = n * (d * e - xd);
-                        let out = p * e + xi + filter;
-                        let full = *clamp && lim.is_some_and(|(lo, hi)| out > hi && i * e > 0.0 || out < lo && i * e < 0.0);
-                        dx[s + 2 * k] = if full { 0.0 } else { i * e };
-                        dx[s + 2 * k + 1] = filter;
-                    }
+                Op::Kernel(_) => {
+                    let Op::Kernel(mut k) = std::mem::replace(&mut self.nodes[i].op, Op::Sink) else { unreachable!() };
+                    let nd = &self.nodes[i];
+                    let mut c = self.ctx(it, nd, t, first, false);
+                    let r = k.derivative(&mut c, &In { y: &self.y, ty: &self.ty, ins: &nd.ins }, &x[nd.x.clone()], &mut dx[nd.x.clone()]).map_err(|e| from(&nd.path, e));
+                    self.nodes[i].op = Op::Kernel(k);
+                    r?;
                 }
                 _ => {}
             }
@@ -1757,7 +1558,7 @@ impl Sim {
     fn crossings(&self, x: &[f64]) -> Vec<f64> {
         let mut o = vec![];
         for nd in &self.nodes {
-            let off = nd.gate.is_some_and(|g| self.y[g][0] == 0.0);
+            let off = nd.gate.is_some_and(|g| self.y[g][0] == 0.0) || nd.unit.is_some();
             let u = |k: usize| self.y[nd.ins[k]].as_slice();
             // Outputs that jump must also notice a signal leaving zero.
             let jumps = nd.held || matches!(nd.op, Op::Switch { .. });
@@ -1776,11 +1577,8 @@ impl Sim {
                 }),
                 Op::Relay { on, off, .. } => u(0).iter().enumerate().for_each(|(k, v)| push(v - if nd.d[k] != 0.0 { at(off, k) } else { at(on, k) })),
                 Op::Switch { criterion, threshold } => u(1).iter().enumerate().for_each(|(k, v)| push(if *criterion == 2 { *v } else { v - at(threshold, k) })),
-                Op::Gate { enable, trigger, .. } => {
-                    for k in 0..*enable as usize + trigger.is_some() as usize {
-                        push(u(k)[0]);
-                    }
-                }
+                Op::Gate { call, .. } => (0..nd.ins.len()).filter(|_| !*call).for_each(|k| push(u(k)[0])),
+                Op::Kernel(k) => k.crossings(&In { y: &self.y, ty: &self.ty, ins: &nd.ins }, &x[nd.x.clone()], &mut push),
                 Op::Integrator { reset, lim, .. } => {
                     if reset.is_some() {
                         push(u(1)[0]);
@@ -1835,6 +1633,7 @@ impl Sim {
                     }
                 }
                 Op::Transport { delay, .. } if *delay > 0.0 => see(self.t0 + delay),
+                Op::Kernel(k) => see(k.event(t)),
                 _ => {}
             }
         }
@@ -1848,7 +1647,17 @@ impl Sim {
         for i in 0..self.nodes.len() {
             self.reset(i, &mut x);
             self.nodes[i].last = f64::NEG_INFINITY;
+            // What shows before a block first runs.
+            let y = &mut self.y[i];
+            match &self.nodes[i].op {
+                Op::Out { first: v, .. } | Op::Merge { first: v, .. } | Op::Constraint(v) | Op::Store(v, _) => y.iter_mut().enumerate().for_each(|(k, o)| *o = if v.len() == 1 || k < v.len() { at(v, k) } else { 0.0 }),
+                _ => y.fill(0.0),
+            }
+            if let Op::Merge { .. } = self.nodes[i].op {
+                self.nodes[i].d[0] = f64::NAN;
+            }
         }
+        self.past.clear();
         x
     }
     /// Run from the start to the stop time. `input` gives the model's inputs over time.
@@ -1865,7 +1674,11 @@ impl Sim {
         let span = if tf.is_finite() { tf - t0 } else { 10.0 };
         let rtol = get(self, "RelTol")?.unwrap_or(1e-3);
         let atol = get(self, "AbsTol")?.unwrap_or(rtol * 1e-3);
-        let smooth = self.nodes.iter().any(|n| matches!(n.rate, Rate::Continuous) || matches!(n.op, Op::Sine { .. } | Op::Ramp { .. } | Op::Chirp { .. } | Op::Repeat { .. } | Op::Sawtooth { .. } | Op::Table { .. } | Op::External { .. }) && !matches!(n.rate, Rate::Every(..)));
+        self.past.rtol = rtol;
+        self.past.atol = atol;
+        self.past.most = get(self, "MaxOrder")?.unwrap_or(5.0) as usize;
+        self.past.depth = get(self, "ExtrapolationOrder")?.unwrap_or(4.0) as usize;
+        let smooth = self.nodes.iter().any(|n| matches!(n.rate, Rate::Continuous) || matches!(&n.op, Op::Kernel(k) if k.held() == Held::Smooth) || matches!(n.op, Op::Sine { .. } | Op::Ramp { .. } | Op::Chirp { .. } | Op::Repeat { .. } | Op::Sawtooth { .. } | Op::Table { .. } | Op::External { .. }) && !matches!(n.rate, Rate::Every(..)));
         let fastest = self.rates.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
         let hmax = match get(self, "MaxStep")? {
             Some(h) => h,
@@ -1890,13 +1703,24 @@ impl Sim {
         for r in &mut self.rates {
             r.2 = ((t0 - r.1) / r.0 - 1e-9).ceil() as i64;
         }
+        self.step = fixed.then_some(hfix);
         let mut o = Outcome { ny: self.outs.iter().map(|i| self.y[*i].len()).sum(), nx: self.nx, ..Default::default() };
         o.scopes = self.scopes.iter().map(|s| (s.path.clone(), Trace { ports: s.ins.iter().map(|i| (self.y[*i].len(), self.nodes[*i].held)).collect(), data: vec![] })).collect();
-        o.stored = self.stores.iter().map(|s| Stored { name: s.0.clone(), format: s.1.clone(), width: self.y[self.nodes[s.2].ins[0]].len(), data: vec![] }).collect();
+        o.stored = self.stores.iter().map(|(s, n)| Stored { name: s.name.clone(), path: s.path.clone(), format: s.format.clone(), ty: self.ty[*n].clone(), data: vec![], to: s.to.clone() }).collect();
+        o.outs = self.outs.iter().zip(&self.names).map(|(i, n)| (n.0.clone(), n.1.clone(), self.ty[*i].clone())).collect();
+        o.states = self.nodes.iter().filter(|n| !n.x.is_empty()).map(|n| (n.path.clone(), n.x.len())).collect();
         o.open = self.open.clone();
         let mut x = self.start();
+        if let Some(v) = &self.x0 {
+            if v.len() != self.nx {
+                return err(format!("The model has {} states, but {} initial values are given.", self.nx, v.len()));
+            }
+            x = v.clone();
+        }
         let (mut t, mut h, mut steps, mut count) = (t0, get(self, "InitialStep")?, 0u64, 0u32);
         let mut quiet = !detect;
+        let most = super::solver::growth(&solver);
+        let mut shown = Watch { next: Instant::now() + Duration::from_millis(100) };
         // Signals just before a jump, and the states.
         let mut before: Option<(Vec<Vec<f64>>, Vec<f64>)> = None;
         if !detect && !fixed {
@@ -1913,14 +1737,15 @@ impl Sim {
             self.major(it, t, &mut x, &hit)?;
             if let Some((y, x)) = before.take() {
                 // A smooth signal that jumps here gets a point just before, so the jump is upright.
-                let jump = self.outs.iter().chain(self.scopes.iter().flat_map(|s| &s.ins)).chain(self.stores.iter().map(|s| &self.nodes[s.2].ins[0])).any(|i| !self.nodes[*i].held && self.y[*i].iter().zip(&y[*i]).any(|(a, b): (&f64, &f64)| (a - b).abs() > 1e-6 * a.abs().max(b.abs()).max(1e-6)));
+                let jump = self.outs.iter().chain(self.scopes.iter().flat_map(|s| &s.ins)).chain(self.stores.iter().map(|s| &s.1)).any(|i| !self.nodes[*i].held && self.y[*i].iter().zip(&y[*i]).any(|(a, b): (&f64, &f64)| (a - b).abs() > 1e-6 * a.abs().max(b.abs()).max(1e-6)));
                 let just = t - 8.0 * f64::EPSILON * t.abs().max(1e-3);
                 if jump && o.t.last().is_some_and(|q| *q < just) {
                     self.record(just, &y, &x, &mut o);
                 }
             }
             self.record(t, &self.y, &x, &mut o);
-            if t >= tf || self.stops.iter().any(|n| self.y[self.nodes[*n].ins[0]].iter().any(|v| *v != 0.0)) {
+            self.watch(it, t, &o, &mut shown)?;
+            if t >= tf || it.sim.control.stop.load(Ordering::Relaxed) || self.stops.iter().any(|n| self.y[self.nodes[*n].ins[0]].iter().any(|v| *v != 0.0)) {
                 break;
             }
             if o.t.len() * (1 + o.ny + o.nx + o.scopes.iter().map(|s| s.1.ports.iter().map(|p| p.0).sum::<usize>()).sum::<usize>()) > 200_000_000 {
@@ -1929,7 +1754,7 @@ impl Sim {
             // Reading inputs again would disturb a loop, so derivatives come first.
             let k1 = if self.nx > 0 { self.derivative(it, t, &mut x, true)? } else { vec![] };
             let zc0 = if quiet { vec![] } else { self.crossings(&x) };
-            self.commit(t, &hit);
+            self.commit(it, t, &hit, &x)?;
             for (r, h) in self.rates.iter_mut().zip(&hit) {
                 r.2 += *h as i64;
             }
@@ -1969,7 +1794,7 @@ impl Sim {
                     let (v, e, order) = self.variable_step(it, &solver, t, tn - t, &x, &k1)?;
                     let e = e.iter().zip(&v).zip(&x).map(|((e, a), b)| e.abs() / (atol + rtol * a.abs().max(b.abs()))).fold(0.0, |m: f64, v| if v.is_nan() { f64::INFINITY } else { m.max(v) });
                     if e <= 1.0 {
-                        let grow = if e > 0.0 { (0.8 * e.powf(-1.0 / order)).min(5.0) } else { 5.0 };
+                        let grow = if e > 0.0 { (0.8 * e.powf(-1.0 / order)).min(most) } else { most };
                         next = if tries > 0 { (tn - t) * grow.min(1.0) } else { ((tn - t) * grow).max(hh) };
                         xn = v;
                         break;
@@ -2024,6 +1849,10 @@ impl Sim {
                 }
                 before = Some((self.y.clone(), xn.clone()));
             }
+            // Slopes jump with sampled signals and events; methods that look back start anew.
+            if self.nx > 0 {
+                if tn == end || crossing { self.past.clear() } else { self.past.accept(t, &x, &k1) }
+            }
             h = Some(next);
             (t, x) = (tn, xn);
             steps += 1;
@@ -2031,8 +1860,51 @@ impl Sim {
                 return err("The simulation took too many steps.");
             }
         }
+        for i in 0..self.nodes.len() {
+            if let Op::Kernel(k) = &mut self.nodes[i].op {
+                k.finish(it).map_err(|e| from(&self.nodes[i].path, e))?;
+            }
+        }
         o.displays = self.displays.iter().map(|(p, n)| (p.clone(), self.y[self.nodes[*n].ins[0]].clone())).collect();
         Ok(o)
+    }
+    /// Show progress to whoever watches, and wait while the simulation is paused.
+    fn watch(&mut self, it: &mut Interp, t: f64, o: &Outcome, w: &mut Watch) -> R<()> {
+        let c = it.sim.control.clone();
+        if !c.live.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        c.time.store(t.to_bits(), Ordering::Relaxed);
+        let held = c.pause.load(Ordering::Relaxed);
+        let now = Instant::now();
+        if now >= w.next || held {
+            let mut v = c.values.lock().unwrap();
+            for (p, n) in &self.displays {
+                v.0.insert(p.clone(), self.y[self.nodes[*n].ins[0]].clone());
+            }
+            for nd in &self.nodes {
+                if let Op::Kernel(k) = &nd.op {
+                    if let Some(a) = k.active() {
+                        v.1.insert(nd.path.clone(), a);
+                    }
+                }
+            }
+            drop(v);
+            commands::refresh(it, &self.model, o)?;
+            // Drawing must not take more than a small part of the time.
+            w.next = now + Duration::from_millis(100).max(now.elapsed() * 8);
+        }
+        while c.pause.load(Ordering::Relaxed) && !c.stop.load(Ordering::Relaxed) {
+            if it.interrupt.load(Ordering::Relaxed) {
+                return err_id("RustLab:interrupt", "Operation terminated by user");
+            }
+            if c.steps.load(Ordering::Relaxed) > 0 {
+                c.steps.fetch_sub(1, Ordering::Relaxed);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
     }
     fn feed(&mut self, t: f64, ts: &[f64], ys: &[f64], w: usize) {
         let col = |k: usize| -> Vec<f64> { (0..ts.len()).map(|i| ys[i * w + k]).collect() };
@@ -2054,96 +1926,67 @@ impl Sim {
             s.ins.iter().for_each(|i| q.1.data.extend(&y[*i]));
         }
         for (s, q) in self.stores.iter().zip(&mut o.stored) {
-            q.data.extend(&y[self.nodes[s.2].ins[0]]);
+            q.data.extend(&y[s.1]);
         }
     }
-    fn fixed_step(&mut self, it: &mut Interp, solver: &str, t: f64, h: f64, x: &mut Vec<f64>, k1: Vec<f64>) -> R<()> {
-        // Stage times, the weights of earlier slopes, and the final weights.
-        type Table<'a> = (&'a [f64], &'a [&'a [f64]], &'a [f64]);
-        let (c, a, b): Table = match solver {
-            "ode1" => (&[], &[], &[1.0]),
-            "ode2" => (&[1.0], &[&[1.0]], &[0.5, 0.5]),
-            "ode3" => (&[0.5, 0.75], &[&[0.5], &[0.0, 0.75]], &[2.0 / 9.0, 1.0 / 3.0, 4.0 / 9.0]),
-            _ => (&[0.5, 0.5, 1.0], &[&[0.5], &[0.0, 0.5], &[0.0, 0.0, 1.0]], &[1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0]),
-        };
-        let mut k = vec![k1];
-        for (c, a) in c.iter().zip(a) {
-            let mut v = combine(x, h, a, &k);
-            k.push(self.derivative(it, t + c * h, &mut v, false)?);
+    /// Derivatives of the states, then the outputs, at the given states and inputs.
+    fn point(&mut self, it: &mut Interp, x: &[f64], u: &[f64]) -> R<Vec<f64>> {
+        let hit = vec![true; self.rates.len()];
+        for (e, u) in self.external.iter_mut().flat_map(|e| e.iter_mut()).zip(u) {
+            *e = *u;
         }
-        *x = combine(x, h, b, &k);
-        if x.iter().any(|v| !v.is_finite()) {
-            return err_id("Simulink:Engine:DerivNotFinite", format!("A state is no longer finite at time {}. Try a smaller fixed step.", crate::format::g(t + h, 6)));
-        }
-        Ok(())
+        let mut x = x.to_vec();
+        self.major(it, 0.0, &mut x, &hit)?;
+        let mut r = self.derivative(it, 0.0, &mut x, true)?;
+        self.outs.iter().for_each(|i| r.extend(&self.y[*i]));
+        Ok(r)
     }
-    /// One trial step: the new states, the error estimate, and the order of the error.
-    fn variable_step(&mut self, it: &mut Interp, solver: &str, t: f64, h: f64, x: &[f64], k1: &[f64]) -> R<(Vec<f64>, Vec<f64>, f64)> {
-        if matches!(solver, "ode23s" | "ode15s" | "ode23t" | "ode23tb") {
-            return self.stiff_step(it, t, h, x, k1);
+    /// The point of rest nearest to the given states, inputs and outputs. `fixed` lists the
+    /// numbers of those that must keep their value. Returns states, inputs, outputs, derivatives.
+    pub fn trim(&mut self, it: &mut Interp, near: [Vec<f64>; 3], fixed: [Vec<f64>; 3]) -> R<Vec<Vec<f64>>> {
+        self.settings(it)?;
+        let start = self.start();
+        let nu: usize = self.external.iter().map(|e| e.len()).sum();
+        let (nx, ny) = (self.nx, self.outs.iter().map(|i| self.y[*i].len()).sum::<usize>());
+        let [x0, u0, y0] = near;
+        let mut x = if x0.is_empty() { start } else { x0 };
+        let mut u = if u0.is_empty() { vec![0.0; nu] } else { u0 };
+        let y0 = if y0.is_empty() { vec![0.0; ny] } else { y0 };
+        if (x.len(), u.len(), y0.len()) != (nx, nu, ny) {
+            return err(format!("The model has {nx} states, {nu} inputs and {ny} outputs."));
         }
-        let mut k = vec![k1.to_vec()];
-        if solver == "ode23" {
-            for (c, a) in [(0.5, &[0.5][..]), (0.75, &[0.0, 0.75])] {
-                let mut v = combine(x, h, a, &k);
-                k.push(self.derivative(it, t + c * h, &mut v, false)?);
+        let index = |v: &[f64], n: usize| -> R<Vec<usize>> { v.iter().map(|i| if *i >= 1.0 && *i <= n as f64 && i.fract() == 0.0 { Ok(*i as usize - 1) } else { err("An index of a fixed value is out of range.") }).collect() };
+        let (ix, iu, iy) = (index(&fixed[0], nx)?, index(&fixed[1], nu)?, index(&fixed[2], ny)?);
+        // Values that stay are taken out of the unknowns.
+        let free: Vec<usize> = (0..nx + nu).filter(|k| if *k < nx { !ix.contains(k) } else { !iu.contains(&(k - nx)) }).collect();
+        for round in 0..100 {
+            let f = self.point(it, &x, &u)?;
+            let mut r: Vec<f64> = f[..nx].to_vec();
+            r.extend(iy.iter().map(|k| f[nx + k] - y0[*k]));
+            let size = r.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            if size < 1e-10 {
+                return Ok(vec![x, u, f[nx..].to_vec(), f[..nx].to_vec()]);
             }
-            let mut v = combine(x, h, &[2.0 / 9.0, 1.0 / 3.0, 4.0 / 9.0], &k);
-            k.push(self.derivative(it, t + h, &mut v, false)?);
-            let e = combine(&vec![0.0; x.len()], h, &[-5.0 / 72.0, 1.0 / 12.0, 1.0 / 9.0, -1.0 / 8.0], &k);
-            return Ok((v, e, 3.0));
-        }
-        let stages: [(f64, &[f64]); 5] = [
-            (0.2, &[0.2]),
-            (0.3, &[3.0 / 40.0, 9.0 / 40.0]),
-            (0.8, &[44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0]),
-            (8.0 / 9.0, &[19372.0 / 6561.0, -25360.0 / 2187.0, 64448.0 / 6561.0, -212.0 / 729.0]),
-            (1.0, &[9017.0 / 3168.0, -355.0 / 33.0, 46732.0 / 5247.0, 49.0 / 176.0, -5103.0 / 18656.0]),
-        ];
-        for (c, a) in stages {
-            let mut v = combine(x, h, a, &k);
-            k.push(self.derivative(it, t + c * h, &mut v, false)?);
-        }
-        let mut v = combine(x, h, &[35.0 / 384.0, 0.0, 500.0 / 1113.0, 125.0 / 192.0, -2187.0 / 6784.0, 11.0 / 84.0], &k);
-        k.push(self.derivative(it, t + h, &mut v, false)?);
-        let e = combine(&vec![0.0; x.len()], h, &[71.0 / 57600.0, 0.0, -71.0 / 16695.0, 71.0 / 1920.0, -17253.0 / 339200.0, 22.0 / 525.0, -1.0 / 40.0], &k);
-        Ok((v, e, 5.0))
-    }
-    /// The modified Rosenbrock pair of order 2 and 3, for stiff models.
-    fn stiff_step(&mut self, it: &mut Interp, t: f64, h: f64, x: &[f64], f0: &[f64]) -> R<(Vec<f64>, Vec<f64>, f64)> {
-        let n = x.len();
-        let d = 1.0 / (2.0 + 2f64.sqrt());
-        let e32 = 6.0 + 2f64.sqrt();
-        // Slopes at the start are taken again so differences are consistent.
-        let base = self.derivative(it, t, &mut x.to_vec(), false)?;
-        let mut w = Tensor::zeros(&[n, n]);
-        for c in 0..n {
-            let q = f64::EPSILON.sqrt() * x[c].abs().max(1e-3);
-            let mut v = x.to_vec();
-            v[c] += q;
-            let g = self.derivative(it, t, &mut v, false)?;
-            for r in 0..n {
-                w.re[r + c * n] = (r == c) as u8 as f64 - h * d * (g[r] - base[r]) / q;
+            if !size.is_finite() || round == 99 {
+                break;
+            }
+            let [a, b, c, d] = self.linearize(it, Some(x.clone()), Some(u.clone()))?;
+            let mut j = Tensor::zeros(&[r.len(), free.len()]);
+            for (q, k) in free.iter().enumerate() {
+                for p in 0..r.len() {
+                    let (row, m) = if p < nx { (p, if *k < nx { &a } else { &b }) } else { (iy[p - nx], if *k < nx { &c } else { &d }) };
+                    j.re[p + q * r.len()] = m.at(row, if *k < nx { *k } else { *k - nx });
+                }
+            }
+            // The shortest step that solves the linear problem.
+            let inv = it.call("pinv", vec![j.into()], 1)?;
+            let step = it.call("mtimes", vec![inv[0].clone(), Tensor::col(r).into()], 1)?;
+            for (v, k) in step[0].tensor()?.re.iter().zip(&free) {
+                if *k < nx { x[*k] -= v } else { u[*k - nx] -= v }
             }
         }
-        let q = (h * 1e-3).min(f64::EPSILON.sqrt() * t.abs().max(1.0));
-        let g = self.derivative(it, t + q, &mut x.to_vec(), false)?;
-        let ft: Vec<f64> = g.iter().zip(&base).map(|(a, b)| (a - b) / q).collect();
-        let solve = |b: Vec<f64>| -> R<Vec<f64>> {
-            let r = la::solve(&w, &Tensor::col(b));
-            la::WARN.with(|w| w.borrow_mut().take());
-            r.map(|t| t.re)
-        };
-        let k1 = solve((0..n).map(|i| f0[i] + h * d * ft[i]).collect())?;
-        let f1 = self.derivative(it, t + h / 2.0, &mut combine(x, h, &[0.5], std::slice::from_ref(&k1)), false)?;
-        let k2: Vec<f64> = solve((0..n).map(|i| f1[i] - k1[i]).collect())?.iter().zip(&k1).map(|(a, b)| a + b).collect();
-        let mut v = combine(x, h, &[1.0], std::slice::from_ref(&k2));
-        let f2 = self.derivative(it, t + h, &mut v, false)?;
-        let k3 = solve((0..n).map(|i| f2[i] - e32 * (k2[i] - f1[i]) - 2.0 * (k1[i] - f0[i]) + h * d * ft[i]).collect())?;
-        let e = (0..n).map(|i| h / 6.0 * (k1[i] - 2.0 * k2[i] + k3[i])).collect();
-        Ok((v, e, 3.0))
+        err_id("Simulink:Commands:TrimFailed", "No point of rest was found near the given values.")
     }
-
     /// State-space matrices for small changes around a point.
     pub fn linearize(&mut self, it: &mut Interp, x0: Option<Vec<f64>>, u0: Option<Vec<f64>>) -> R<[Tensor; 4]> {
         self.settings(it)?;
@@ -2159,20 +2002,7 @@ impl Sim {
         if u0.len() != nu {
             return err(format!("The model has {nu} inputs."));
         }
-        let hit = vec![true; self.rates.len()];
-        let mut f = |s: &mut Sim, x: &[f64], u: &[f64]| -> R<Vec<f64>> {
-            let mut k = 0;
-            for e in s.external.iter_mut().flat_map(|e| e.iter_mut()) {
-                *e = u[k];
-                k += 1;
-            }
-            let mut x = x.to_vec();
-            s.major(it, 0.0, &mut x, &hit)?;
-            let mut r = s.derivative(it, 0.0, &mut x, true)?;
-            s.outs.iter().for_each(|i| r.extend(&s.y[*i]));
-            Ok(r)
-        };
-        let base = f(self, &start, &u0)?;
+        let base = self.point(it, &start, &u0)?;
         let (nx, ny) = (self.nx, base.len() - self.nx);
         let mut m = [Tensor::zeros(&[nx, nx]), Tensor::zeros(&[nx, nu]), Tensor::zeros(&[ny, nx]), Tensor::zeros(&[ny, nu])];
         for c in 0..nx + nu {
@@ -2182,7 +2012,7 @@ impl Sim {
             for (k, s) in [h, -h].into_iter().enumerate() {
                 let (mut x, mut u) = (start.clone(), u0.clone());
                 if c < nx { x[c] += s } else { u[c - nx] += s }
-                both[k] = f(self, &x, &u)?;
+                both[k] = self.point(it, &x, &u)?;
             }
             for r in 0..nx + ny {
                 // Rounding hides the noise of taking differences.
@@ -2198,44 +2028,6 @@ impl Sim {
     }
 }
 
-fn combine(x: &[f64], h: f64, a: &[f64], k: &[Vec<f64>]) -> Vec<f64> {
-    (0..x.len()).map(|i| x[i] + h * a.iter().zip(k).map(|(a, k)| a * k[i]).sum::<f64>()).collect()
-}
-/// Value of a recorded signal, stored as time and value pairs.
-fn delayed(d: &[f64], t: f64, y0: f64) -> f64 {
-    let n = d.len() / 2;
-    if n == 0 || t < d[0] {
-        return y0;
-    }
-    let (mut a, mut b) = (0, n);
-    while a < b {
-        let m = (a + b) / 2;
-        if d[2 * m] <= t { a = m + 1 } else { b = m }
-    }
-    if a >= n || n == 1 {
-        return d[2 * n - 1];
-    }
-    let (p, q) = (a - 1, a);
-    d[2 * p + 1] + (d[2 * q + 1] - d[2 * p + 1]) * (t - d[2 * p]) / (d[2 * q] - d[2 * p])
-}
-/// Call a user's function; all outputs joined, and the width of each.
-fn call(it: &mut Interp, f: &Value, args: Vec<Value>, outs: usize, path: &str) -> R<(Vec<f64>, Vec<usize>)> {
-    let named = |e: MError| if e.id == "RustLab:interrupt" { e } else { MError::new(&e.id, format!("Error in '{path}': {}", e.msg)) };
-    let r = it.call_value(f, args, outs).map_err(named)?;
-    if r.len() < outs {
-        return err(format!("Error in '{path}': the function did not return a value."));
-    }
-    let (mut v, mut w) = (vec![], vec![]);
-    for x in &r[..outs] {
-        let t = x.tensor().map_err(named)?;
-        if t.im.is_some() || t.re.is_empty() {
-            return err(format!("Error in '{path}': the function must return real numbers."));
-        }
-        v.extend(&t.re);
-        w.push(t.re.len());
-    }
-    Ok((v, w))
-}
 /// The classic multiplicative generator with modulus 2^31 - 1.
 struct Lehmer(f64);
 impl Lehmer {
