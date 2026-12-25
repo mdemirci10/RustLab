@@ -58,6 +58,8 @@ pub struct FileCtx {
     /// Part of the program: left out of error messages, and methods of
     /// arguments go before the other functions of the file.
     pub(crate) lib: bool,
+    /// The file itself; empty for text typed or run directly.
+    pub(crate) path: PathBuf,
 }
 /// Workspace a function shares with the functions nested in it.
 pub struct Env {
@@ -409,7 +411,7 @@ impl Interp {
             e.msg = e.msg.replacen("Error: Line:", &format!("Error: File: {} Line:", path.file_name().unwrap_or_default().to_string_lossy()), 1);
             e
         })?;
-        let ctx = Rc::new(FileCtx::default());
+        let ctx = Rc::new(FileCtx { path: std::path::absolute(path).unwrap_or_else(|_| path.into()), ..Default::default() });
         if prog.class.is_some() {
             return self.load_class_file(path, prog, &ctx);
         }

@@ -280,8 +280,16 @@ pub fn register(t: &mut Table) {
         one(if x.rows() == 1 { Tensor::row(v) } else { Tensor::col(v) }.fit_class(c))
     });
     def!(t, "mfilename", 0, 1, |it, a, n| {
-        let f = it.frame().name.to_string();
-        one(f.as_str())
+        let what = a.first().map(|v| v.str()).transpose()?.unwrap_or_default();
+        let f = it.frame();
+        let p = f.ctx.as_ref().map(|c| c.path.clone()).unwrap_or_default();
+        one(&*match what.as_str() {
+            "fullpath" => p.with_extension("").display().to_string(),
+            "fullpathext" => p.display().to_string(),
+            "class" => String::new(),
+            _ if p.as_os_str().is_empty() => f.name.to_string(),
+            _ => p.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        })
     });
     def!(t, "evalin", 2, 2, |it, a, n| {
         // Leave out the frames above the requested workspace while evaluating.

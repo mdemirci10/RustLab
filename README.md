@@ -62,7 +62,7 @@ The second command saves every figure as `out/figure_N.svg`.
 - **Types**: double, single, all integer classes, logical, char, string, complex, N-D arrays,
   cell arrays, struct arrays, function handles, `containers.Map`, `table` and `timetable`,
   `datetime`, `duration` and `calendarDuration`, `categorical`, sparse matrices
-- **About 700 functions**: linear algebra, statistics, polynomials, interpolation, FFT and
+- **About 1500 functions**: linear algebra, statistics, polynomials, interpolation, FFT and
   filtering, integration, root finding, optimisation, ODEs, text and regular expressions, JSON
 - **Files**: text files, CSV, MAT-files of versions 5 to 7.3, HDF5, and pictures (PNG, JPEG,
   GIF, BMP, TIFF)
@@ -71,6 +71,11 @@ The second command saves every figure as `out/figure_N.svg`.
 - **Windows of your own**: `uicontrol`, `uifigure` and its components, menus, tabs, grid
   layouts, dialogs, timers, and apps written as `matlab.apps.AppBase` classes; see
   [interface.m](examples/interface.m)
+- **Toolbox functions**: control systems (`tf`, `ss`, `bode`, `margin`, `lqr`, `pidtune`),
+  signal processing (filter design, spectra, resampling), statistics (distributions, tests,
+  regression, clustering), optimization (`linprog`, `quadprog`, `fmincon`, `lsqnonlin`, `ga`),
+  curve fitting, stiff and boundary value problems, and image processing; see
+  [toolboxes.m](examples/toolboxes.m)
 - **Symbolic math**: `syms`, `solve`, `diff`, `int`, `limit`, `taylor`, `dsolve`, `laplace`,
   `fourier`, `ztrans`, `simplify`, `factor`, matrices, `vpa`, `latex` and `matlabFunction`; see
   [symbolic.m](examples/symbolic.m)
@@ -118,11 +123,22 @@ Its limits:
 
 ## What does not work yet
 
-- `classdef` classes, nested functions and `arguments` blocks
-- `table`, `datetime`, `categorical` and sparse matrices
-- Toolboxes, symbolic math, MEX files, apps and `uicontrol` interfaces
-- Reading and writing pictures (`imread`, `imwrite`), and version 7.3 MAT-files
-- Singular vectors and QR of complex matrices (complex singular values do work)
+- **Toolboxes**: only the most used functions of the areas above. Among the missing ones are
+  - control: `connect`, `hinfsyn`, `h2syn`, `lqg`, `frd`, system identification
+  - signals: `designfilt`, `stft`, `pspectrum`, wavelets
+  - images: `watershed`, `imwarp` and registration, `adapthisteq`, `radon`, `imfindcircles`
+  - statistics: machine learning, `fitglm`, `fitnlm`, `anovan`, `multcompare`
+  - optimization: problems written with `optimvar`, `gamultiobj`, `GlobalSearch`, `dde23`
+  - and all other toolboxes, such as deep learning, communications and Simscape
+- **Symbolic math**: inequalities, `ReturnConditions`, Airy and Bessel type equations, and some
+  definite integrals and sums, which stay unevaluated. Of assumptions such as `x > 5` only the
+  sign is kept. Symbolic values cannot be saved in MAT-files.
+- **Apps**: files of App Designer (`.mlapp`) cannot be opened; the same app exported as a `.m`
+  file can. Controls do not appear in saved pictures.
+- **MEX**: files compiled for MATLAB cannot be loaded, so the C or C++ source is needed. The C++
+  `mex.hpp` interface, Fortran, and MATLAB's BLAS and LAPACK libraries are missing.
+- **Files**: Excel sheets, version 4 MAT-files, and objects or function handles in MAT-files
+- The limits of block diagrams listed above
 
 Known differences:
 

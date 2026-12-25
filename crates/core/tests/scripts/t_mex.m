@@ -1,3 +1,6 @@
+% the running file can find itself
+assert(strcmp(mfilename, 't_mex') && exist([mfilename('fullpath') '.m'], 'file') == 2)
+
 % Functions written in C and C++, compiled with the compiler of the computer.
 if mex('-setup') ~= 0, disp('No C compiler: MEX files are not tested.'), return, end
 src = fullfile(fileparts(which('CounterApp')), '..', '..', 'fixtures', 'mex');
