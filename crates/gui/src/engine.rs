@@ -3,6 +3,7 @@
 use rustlab_core::{
     format,
     plot::{Figure, Graphics},
+    sim::{self, Model},
     Host, Interp,
 };
 use std::collections::BTreeMap;
@@ -25,6 +26,15 @@ pub enum Event {
     Input(String),
     Figures(BTreeMap<u32, Figure>),
     Edit(PathBuf),
+    /// Block diagrams changed.
+    Models {
+        models: BTreeMap<String, Model>,
+        displays: BTreeMap<String, Vec<f64>>,
+        /// A diagram to bring up.
+        show: Option<String>,
+        /// The last change from the UI that this includes.
+        stamp: u64,
+    },
     Done {
         /// The text was an unfinished statement; more lines are needed.
         incomplete: bool,
@@ -41,6 +51,11 @@ enum Cmd {
     File(PathBuf),
     /// The user closed a figure window.
     Close(u32),
+    /// A model edited in its window: its number, its former name, and the new version.
+    Model(u64, String, Option<Box<Model>>),
+    Simulate(String),
+    Scope(String),
+    Open(PathBuf),
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -93,6 +108,9 @@ impl Host for UiHost {
     fn figures(&mut self, g: &Graphics) {
         self.q.push(Event::Figures(g.figs.clone()));
     }
+    fn models(&mut self, s: &sim::Space) {
+        self.q.push(Event::Models { models: s.models.clone(), displays: s.displays.clone(), show: s.show.clone(), stamp: s.stamp });
+    }
     fn edit(&mut self, p: &Path) {
         self.q.push(Event::Edit(p.into()));
     }
@@ -136,6 +154,21 @@ impl Engine {
                             it.gfx.current = it.gfx.figs.keys().last().copied().unwrap_or(0);
                             continue;
                         }
+                        Cmd::Model(stamp, was, m) => {
+                            it.sim.stamp = stamp;
+                            it.sim.models.remove(&was);
+                            if let Some(m) = m {
+                                it.sim.current = m.name.clone();
+                                it.sim.models.insert(m.name.clone(), *m);
+                            }
+                            continue;
+                        }
+                        Cmd::Simulate(n) => it.guarded(|it| sim::commands::start(it, &n)),
+                        Cmd::Scope(n) => it.guarded(|it| sim::commands::open_scope(it, &n)),
+                        Cmd::Open(p) => it.guarded(|it| {
+                            it.sim.show = Some(sim::commands::load(it, &p.to_string_lossy())?);
+                            Ok(())
+                        }),
                     };
                     let mut incomplete = false;
                     if it.quit {
@@ -163,6 +196,18 @@ impl Engine {
     }
     pub fn close(&self, n: u32) {
         let _ = self.cmd.send(Cmd::Close(n));
+    }
+    pub fn model(&self, stamp: u64, was: &str, m: Option<Model>) {
+        let _ = self.cmd.send(Cmd::Model(stamp, was.into(), m.map(Box::new)));
+    }
+    pub fn simulate(&self, name: String) {
+        let _ = self.cmd.send(Cmd::Simulate(name));
+    }
+    pub fn scope(&self, path: String) {
+        let _ = self.cmd.send(Cmd::Scope(path));
+    }
+    pub fn open_model(&self, p: PathBuf) {
+        let _ = self.cmd.send(Cmd::Open(p));
     }
     pub fn answer(&self, s: String) {
         let _ = self.input.send(s);

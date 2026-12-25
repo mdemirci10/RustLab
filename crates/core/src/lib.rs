@@ -10,6 +10,7 @@ pub mod ops;
 pub mod parser;
 pub mod plot;
 pub mod regex;
+pub mod sim;
 pub mod value;
 
 pub use interp::{Host, Interp};

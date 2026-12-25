@@ -1,0 +1,97 @@
+Model {
+  Name                    "bouncing_ball"
+  StopTime                "15"
+  System {
+    Name                    "bouncing_ball"
+    Block {
+      BlockType               Constant
+      Name                    "Gravity"
+      Position                [90, 95, 130, 125]
+      Value                   "-9.81"
+    }
+    Block {
+      BlockType               Integrator
+      Name                    "Velocity"
+      Position                [200, 100, 235, 160]
+      ExternalReset           "rising"
+      InitialConditionSource  "external"
+      ShowStatePort           "on"
+    }
+    Block {
+      BlockType               Integrator
+      Name                    "Height"
+      Position                [320, 114, 350, 146]
+      InitialCondition        "10"
+      LimitOutput             "on"
+      LowerSaturationLimit    "0"
+    }
+    Block {
+      BlockType               CompareToZero
+      Name                    "Ground hit"
+      Position                [420, 235, 470, 266]
+      BlockMirror             on
+    }
+    Block {
+      BlockType               Gain
+      Name                    "Restitution"
+      Position                [260, 300, 300, 335]
+      BlockMirror             on
+      Gain                    "-0.8"
+    }
+    Block {
+      BlockType               Scope
+      Name                    "Scope"
+      Position                [520, 105, 550, 145]
+      NumInputPorts           "2"
+      OpenAtSimulationStart   "on"
+    }
+    Line {
+      SrcBlock                "Gravity"
+      SrcPort                 1
+      DstBlock                "Velocity"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "Velocity"
+      SrcPort                 1
+      DstBlock                "Height"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "Height"
+      SrcPort                 1
+      DstBlock                "Scope"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "Height"
+      SrcPort                 1
+      DstBlock                "Ground hit"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "Velocity"
+      SrcPort                 1
+      DstBlock                "Scope"
+      DstPort                 2
+    }
+    Line {
+      SrcBlock                "Ground hit"
+      SrcPort                 1
+      DstBlock                "Velocity"
+      DstPort                 2
+    }
+    Line {
+      SrcBlock                "Velocity"
+      SrcPort                 state
+      DstBlock                "Restitution"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "Restitution"
+      SrcPort                 1
+      DstBlock                "Velocity"
+      DstPort                 3
+    }
+  }
+}

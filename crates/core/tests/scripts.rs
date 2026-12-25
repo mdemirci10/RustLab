@@ -19,4 +19,4 @@ fn script(name: &str) {
         .unwrap();
 }
 macro_rules! scripts { ($($n:ident),+) => { $( #[test] fn $n() { script(concat!("t_", stringify!($n), ".m")); } )+ }; }
-scripts!(language, matrices, text, containers, numeric, errors, files);
+scripts!(language, matrices, text, containers, numeric, errors, files, models);

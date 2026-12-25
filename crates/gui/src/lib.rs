@@ -1,5 +1,7 @@
 //! RustLab desktop environment: editor, command window, workspace, files and figures.
+mod blocks;
 mod canvas;
+mod diagram;
 mod engine;
 mod highlight;
 mod icons;
@@ -9,10 +11,12 @@ mod ribbon;
 mod tests;
 
 use canvas::FigView;
+use diagram::{Act, Diagram};
 use icons::Icon;
 use eframe::egui::{self, text::CCursor, Color32, FontId, Key, KeyboardShortcut, Modifiers, RichText, TextStyle};
 use engine::{Engine, Event, Var};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use rustlab_core::sim::{commands, mdl, Model};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -95,6 +99,14 @@ pub struct App {
     ask: Option<Ask>,
     quitting: bool,
     help: bool,
+    // Block diagrams
+    diagrams: Vec<Diagram>,
+    /// Every model the interpreter holds, open in a window or not.
+    models: BTreeSet<String>,
+    /// Counts changes sent to the interpreter.
+    stamp: u64,
+    /// The model whose run or scope the interpreter is busy with.
+    simulating: Option<String>,
 }
 
 const MAX_LINES: usize = 20_000;
@@ -150,6 +162,10 @@ impl App {
             ask: None,
             quitting: false,
             help: false,
+            diagrams: vec![],
+            models: BTreeSet::new(),
+            stamp: 0,
+            simulating: None,
         };
         a.print(Kind::Out, &format!("RustLab {} - type 'help' for a list of functions.\n\n", env!("CARGO_PKG_VERSION")));
         for f in files {
@@ -208,6 +224,10 @@ impl App {
                 Event::Error(s) => {
                     self.end_line();
                     self.print(Kind::Error, &format!("{s}\n\n"));
+                    let n = self.simulating.take();
+                    if let Some(d) = self.diagrams.iter_mut().find(|d| Some(&d.known) == n.as_ref()) {
+                        d.error = s.trim_start_matches("Error: ").trim().into();
+                    }
                 }
                 Event::Clear => {
                     self.lines.clear();
@@ -240,8 +260,11 @@ impl App {
                         self.open_doc(&p);
                     }
                 }
+                Event::Models { models, displays, show, stamp } => self.sync(models, displays, show, stamp),
                 Event::Done { incomplete, vars, names } => {
                     self.busy = false;
+                    self.simulating = None;
+                    self.diagrams.iter_mut().for_each(|d| d.running = false);
                     self.prompt = None;
                     if !incomplete {
                         self.pending.clear();
@@ -253,7 +276,7 @@ impl App {
                     self.list_files();
                 }
                 Event::Quit => {
-                    if self.docs.iter().any(|d| d.dirty()) {
+                    if self.unsaved() {
                         // The interpreter is gone but unsaved work must not be.
                         let c = ctx.clone();
                         self.engine = Engine::start(Arc::new(move || c.request_repaint()));
@@ -330,6 +353,11 @@ impl App {
     }
     fn open_doc(&mut self, p: &Path) {
         let p = std::path::absolute(p).unwrap_or(p.into());
+        if p.extension().is_some_and(|e| e == "mdl") {
+            self.busy = true;
+            self.engine.open_model(p);
+            return;
+        }
         self.tab = ribbon::Tab::Editor;
         if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&p)) {
             self.cur = i;
@@ -353,7 +381,7 @@ impl App {
         self.cur = self.docs.len() - 1;
     }
     fn open_dialog(&mut self) {
-        if let Some(v) = rfd::FileDialog::new().set_directory(&self.cwd).add_filter("MATLAB code", &["m"]).add_filter("All files", &["*"]).pick_files() {
+        if let Some(v) = rfd::FileDialog::new().set_directory(&self.cwd).add_filter("MATLAB code and models", &["m", "mdl"]).add_filter("All files", &["*"]).pick_files() {
             for p in v {
                 self.open_doc(&p);
             }
@@ -465,6 +493,8 @@ impl App {
                     Icon::Folder
                 } else if code {
                     Icon::File
+                } else if n.ends_with(".mdl") {
+                    Icon::Model
                 } else if n.ends_with(".mat") || n.ends_with(".csv") {
                     Icon::Table
                 } else {
@@ -736,7 +766,7 @@ impl App {
             egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
                 let which: Vec<String> = match a {
                     Ask::CloseTab(i) => vec![self.docs[i].name()],
-                    Ask::Quit => self.docs.iter().filter(|d| d.dirty()).map(|d| d.name()).collect(),
+                    Ask::Quit => self.docs.iter().filter(|d| d.dirty()).map(|d| d.name()).chain(self.diagrams.iter().filter(|d| d.model.dirty).map(|d| d.model.name.clone())).collect(),
                 };
                 ui.heading("Save changes?");
                 ui.label(format!("Unsaved: {}", which.join(", ")));
@@ -755,6 +785,9 @@ impl App {
                         Ask::Quit => (0..self.docs.len()).filter(|i| self.docs[*i].dirty()).collect(),
                     };
                     if save && !todo.into_iter().all(|i| self.save(i, false)) {
+                        return;
+                    }
+                    if save && matches!(a, Ask::Quit) && !(0..self.diagrams.len()).all(|i| !self.diagrams[i].model.dirty || self.save_model(i, false)) {
                         return;
                     }
                     self.ask = None;
@@ -780,6 +813,172 @@ impl App {
                 }
             });
         });
+    }
+    fn unsaved(&self) -> bool {
+        self.docs.iter().any(|d| d.dirty()) || self.diagrams.iter().any(|d| d.model.dirty)
+    }
+
+    // ---- block diagrams ----
+
+    /// Take over what commands did to the models.
+    fn sync(&mut self, models: BTreeMap<String, Model>, displays: BTreeMap<String, Vec<f64>>, show: Option<String>, stamp: u64) {
+        // A window with changes still on their way knows better.
+        self.diagrams.retain(|d| d.sent > stamp || models.contains_key(&d.known));
+        for d in &mut self.diagrams {
+            d.displays = displays.clone();
+            if let (true, Some(m)) = (d.sent <= stamp, models.get(&d.known)) {
+                d.update(m);
+            }
+        }
+        self.models = models.keys().cloned().chain(self.diagrams.iter().map(|d| d.known.clone())).collect();
+        let Some(path) = show else { return };
+        let name = path.split('/').next().unwrap_or("");
+        if !self.diagrams.iter().any(|d| d.known == name) {
+            let Some(m) = models.get(name) else { return };
+            self.show_model(m.clone());
+            self.diagrams.last_mut().unwrap().displays = displays;
+        }
+        if let Some(d) = self.diagrams.iter_mut().find(|d| d.known == name) {
+            d.go(&path);
+            d.raise = true;
+        }
+    }
+    fn show_model(&mut self, m: Model) {
+        self.next_id += 1;
+        self.diagrams.push(Diagram::new(m, self.next_id));
+    }
+    fn new_model(&mut self) {
+        let n = (0..).map(|i| if i == 0 { "untitled".to_string() } else { format!("untitled{i}") }).find(|n| !self.models.contains(n)).unwrap();
+        self.models.insert(n.clone());
+        self.show_model(Model::new(&n));
+        self.send_model(self.diagrams.len() - 1);
+    }
+    fn open_model_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().set_directory(&self.cwd).add_filter("Model", &["mdl"]).pick_file() {
+            self.open_doc(&p);
+        }
+    }
+    /// Bring a model's window to the front, opening one if it has none.
+    fn raise_model(&mut self, name: &str) {
+        if let Some(d) = self.diagrams.iter_mut().find(|d| d.known == name) {
+            d.raise = true;
+        } else if !self.busy {
+            self.busy = true;
+            self.engine.run(format!("open_system('{name}')"));
+        }
+    }
+    /// Open a built-in example as a new model, so saving asks where to put it.
+    fn example_model(&mut self, name: &str, text: &str) {
+        if self.models.contains(name) {
+            return self.raise_model(name);
+        }
+        match mdl::read(text) {
+            Ok((mut m, _)) => {
+                m.name = name.into();
+                self.models.insert(name.into());
+                self.show_model(m);
+                self.send_model(self.diagrams.len() - 1);
+            }
+            Err(e) => self.message = Some(e.msg),
+        }
+    }
+    fn send_model(&mut self, i: usize) {
+        self.stamp += 1;
+        let d = &mut self.diagrams[i];
+        d.sent = self.stamp;
+        self.engine.model(self.stamp, &d.known, Some(d.model.clone()));
+        d.known = d.model.name.clone();
+    }
+    /// Save a model; false when the user cancelled or writing failed.
+    fn save_model(&mut self, i: usize, ask_name: bool) -> bool {
+        let m = &self.diagrams[i].model;
+        let path = match (&m.path, ask_name) {
+            (Some(p), false) => p.clone(),
+            _ => match rfd::FileDialog::new().set_directory(&self.cwd).set_file_name(format!("{}.mdl", m.name)).add_filter("Model", &["mdl"]).save_file() {
+                Some(p) => p,
+                None => return false,
+            },
+        };
+        self.write_model(i, path)
+    }
+    fn write_model(&mut self, i: usize, path: PathBuf) -> bool {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let valid = name.starts_with(|c: char| c.is_alphabetic()) && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let m = &mut self.diagrams[i].model;
+        let r = if !valid {
+            Err(format!("'{name}' is not a valid model name. Use letters, digits and underscores."))
+        } else if name != m.name && self.models.contains(&name) {
+            Err(format!("Another model named '{name}' is open. Close it first."))
+        } else {
+            commands::save(m, Some(path)).map_err(|e| e.msg)
+        };
+        if let Err(e) = r {
+            self.diagrams[i].error = e;
+            return false;
+        }
+        self.models.remove(&m.name);
+        m.name = name.clone();
+        self.models.insert(name);
+        self.send_model(i);
+        self.list_files();
+        true
+    }
+    fn close_model(&mut self, i: usize) {
+        let d = self.diagrams.remove(i);
+        self.stamp += 1;
+        self.models.remove(&d.known);
+        self.engine.model(self.stamp, &d.known, None);
+    }
+    fn model_windows(&mut self, ctx: &egui::Context) {
+        let mut acts = vec![];
+        for d in &mut self.diagrams {
+            let id = egui::ViewportId::from_hash_of(("model", d.uid));
+            let b = egui::ViewportBuilder::default().with_title(d.title()).with_inner_size([1040.0, 700.0]).with_min_inner_size([480.0, 320.0]);
+            let busy = self.busy;
+            ctx.show_viewport_immediate(id, b, |ui, class| {
+                if class == egui::ViewportClass::EmbeddedWindow {
+                    ui.set_min_size(egui::vec2(1000.0, 640.0));
+                }
+                let uid = d.uid;
+                acts.extend(d.ui(ui, busy).into_iter().map(|a| (uid, a)));
+            });
+            if std::mem::take(&mut d.raise) {
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+            }
+        }
+        for (uid, a) in acts {
+            let Some(i) = self.diagrams.iter().position(|d| d.uid == uid) else { continue };
+            match a {
+                Act::Send => self.send_model(i),
+                Act::Run if !self.busy => {
+                    let d = &mut self.diagrams[i];
+                    d.error.clear();
+                    d.running = true;
+                    self.busy = true;
+                    self.simulating = Some(d.known.clone());
+                    self.engine.simulate(d.known.clone());
+                }
+                Act::Scope(p) => {
+                    let d = &mut self.diagrams[i];
+                    d.error.clear();
+                    self.busy = true;
+                    self.simulating = Some(d.known.clone());
+                    self.engine.scope(p);
+                }
+                Act::Run => {}
+                Act::Stop => self.stop(),
+                Act::New => self.new_model(),
+                Act::Open => self.open_model_dialog(),
+                Act::Save(ask) => {
+                    self.save_model(i, ask);
+                }
+                Act::Close(save) => {
+                    if !save || self.save_model(i, false) {
+                        self.close_model(i);
+                    }
+                }
+            }
+        }
     }
     fn figures(&mut self, ctx: &egui::Context) {
         let mut closed = vec![];
@@ -809,7 +1008,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.events(&ctx);
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.docs.iter().any(|d| d.dirty()) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.ask = Some(Ask::Quit);
         }
@@ -850,6 +1049,7 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().frame(paper).show(ui, |ui| self.editor_ui(ui));
         self.dialogs(&ctx);
+        self.model_windows(&ctx);
         self.figures(&ctx);
     }
 }

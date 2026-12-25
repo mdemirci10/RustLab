@@ -41,6 +41,11 @@ macro_rules! def {
 }
 pub(crate) use def;
 
+/// A value written as code that recreates it.
+pub fn text_of(v: &Value) -> R<String> {
+    strings::mat2str(v, 15)
+}
+
 pub fn table() -> Table {
     let mut t = Table::new();
     lang::register(&mut t);
@@ -53,6 +58,7 @@ pub fn table() -> Table {
     extra::register(&mut t);
     io::register(&mut t);
     graphics::register(&mut t);
+    crate::sim::commands::register(&mut t);
     t
 }
 

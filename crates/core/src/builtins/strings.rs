@@ -138,7 +138,7 @@ fn trim_block(rows: Vec<String>) -> Value {
     let r: Vec<String> = rows.iter().map(|r| r[k..].to_string()).collect();
     if r.len() == 1 { r[0].trim_end().into() } else { Value::char_matrix(&r) }
 }
-fn mat2str(v: &Value, p: usize) -> R<String> {
+pub fn mat2str(v: &Value, p: usize) -> R<String> {
     let t = num(v)?;
     let e = |i: usize| -> String {
         if t.class == Class::Logical {

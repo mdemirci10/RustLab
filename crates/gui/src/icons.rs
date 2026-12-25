@@ -42,6 +42,15 @@ pub enum Icon {
     Contour,
     Surf,
     Mesh,
+    Model,
+    Library,
+    Settings,
+    Scope,
+    Undo,
+    Redo,
+    Fit,
+    Arrange,
+    Subsystem,
 }
 
 const BLUE: Color32 = Color32::from_rgb(0x1f, 0x77, 0xc4);
@@ -302,6 +311,52 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, dark: bool) {
             }
             d.axes();
             d.path(&[(4.0, 18.5), (21.0, 4.5)], 1.8, BLUE);
+        }
+        Icon::Model | Icon::Arrange => {
+            d.path(&[(8.0, 7.0), (13.0, 7.0), (13.0, 7.0)], 1.4, d.line);
+            d.path(&[(18.5, 11.0), (18.5, 17.0), (12.0, 17.0)], 1.4, d.line);
+            d.frame(1.5, 3.0, 7.0, 8.0, d.paper, BLUE);
+            d.frame(15.0, 3.0, 7.0, 8.0, d.paper, BLUE);
+            d.fill(&[(12.5, 4.2), (15.5, 7.0), (12.5, 9.8)], d.line, d.line);
+            d.fill(&[(12.5, 12.5), (12.5, 21.5), (4.5, 17.0)], if icon == Icon::Model { YELLOW } else { d.paper }, BLUE);
+            if icon == Icon::Arrange {
+                d.path(&[(1.5, 1.0), (22.0, 1.0)], 1.2, ORANGE);
+                d.path(&[(1.5, 13.0), (22.0, 13.0)], 1.2, ORANGE);
+            }
+        }
+        Icon::Library => {
+            for (i, c) in [BLUE, ORANGE, GREEN, YELLOW].into_iter().enumerate() {
+                d.frame(3.0 + (i % 2) as f32 * 10.0, 3.0 + (i / 2) as f32 * 10.0, 8.0, 8.0, c, c);
+            }
+        }
+        Icon::Settings => {
+            for i in 0..8 {
+                let (s, c) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                d.path(&[(12.0 + 5.0 * c, 12.0 + 5.0 * s), (12.0 + 10.0 * c, 12.0 + 10.0 * s)], 3.4, d.line);
+            }
+            d.p.circle(d.at(12.0, 12.0), 5.4 * d.k, d.paper, d.stroke(3.0, d.line));
+        }
+        Icon::Scope => {
+            d.frame(2.0, 3.0, 20.0, 18.0, Color32::from_gray(0x20), d.line);
+            d.path(&[(4.0, 12.0), (6.5, 7.0), (9.0, 7.0), (12.0, 12.0), (15.0, 17.0), (17.5, 17.0), (20.0, 12.0)], 1.6, YELLOW);
+        }
+        Icon::Undo | Icon::Redo => {
+            let m = |x: f32| if icon == Icon::Undo { x } else { 24.0 - x };
+            d.path(&[(m(5.0), 9.0), (m(14.0), 9.0), (m(18.5), 11.0), (m(19.5), 15.0), (m(17.5), 18.5), (m(13.0), 20.0)], 2.2, BLUE);
+            d.fill(&[(m(9.5), 3.5), (m(9.5), 14.5), (m(2.5), 9.0)], BLUE, BLUE);
+        }
+        Icon::Fit => {
+            for (x, y) in [(3.0, 3.0), (21.0, 3.0), (3.0, 21.0), (21.0, 21.0)] {
+                let (a, b) = (x + (12.0f32 - x).signum() * 5.0, y + (12.0f32 - y).signum() * 5.0);
+                d.path(&[(a, y), (x, y), (x, b)], 1.8, BLUE);
+            }
+            d.frame(8.0, 9.0, 8.0, 6.0, d.paper, d.line);
+        }
+        Icon::Subsystem => {
+            d.frame(2.0, 4.0, 20.0, 16.0, d.paper, BLUE);
+            d.frame(5.0, 9.0, 5.0, 6.0, YELLOW, d.line);
+            d.frame(14.0, 9.0, 5.0, 6.0, YELLOW, d.line);
+            d.path(&[(10.0, 12.0), (14.0, 12.0)], 1.2, d.line);
         }
         Icon::Image => {
             let c = [0x352a87, 0x1484d4, 0x06a7c6, 0x1484d4, 0x38b99e, 0xd1bb59, 0x06a7c6, 0xd1bb59, 0xf9fb0eu32];

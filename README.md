@@ -9,7 +9,16 @@ numerics and plotting, and comes in two forms:
   file browser and figure windows
 - **`rustlab`**: the same language in a terminal, for scripts and one-liners
 
-## Getting started
+## Download
+
+[Releases](https://github.com/mdemirci10/RustLab/releases) has a ready-made program for
+Macs with Apple silicon (M1 or newer, macOS 11 or later). Unzip it and move `RustLab.app` to Applications.
+
+The program is not notarised by Apple, so macOS blocks it the first time. Try to open it
+once, then choose **Open Anyway** under System Settings > Privacy & Security. The zip also
+holds `rustlab`, the terminal version, and the examples.
+
+## Building from source
 
 You need a recent [Rust toolchain](https://rustup.rs) (1.95 or newer).
 
@@ -49,11 +58,42 @@ The second command saves every figure as `out/figure_N.svg`.
 
 `help` lists every function. The [examples](examples) folder has programs to try.
 
+### Block diagrams
+
+RustLab can build and simulate block diagrams in the style of Simulink. **Simulink** on
+the HOME tab, or the same picture at the top right of any tab, starts a new diagram, opens a
+saved one or shows an example. Opening an `.mdl` file, such as
+`examples/bouncing_ball.mdl`, from the file list works too.
+
+- **Editor**: drag blocks from the library or double-click the canvas and type a name;
+  pull lines from port to port, or from a line to branch it; double-click a block for its
+  settings; undo, copy and paste, subsystems, and automatic arrangement
+- **About 70 blocks**: sources, sinks, continuous and discrete systems, PID, maths, logic,
+  lookup tables, limits and friction, switches, Goto/From, MATLAB functions, and
+  subsystems that can be enabled or triggered
+- **Simulation**: variable-step (`ode45`, `ode23`, `ode23s`) and fixed-step (`ode1` to
+  `ode4`) solvers, several sample rates, zero-crossing detection and algebraic loops
+- **From programs**: `new_system`, `add_block`, `add_line`, `set_param`, `get_param`,
+  `find_system`, `sim`, `linmod`, `open_system`, `save_system` and others, with the
+  usual block and parameter names; see [models.m](examples/models.m)
+
+Its limits:
+
+- Models are read and written as text `.mdl` files. The newer `.slx` format is not
+  supported, and blocks RustLab does not know are skipped with a warning.
+- Signals are real vectors: no matrices, buses, complex values or integer types.
+- `ode15s`, `ode23t` and `ode23tb` run as `ode23s`. Files that ask for `ode5`, `ode8` or
+  `ode113` run with `ode4` or `ode45`, with a warning.
+- Scopes show the finished run, not a live picture. Lines are routed automatically and
+  cannot be bent by hand.
+- State machines (Stateflow), physical modelling (Simscape), code generation, masks,
+  libraries of your own, model references, S-functions and the add-on blocksets are missing.
+
 ## What does not work yet
 
 - `classdef` classes, nested functions and `arguments` blocks
 - `table`, `datetime`, `categorical` and sparse matrices
-- Simulink, toolboxes, symbolic math, MEX files, apps and `uicontrol` interfaces
+- Toolboxes, symbolic math, MEX files, apps and `uicontrol` interfaces
 - Reading and writing pictures (`imread`, `imwrite`), and version 7.3 MAT-files
 - Singular vectors and QR of complex matrices (complex singular values do work)
 
@@ -78,6 +118,8 @@ check anything important and report differences.
 Functions written in the MATLAB language itself are in
 `crates/core/src/builtins/lib.m`, which is the easiest place to add one.
 
+`scripts/package-macos.sh` builds the zip for a release.
+
 Run the tests with:
 
 ```bash
@@ -87,4 +129,4 @@ cargo test --workspace
 ## Licence
 
 MIT. RustLab is an independent project, not affiliated with or endorsed by
-The MathWorks, Inc. MATLAB is a registered trademark of The MathWorks, Inc.
+The MathWorks, Inc. MATLAB and Simulink are registered trademarks of The MathWorks, Inc.

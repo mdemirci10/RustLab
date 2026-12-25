@@ -10,6 +10,11 @@ pub enum Tab {
     Editor,
 }
 
+const MODELS_TIP: &str = "Simulink: build and simulate block diagrams";
+const EXAMPLES: [(&str, &str, &str); 2] = [
+    ("Bouncing ball", "bouncing_ball", include_str!("../../../examples/bouncing_ball.mdl")),
+    ("PID control", "pid_control", include_str!("../../../examples/pid_control.mdl")),
+];
 const BODY: f32 = 68.0;
 const PLOTS: [(Icon, &str, Need); 14] = [
     (Icon::Plot, "plot", Need::Any),
@@ -36,17 +41,17 @@ enum Need {
     Matrix,
 }
 
-struct Look {
-    strip: Color32,
-    strip_text: Color32,
-    ribbon: Color32,
-    text: Color32,
-    group: Color32,
-    line: Color32,
-    hover: Color32,
-    press: Color32,
+pub struct Look {
+    pub strip: Color32,
+    pub strip_text: Color32,
+    pub ribbon: Color32,
+    pub text: Color32,
+    pub group: Color32,
+    pub line: Color32,
+    pub hover: Color32,
+    pub press: Color32,
 }
-fn look(ui: &Ui) -> Look {
+pub fn look(ui: &Ui) -> Look {
     if ui.visuals().dark_mode {
         Look {
             strip: Color32::from_rgb(0x12, 0x26, 0x3a),
@@ -73,7 +78,7 @@ fn look(ui: &Ui) -> Look {
 }
 
 /// A flat button: the picture above its text when `big`, beside it otherwise.
-fn button(ui: &mut Ui, big: bool, icon: Icon, text: &str, menu: bool, on: bool, tip: &str) -> Response {
+pub fn button(ui: &mut Ui, big: bool, icon: Icon, text: &str, menu: bool, on: bool, tip: &str) -> Response {
     let l = look(ui);
     let font = FontId::proportional(12.0);
     let g = if text.is_empty() { None } else { Some(ui.painter().layout_no_wrap(text.replace('|', "\n"), font, l.text)) };
@@ -119,18 +124,18 @@ fn button(ui: &mut Ui, big: bool, icon: Icon, text: &str, menu: bool, on: bool, 
     }
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
-fn big(ui: &mut Ui, icon: Icon, text: &str, on: bool, tip: &str) -> bool {
+pub fn big(ui: &mut Ui, icon: Icon, text: &str, on: bool, tip: &str) -> bool {
     button(ui, true, icon, text, false, on, tip).clicked()
 }
-fn small(ui: &mut Ui, icon: Icon, text: &str, on: bool, tip: &str) -> bool {
+pub fn small(ui: &mut Ui, icon: Icon, text: &str, on: bool, tip: &str) -> bool {
     button(ui, false, icon, text, false, on, tip).clicked()
 }
-fn big_menu(ui: &mut Ui, icon: Icon, text: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
+pub fn big_menu(ui: &mut Ui, icon: Icon, text: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
     let r = button(ui, true, icon, text, true, true, tip);
     egui::Popup::menu(&r).show(add);
 }
 /// Up to three small buttons above one another.
-fn stack(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub fn stack(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.add_space(9.0);
@@ -138,7 +143,7 @@ fn stack(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 /// A captioned section with a line on its right.
-fn group(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
+pub fn group(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
     let l = look(ui);
     ui.add_space(5.0);
     let r = ui
@@ -208,6 +213,14 @@ impl App {
                             }
                         }
                     }
+                    // The strip is dark in both themes, so the picture needs its light lines.
+                    let r = ui
+                        .scope(|ui| {
+                            ui.visuals_mut().dark_mode = true;
+                            button(ui, false, Icon::Model, "", true, true, MODELS_TIP)
+                        })
+                        .inner;
+                    egui::Popup::menu(&r).show(|ui| self.model_menu(ui));
                 });
             });
         });
@@ -243,6 +256,9 @@ impl App {
                 self.open_dialog();
             }
             self.save_menu(ui);
+        });
+        group(ui, "SIMULATION", |ui| {
+            big_menu(ui, Icon::Model, "Simulink", MODELS_TIP, |ui| self.model_menu(ui));
         });
         group(ui, "VARIABLE", |ui| {
             if big(ui, Icon::Import, "Import|Data", idle, "Load variables from a MAT, CSV or text file") {
@@ -286,6 +302,32 @@ impl App {
                 self.help = true;
             }
         });
+    }
+
+    /// Ways into the block-diagram editor.
+    fn model_menu(&mut self, ui: &mut Ui) {
+        if ui.button("New model").clicked() {
+            self.new_model();
+        }
+        if ui.add_enabled(!self.busy, egui::Button::new("Open model…")).clicked() {
+            self.open_model_dialog();
+        }
+        if !self.models.is_empty() {
+            ui.separator();
+            ui.weak("Open models");
+            for n in self.models.clone() {
+                if ui.button(&n).clicked() {
+                    self.raise_model(&n);
+                }
+            }
+        }
+        ui.separator();
+        ui.weak("Examples");
+        for (title, name, text) in EXAMPLES {
+            if ui.button(title).clicked() {
+                self.example_model(name, text);
+            }
+        }
     }
 
     fn editor_tab(&mut self, ui: &mut Ui) {

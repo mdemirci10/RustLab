@@ -26,6 +26,8 @@ pub trait Host {
     /// Called when figures should be redrawn.
     fn figures(&mut self, _g: &Graphics) {}
     fn edit(&mut self, _path: &Path) {}
+    /// Called when block diagrams changed.
+    fn models(&mut self, _s: &crate::sim::Space) {}
 }
 
 /// Functions defined in one file (or at the prompt), visible to each other.
@@ -141,6 +143,7 @@ pub struct Interp {
     pub last_warning: (String, String),
     pub warnings_off: Vec<String>,
     pub quit: bool,
+    pub sim: crate::sim::Space,
     /// Output buffers of active `evalc` calls.
     pub capture: Vec<String>,
     depth: usize,
@@ -171,6 +174,7 @@ impl Interp {
             last_warning: Default::default(),
             warnings_off: vec![],
             quit: false,
+            sim: Default::default(),
             capture: vec![],
             depth: 0,
         };
@@ -262,6 +266,13 @@ impl Interp {
         let r = self.guard(|s| s.run_file(path));
         self.finish(r)
     }
+    /// Run `f` from the prompt level, cleaning up after errors as `run` does.
+    pub fn guarded(&mut self, f: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        self.interrupt.store(false, Ordering::Relaxed);
+        self.rescan();
+        let r = self.guard(f);
+        self.finish(r)
+    }
     /// Run `f`, turning a crash outside any built-in into an ordinary error.
     fn guard<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))).unwrap_or_else(|_| err_id("RustLab:internal", "Internal error while running the program."))
@@ -279,6 +290,11 @@ impl Interp {
         r
     }
     pub fn flush_figures(&mut self) {
+        if self.sim.dirty {
+            self.sim.dirty = false;
+            self.host.models(&self.sim);
+            self.sim.show = None;
+        }
         if self.gfx.dirty {
             self.gfx.dirty = false;
             self.host.figures(&self.gfx);
@@ -1157,6 +1173,18 @@ fn library() -> Rc<FileCtx> {
         ctx.funcs.borrow_mut().insert(f.def.name.clone(), f);
     }
     ctx
+}
+/// The first function defined in `src`, able to call the others there.
+pub fn function_from(src: &str) -> R<Value> {
+    let ctx = Rc::new(FileCtx::default());
+    let (funcs, _) = split_program(parse(src)?, &ctx);
+    for f in &funcs {
+        ctx.funcs.borrow_mut().insert(f.def.name.clone(), f.clone());
+    }
+    match funcs.first() {
+        Some(f) => Ok(Value::Func(Rc::new(FuncValue::Named(f.def.name.clone(), Some(f.clone()))))),
+        None => err("The text must define a function."),
+    }
 }
 fn split_program(p: Program, ctx: &Rc<FileCtx>) -> (Vec<Rc<UserFunc>>, Block) {
     let funcs = p.funcs.into_iter().map(|def| Rc::new(UserFunc { def, ctx: ctx.clone(), persistent: Default::default() })).collect();

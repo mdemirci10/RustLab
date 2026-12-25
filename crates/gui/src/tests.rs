@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 type H = Harness<'static, App>;
 fn start() -> H {
-    let mut h = Harness::builder().with_size([1280.0, 800.0]).with_theme(egui::Theme::Light).with_max_steps(20).wgpu().build_eframe(|cc| App::new(&cc.egui_ctx, vec![]));
+    let mut h = Harness::builder().with_size([1280.0, 800.0]).with_theme(egui::Theme::Light).with_max_steps(20).with_step_dt(1.0 / 60.0).wgpu().build_eframe(|cc| App::new(&cc.egui_ctx, vec![]));
     idle(&mut h);
     h
 }
@@ -224,4 +224,237 @@ fn panels() {
         assert!(!on(h.state()), "{label}");
     }
     shot(&mut h, "panels-hidden");
+}
+
+// ---- block diagrams ----
+
+/// A real mouse stays where it is after a click, unlike the harness's own.
+fn press(h: &mut H, pos: egui::Pos2, pressed: bool) {
+    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+}
+fn drag(h: &mut H, a: egui::Pos2, b: egui::Pos2) {
+    h.hover_at(a);
+    h.run_steps(1);
+    press(h, a, true);
+    h.run_steps(1);
+    for i in 1..=4 {
+        h.hover_at(a + (b - a) * i as f32 / 4.0);
+        h.run_steps(1);
+    }
+    press(h, b, false);
+    h.run_steps(2);
+}
+fn spot(h: &H, name: &str, port: Option<(bool, usize)>) -> egui::Pos2 {
+    h.state().diagrams[0].spot(name, port)
+}
+fn click_at(h: &mut H, p: egui::Pos2, times: usize) {
+    // Long enough that earlier clicks do not count towards a double click.
+    h.hover_at(p);
+    h.run_steps(30);
+    for _ in 0..times {
+        press(h, p, true);
+        press(h, p, false);
+    }
+    h.run_steps(3);
+}
+/// Type a command although a diagram has the focus; on screen these are separate windows.
+fn console(h: &mut H, s: &str) {
+    h.state_mut().focus_input = true;
+    enter(h, s);
+    idle(h);
+    h.run_steps(2);
+}
+const LOOP: &str = "new_system('servo'); add_block('built-in/Step','servo/Step'); add_block('built-in/Sum','servo/Sum','Inputs','|+-'); \
+    add_block('built-in/PIDController','servo/PID','P','6','I','4'); add_block('built-in/TransferFcn','servo/Plant','Denominator','[1 2 1]'); \
+    add_block('built-in/Scope','servo/Scope','NumInputPorts','2'); add_block('built-in/Display','servo/Display'); \
+    add_line('servo',{'Step/1','Sum/1','PID/1','Plant/1','Plant/1','PID/1','Plant/1'},{'Sum/1','PID/1','Plant/1','Sum/2','Scope/1','Scope/2','Display/1'}); open_system('servo');";
+
+#[test]
+fn model_run_and_scope() {
+    let mut h = start();
+    console(&mut h, LOOP);
+    assert_eq!(h.state().diagrams.len(), 1, "{}", text(&h));
+    h.run_steps(3);
+    click(&mut h, "Arrange");
+    shot(&mut h, "model");
+    assert_eq!(h.state().diagrams[0].model.root.lines.len(), 7);
+    // The button next to "Stop Time", not the script's.
+    let run = h.get_all_by_label("Run").last().unwrap();
+    run.click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    let v = h.state().diagrams[0].displays["servo/Display"][0];
+    assert!((v - 1.0).abs() < 0.05, "{v}");
+    assert!(h.state().vars.iter().any(|v| v.name == "out"));
+    let s = spot(&h, "Scope", None);
+    click_at(&mut h, s, 2);
+    idle(&mut h);
+    h.run_steps(2);
+    assert_eq!(h.state().figs.len(), 1, "{}", text(&h));
+    shot(&mut h, "model-scope");
+    // A bad setting is reported in the window and names the block.
+    console(&mut h, "close all; set_param('servo/Plant', 'Numerator', 'nosuch')");
+    h.get_all_by_label("Run").last().unwrap().click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.contains("servo/Plant"), "{}", h.state().diagrams[0].error);
+    shot(&mut h, "model-error");
+    h.ctx.set_theme(egui::Theme::Dark);
+    shot(&mut h, "model-dark");
+}
+
+#[test]
+fn model_editing() {
+    let mut h = start();
+    click(&mut h, "Simulink");
+    click(&mut h, "New model");
+    let root = |h: &H| h.state().diagrams[0].model.root.clone();
+    shot(&mut h, "model-empty");
+    // From the library by dragging, then by double click.
+    let from = h.get_all_by_label("Constant").next().unwrap().rect().center();
+    let to = h.get_all_by_label("Diagram").next().unwrap().rect().center();
+    drag(&mut h, from, to - egui::vec2(150.0, 0.0));
+    assert_eq!(root(&h).blocks.len(), 1);
+    // Quick insert by name.
+    click_at(&mut h, to, 2);
+    h.event(egui::Event::Text("gai".into()));
+    h.run_steps(2);
+    shot(&mut h, "model-quick");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(root(&h).find("Gain").is_some(), "{:?}", root(&h).blocks);
+    let from = h.get_all_by_label("Scope").next().unwrap().rect().center();
+    drag(&mut h, from, to + egui::vec2(150.0, 0.0));
+    // Port to port, then port to block, then a branch pulled from a line.
+    let (a, b) = (spot(&h, "Constant", Some((true, 0))), spot(&h, "Gain", Some((false, 0))));
+    drag(&mut h, a, b);
+    assert_eq!(root(&h).lines.len(), 1);
+    let (a, b) = (spot(&h, "Gain", Some((true, 0))), spot(&h, "Scope", None));
+    drag(&mut h, a, b);
+    assert_eq!(root(&h).lines.len(), 2);
+    let a = spot(&h, "Constant", None);
+    drag(&mut h, a, a - egui::vec2(20.0, 60.0));
+    assert_eq!(root(&h).lines.len(), 2);
+    // Parameters.
+    let g = spot(&h, "Gain", None);
+    click_at(&mut h, g, 2);
+    shot(&mut h, "model-form");
+    let f = h.get_all_by_label("Gain").filter(|n| n.accesskit_node().is_text_input()).last().unwrap();
+    f.focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Text("2.5".into()));
+    h.run_steps(2);
+    click(&mut h, "OK");
+    let gain = |h: &H| root(h).blocks[&root(h).find("Gain").unwrap()].get("Gain").to_string();
+    assert_eq!(gain(&h), "2.5");
+    // Undo and redo with the keyboard.
+    let empty = to + egui::vec2(0.0, 150.0);
+    click_at(&mut h, empty, 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert_eq!(gain(&h), "1");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    h.run_steps(2);
+    assert_eq!(gain(&h), "2.5");
+    // Copy and paste.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.event(egui::Event::Copy);
+    h.run_steps(1);
+    let t = h.output().platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None }).expect("copied");
+    h.event(egui::Event::Paste(t));
+    h.run_steps(2);
+    assert_eq!((root(&h).blocks.len(), root(&h).lines.len()), (6, 4));
+    shot(&mut h, "model-paste");
+    h.key_press(Key::Delete);
+    h.run_steps(2);
+    assert_eq!((root(&h).blocks.len(), root(&h).lines.len()), (3, 2));
+    // Group, enter, come back.
+    let g = spot(&h, "Gain", None);
+    click_at(&mut h, g, 1);
+    click(&mut h, "Create Subsystem");
+    assert_eq!((root(&h).blocks.len(), root(&h).lines.len()), (3, 2));
+    let s = spot(&h, "Subsystem", None);
+    click_at(&mut h, s, 2);
+    assert_eq!(h.state().diagrams[0].at.len(), 1);
+    shot(&mut h, "model-inside");
+    click(&mut h, "Go to the diagram around this one");
+    assert!(h.state().diagrams[0].at.is_empty());
+    // The interpreter sees the same model.
+    console(&mut h, "o = sim('untitled'); n = numel(find_system('untitled'))");
+    assert_eq!(h.state().vars.iter().find(|v| v.name == "n").unwrap().value, "7", "{}", text(&h));
+    // Save, change, and be asked before closing.
+    let dir = std::env::temp_dir().join(format!("rl_gui_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(h.state_mut().write_model(0, dir.join("saved.mdl")));
+    assert!(!h.state().diagrams[0].model.dirty);
+    console(&mut h, "set_param('saved/Constant', 'Value', '9'); m = get_param('saved', 'Name');");
+    assert_eq!(h.state().diagrams[0].model.name, "saved", "{}", text(&h));
+    assert!(h.state().unsaved());
+    h.state_mut().diagrams[0].close();
+    h.run_steps(2);
+    shot(&mut h, "model-close");
+    click(&mut h, "Save");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn every_block_draws() {
+    let mut h = start();
+    let mut s = String::from("new_system('all');");
+    for (i, b) in rustlab_core::sim::LIBRARY.iter().enumerate() {
+        let (x, y) = (40 + 95 * (i % 12), 40 + 75 * (i / 12));
+        let (w, t) = (b.size.0, b.size.1);
+        s += &format!("add_block('built-in/{0}', 'all/{1}', 'Position', [{x} {y} {2} {3}]);", b.kind, b.name, x as f64 + w, y as f64 + t);
+    }
+    console(&mut h, &(s + "open_system('all')"));
+    assert_eq!(h.state().diagrams[0].model.root.blocks.len(), rustlab_core::sim::LIBRARY.len(), "{}", text(&h));
+    click(&mut h, "Hide Library Browser");
+    click(&mut h, "Fit View");
+    shot(&mut h, "model-blocks");
+    click(&mut h, "Model Settings");
+    shot(&mut h, "model-settings");
+}
+
+#[test]
+fn example_models_open() {
+    let mut h = start();
+    for n in ["bouncing_ball", "pid_control"] {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../examples/{n}.mdl"));
+        h.state_mut().open_doc(&p);
+        idle(&mut h);
+        h.run_steps(3);
+        shot(&mut h, n);
+        let d = &h.state().diagrams;
+        assert_eq!((d.len(), d[0].model.name.as_str(), d[0].model.dirty), (1, n, false), "{}", text(&h));
+        h.state_mut().close_model(0);
+        h.run_steps(2);
+    }
+}
+
+#[test]
+fn models_from_the_toolstrip() {
+    let mut h = start();
+    click(&mut h, "Simulink");
+    shot(&mut h, "models-menu");
+    click(&mut h, "Bouncing ball");
+    let names = |h: &H| h.state().diagrams.iter().map(|d| (d.model.name.clone(), d.model.path.is_some())).collect::<Vec<_>>();
+    assert_eq!(names(&h), [("bouncing_ball".into(), false)]);
+    console(&mut h, "o = sim('bouncing_ball', 'StopTime', '1'); new_system('hidden');");
+    assert!(text(&h).contains("sim(") && h.state().lines.iter().all(|l| l.0 != Kind::Error), "{}", text(&h));
+    h.state_mut().close_model(0);
+    // The strip's own button works on every tab, and reaches models without a window.
+    h.state_mut().figs.clear();
+    h.run_steps(3);
+    click(&mut h, "EDITOR");
+    click(&mut h, "Simulink: build and simulate block diagrams");
+    shot(&mut h, "models-menu-editor");
+    click(&mut h, "hidden");
+    idle(&mut h);
+    assert_eq!(names(&h), [("hidden".into(), false)]);
+    h.state_mut().close_model(0);
+    h.run_steps(2);
+    assert!(h.state().models.is_empty());
 }
