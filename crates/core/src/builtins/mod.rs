@@ -17,8 +17,10 @@ mod math;
 pub mod mex;
 mod numeric;
 mod sets;
+mod special;
 mod strings;
 mod symbolic;
+mod toolbox;
 pub mod ui;
 
 pub use io::Files;
@@ -72,6 +74,8 @@ pub fn table() -> Table {
     symbolic::register(&mut t);
     mex::register(&mut t);
     ui::register(&mut t);
+    special::register(&mut t);
+    toolbox::register(&mut t);
     crate::sim::commands::register(&mut t);
     t
 }

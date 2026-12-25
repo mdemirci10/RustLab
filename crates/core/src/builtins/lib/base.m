@@ -159,62 +159,6 @@ function y = detrend(x, n)
     y = c - a * (a \ c);
     if isrow(x), y = y.'; end
 end
-function y = movsum(x, k)
-    y = movmean(x, k);
-    n = numel(x);
-    if isscalar(k), b = floor(k / 2); f = k - 1 - b; else, b = k(1); f = k(2); end
-    c = min((1:n) + f, n) - max((1:n) - b, 1) + 1;
-    y = y .* reshape(c, size(y));
-end
-function y = medfilt1(x, n)
-    if nargin < 2, n = 3; end
-    b = floor(n / 2); f = n - 1 - b;
-    p = [zeros(1, b), x(:).', zeros(1, f)];
-    y = x;
-    for k = 1:numel(x), y(k) = median(p(k:k+n-1)); end
-end
-function s = skewness(x)
-    if isvector(x), x = x(:); end
-    d = x - mean(x);
-    s = mean(d .^ 3) ./ mean(d .^ 2) .^ 1.5;
-end
-function s = kurtosis(x)
-    if isvector(x), x = x(:); end
-    d = x - mean(x);
-    s = mean(d .^ 4) ./ mean(d .^ 2) .^ 2;
-end
-function r = iqr(x), r = quantile(x, 0.75) - quantile(x, 0.25); end
-function y = nanmax(varargin), y = max(varargin{:}); end
-function y = nanmin(varargin), y = min(varargin{:}); end
-function y = nansum(x, varargin), x(isnan(x)) = 0; y = sum(x, varargin{:}); end
-function y = nanmean(x, varargin)
-    k = isnan(x);
-    x(k) = 0;
-    y = sum(x, varargin{:}) ./ sum(~k, varargin{:});
-end
-function p = normpdf(x, m, s)
-    if nargin < 2, m = 0; end
-    if nargin < 3, s = 1; end
-    p = exp(-0.5 * ((x - m) ./ s) .^ 2) ./ (s * sqrt(2 * pi));
-end
-function p = normcdf(x, m, s)
-    if nargin < 2, m = 0; end
-    if nargin < 3, s = 1; end
-    p = 0.5 * erfc(-(x - m) ./ (s * sqrt(2)));
-end
-function x = norminv(p, m, s)
-    if nargin < 2, m = 0; end
-    if nargin < 3, s = 1; end
-    x = m + s * sqrt(2) * erfinv(2 * p - 1);
-end
-function x = erfcinv(y), x = erfinv(1 - y); end
-function [p, l] = findpeaks(x)
-    v = x(:);
-    l = find(v(2:end-1) > v(1:end-2) & v(2:end-1) >= v(3:end)) + 1;
-    p = v(l);
-    if isrow(x), p = p.'; l = l.'; end
-end
-
 % --- signals ---
 function y = sinc(x)
     y = ones(size(x));
@@ -233,60 +177,12 @@ function y = sawtooth(t, w)
     y(k) = 2 * u(k) / w - 1;
     y(~k) = 1 - 2 * (u(~k) - w) / max(1 - w, eps);
 end
-function w = hamming(n), w = 0.54 - 0.46 * cos(2 * pi * (0:n-1)' / (n - 1)); end
-function w = hann(n), w = 0.5 - 0.5 * cos(2 * pi * (0:n-1)' / (n - 1)); end
-function w = hanning(n), w = 0.5 - 0.5 * cos(2 * pi * (1:n)' / (n + 1)); end
-function w = blackman(n)
-    t = 2 * pi * (0:n-1)' / (n - 1);
-    w = 0.42 - 0.5 * cos(t) + 0.08 * cos(2 * t);
-end
-function [c, lags] = xcorr(x, y)
-    if nargin < 2, y = x; end
-    n = max(numel(x), numel(y));
-    a = zeros(n, 1); b = a;
-    a(1:numel(x)) = x; b(1:numel(y)) = y;
-    c = conv(a, conj(flipud(b)));
-    lags = -(n - 1):(n - 1);
-    if isrow(x), c = c.'; end
-end
 function y = filter2(h, x, shape)
     if nargin < 3, shape = 'same'; end
     y = conv2(x, rot90(h, 2), shape);
 end
 
 % --- solvers ---
-function [x, f, flag] = fsolve(fun, x0, varargin)
-    % Newton's method with a numerical Jacobian and step halving.
-    x = x0;
-    f = fun(x);
-    flag = 0;
-    for it = 1:200
-        r = norm(f(:));
-        if r < 1e-10, flag = 1; break; end
-        n = numel(x);
-        J = zeros(numel(f), n);
-        for k = 1:n
-            h = sqrt(eps) * max(1, abs(x(k)));
-            y = x; y(k) = y(k) + h;
-            g = fun(y);
-            J(:, k) = (g(:) - f(:)) / h;
-        end
-        if rank(J) < min(size(J)), d = -pinv(J) * f(:); else, d = -J \ f(:); end
-        s = 1;
-        while true
-            y = x; y(:) = x(:) + s * d;
-            g = fun(y);
-            if norm(g(:)) < r || s < 1e-8, break; end
-            s = s / 2;
-        end
-        done = norm(s * d) <= 1e-12 * max(1, norm(x(:)));
-        x = y; f = g;
-        if done, flag = double(norm(f(:)) < 1e-6); break; end
-    end
-    if flag == 0, warning('MATLAB:fsolve:noConvergence', 'fsolve did not converge.'); end
-end
-function varargout = fminunc(varargin), [varargout{1:max(nargout, 1)}] = fminsearch(varargin{:}); end
-function varargout = ode23(varargin), [varargout{1:max(nargout, 1)}] = ode45(varargin{:}); end
 function v = triplequad(f, a, b, c, d, e, g)
     v = integral(@(z) arrayfun(@(w) integral2(@(x, y) f(x, y, w), a, b, c, d), z), e, g);
 end

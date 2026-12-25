@@ -360,6 +360,16 @@ const LIB: &[(&str, &str)] = &[
     ("matlab.graphics.Graphics", include_str!("builtins/classes/Graphics.m")),
     ("matlab.apps.AppBase", include_str!("builtins/classes/AppBase.m")),
     ("timer", include_str!("builtins/classes/timer.m")),
+    ("lti", include_str!("builtins/classes/lti.m")),
+    ("tf", include_str!("builtins/classes/tf.m")),
+    ("zpk", include_str!("builtins/classes/zpk.m")),
+    ("ss", include_str!("builtins/classes/ss.m")),
+    ("pid", include_str!("builtins/classes/pid.m")),
+    ("ProbDist", include_str!("builtins/classes/ProbDist.m")),
+    ("fittype", include_str!("builtins/classes/fittype.m")),
+    ("cfit", include_str!("builtins/classes/cfit.m")),
+    ("strel", include_str!("builtins/classes/strel.m")),
+    ("LinearModel", include_str!("builtins/classes/LinearModel.m")),
 ];
 
 /// Names of the classes provided by the program.

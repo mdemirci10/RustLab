@@ -76,6 +76,23 @@ fn message(a: &[Value]) -> R<(String, String)> {
     Ok((String::new(), sprintf(&unescape(&f), &flatten_args(&a[1..])?)))
 }
 
+/// Declared number of inputs or outputs of a function, negative when the last one is variable.
+fn arity(it: &mut Interp, f: &Value, inputs: bool) -> R<Option<Value>> {
+    let count = |p: &[Rc<str>], v: &str| if p.last().is_some_and(|x| &**x == v) { -(p.len() as f64) } else { p.len() as f64 };
+    let (name, u) = match f {
+        Value::Func(h) => match &**h {
+            FuncValue::Anon { params, .. } => return Ok(Some(if inputs { count(params, "varargin") } else { 1.0 }.into())),
+            FuncValue::Named(n, u) => (n.to_string(), u.clone()),
+        },
+        v => (v.str()?, None),
+    };
+    let u = if u.is_some() { u } else { it.declared(&name)? };
+    match u {
+        Some(u) => Ok(Some(if inputs { count(&u.def.params, "varargin") } else { count(&u.def.outs, "varargout") }.into())),
+        None => err(format!("The number of arguments of '{name}' is not known.")),
+    }
+}
+
 pub fn register(t: &mut Table) {
     def!(t, "error", 1, 999, |it, a, n| {
         if let Value::Struct(_) = &a[0] {
@@ -88,18 +105,35 @@ pub fn register(t: &mut Table) {
         Err(MError::new(&id, m))
     });
     def!(t, "warning", 0, 999, |it, a, n| {
-        if a.is_empty() {
-            return Ok(vec![]);
-        }
-        if let Some(s) = a[0].str_opt() {
-            if matches!(s.as_str(), "on" | "off") {
-                let id = a.get(1).and_then(|v| v.str_opt()).unwrap_or("all".into());
-                if s == "off" {
-                    it.warnings_off.push(id);
-                } else {
-                    it.warnings_off.retain(|x| *x != id && id != "all");
+        // The state as a structure array that warning takes back: first the general one, then the exceptions.
+        let state = |it: &Interp| {
+            let row = |id: &str, on: bool| vec![Value::from(id), Value::from(if on { "on" } else { "off" })];
+            let mut v = vec![row("all", !it.warnings_off.iter().any(|x| x == "all"))];
+            v.extend(it.warnings_off.iter().filter(|x| *x != "all").map(|x| row(x, false)));
+            Value::from(StructArr { keys: vec!["identifier".into(), "state".into()], elems: Arr::col(v), cls: None })
+        };
+        let set = |it: &mut Interp, id: String, off: bool| {
+            it.warnings_off.retain(|x| *x != id && id != "all");
+            if off {
+                it.warnings_off.push(id);
+            }
+        };
+        match a.first() {
+            None => return Ok(vec![state(it)]),
+            Some(Value::Struct(s)) => {
+                let (Some(i), Some(w)) = (s.key("identifier"), s.key("state")) else { return err("The warning state must have the fields 'identifier' and 'state'.") };
+                let old = state(it);
+                for e in &s.elems.data {
+                    set(it, e[i].str()?, e[w].str()? == "off");
                 }
-                return Ok(vec![]);
+                return Ok(if n > 0 { vec![old] } else { vec![] });
+            }
+            Some(v) => {
+                if let Some(s) = v.str_opt().filter(|s| s == "on" || s == "off") {
+                    let old = state(it);
+                    set(it, a.get(1).and_then(|v| v.str_opt()).unwrap_or("all".into()), s == "off");
+                    return Ok(if n > 0 { vec![old] } else { vec![] });
+                }
             }
         }
         let (id, m) = message(&a)?;
@@ -135,11 +169,11 @@ pub fn register(t: &mut Table) {
         let (id, m) = message(&a[1..])?;
         Err(MError::new(&id, m))
     });
-    def!(t, "nargin", 0, 1, |it, a, n| match nargin(it) {
+    def!(t, "nargin", 0, 1, |it, a, n| match if let Some(f) = a.first() { arity(it, f, true)? } else { nargin(it) } {
         Some(v) => Ok(vec![v]),
         None => err("You can only call nargin/nargout from within a MATLAB function."),
     });
-    def!(t, "nargout", 0, 1, |it, a, n| match nargout(it) {
+    def!(t, "nargout", 0, 1, |it, a, n| match if let Some(f) = a.first() { arity(it, f, false)? } else { nargout(it) } {
         Some(v) => Ok(vec![v]),
         None => err("You can only call nargin/nargout from within a MATLAB function."),
     });

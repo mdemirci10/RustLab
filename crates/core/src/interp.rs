@@ -274,7 +274,7 @@ impl Interp {
         }
     }
     pub fn builtin_names(&self) -> Vec<&'static str> {
-        let mut v: Vec<_> = self.builtins.keys().copied().collect();
+        let mut v: Vec<_> = self.builtins.keys().copied().filter(|n| !n.ends_with('_')).collect();
         v.extend(self.lib.names());
         v.extend(crate::classes::lib_names().filter(|n| !n.contains('.')));
         v.retain(|n| !n.ends_with('_'));
@@ -497,6 +497,18 @@ impl Interp {
             }
         }
         self.base_ctx.funcs.borrow().get(n).cloned()
+    }
+    /// The definition of a function written in the language: the user's, else the library's.
+    pub(crate) fn declared(&mut self, n: &str) -> R<Option<Rc<UserFunc>>> {
+        if let Some(f) = self.user_func(n) {
+            return Ok(Some(f));
+        }
+        if let Some(p) = self.dir_cache.get(n).cloned() {
+            if let FileKind::Func(f) = &*self.load(&p)? {
+                return Ok(Some(f.clone()));
+            }
+        }
+        Ok(self.lib.get(n))
     }
     /// Is `n` something that can be called?
     pub fn callable(&mut self, n: &str) -> bool {

@@ -1,5 +1,5 @@
 //! Linear algebra front ends, polynomials, interpolation, FFT, quadrature, ODEs, optimisation.
-use super::array::{mean, variance};
+use super::array::mean;
 use super::*;
 use crate::linalg as la;
 use crate::ops::{cmul, transpose_t, C};
@@ -505,8 +505,9 @@ fn ode_warn(t: f64) {
     la::WARN.with(|w| *w.borrow_mut() = Some(format!("Failure at t={}. Unable to meet integration tolerances without reducing the step size below the smallest value allowed at time t.", crate::format::g(t, 7))));
 }
 
-fn fzero(it: &mut Interp, f: &Value, x0: &[f64], tol: f64) -> R<(f64, f64)> {
-    let mut g = |x: f64| -> R<f64> { it.call1(f, vec![x.into()])?.scalar() };
+fn fzero(it: &mut Interp, f: &Value, x0: &[f64], tol: f64) -> R<(f64, f64, usize)> {
+    let count = std::cell::Cell::new(0);
+    let mut g = |x: f64| -> R<f64> { count.set(count.get() + 1); it.call1(f, vec![x.into()])?.scalar() };
     let (mut a, mut b, mut fa, mut fb);
     if x0.len() == 2 {
         (a, b) = (x0[0], x0[1]);
@@ -518,7 +519,7 @@ fn fzero(it: &mut Interp, f: &Value, x0: &[f64], tol: f64) -> R<(f64, f64)> {
         a = x0[0];
         fa = g(a)?;
         if fa == 0.0 {
-            return Ok((a, fa));
+            return Ok((a, fa, 1));
         }
         (b, fb) = (a, fa);
         let mut d = if a != 0.0 { a / 50.0 } else { 0.02 };
@@ -532,7 +533,7 @@ fn fzero(it: &mut Interp, f: &Value, x0: &[f64], tol: f64) -> R<(f64, f64)> {
             b = x0[0] + d;
             fb = g(b)?;
             if !d.is_finite() || !fa.is_finite() || !fb.is_finite() {
-                return Ok((f64::NAN, f64::NAN));
+                return Ok((f64::NAN, f64::NAN, count.get()));
             }
         }
     }
@@ -579,10 +580,10 @@ fn fzero(it: &mut Interp, f: &Value, x0: &[f64], tol: f64) -> R<(f64, f64)> {
         b += if d.abs() > tl { d } else if b > c { -tl } else { tl };
         fb = g(b)?;
     }
-    Ok((b, fb))
+    Ok((b, fb, count.get()))
 }
 /// Nelder-Mead simplex search with fminsearch's coefficients and stopping rule.
-fn fminsearch(it: &mut Interp, f: &Value, x0: &Tensor, opts: Option<&Value>) -> R<(Vec<f64>, f64, bool)> {
+fn fminsearch(it: &mut Interp, f: &Value, x0: &Tensor, opts: Option<&Value>) -> R<(Vec<f64>, f64, bool, usize, usize)> {
     let n = x0.re.len();
     let d = x0.dims.clone();
     let mut g = |x: &[f64]| -> R<f64> { it.call1(f, vec![Tensor::new(d.clone(), x.to_vec()).into()])?.scalar() };
@@ -602,7 +603,7 @@ fn fminsearch(it: &mut Interp, f: &Value, x0: &Tensor, opts: Option<&Value>) -> 
         let df = s[1..].iter().map(|v| (v.1 - s[0].1).abs()).fold(0.0, f64::max);
         let dx = s[1..].iter().flat_map(|v| v.0.iter().zip(&s[0].0).map(|(a, b)| (a - b).abs())).fold(0.0, f64::max);
         if df <= tf.max(10.0 * f64::EPSILON * s[0].1.abs()) && dx <= tx.max(10.0 * f64::EPSILON * s[0].0.iter().fold(0.0f64, |m, x| m.max(*x))) {
-            return Ok((s[0].0.clone(), s[0].1, true));
+            return Ok((s[0].0.clone(), s[0].1, true, iters, evals));
         }
         let xb: Vec<f64> = (0..n).map(|i| s[..n].iter().map(|v| v.0[i]).sum::<f64>() / n as f64).collect();
         let at = |c: f64| -> Vec<f64> { (0..n).map(|i| (1.0 + c) * xb[i] - c * s[n].0[i]).collect() };
@@ -635,9 +636,18 @@ fn fminsearch(it: &mut Interp, f: &Value, x0: &Tensor, opts: Option<&Value>) -> 
         s.sort_by(|a, b| a.1.total_cmp(&b.1));
         iters += 1;
     }
-    Ok((s[0].0.clone(), s[0].1, false))
+    Ok((s[0].0.clone(), s[0].1, false, iters, evals))
 }
 
+fn fft2(a: &[Value], inverse: bool) -> R<Vec<Value>> {
+    let size = |k: usize| a.get(k).map(|v| v.index_size()).transpose();
+    if a.len() == 2 {
+        return err("Give both the number of rows and the number of columns.");
+    }
+    let (r, c) = (size(1)?, size(2)?);
+    check_size(&[r.unwrap_or(1), c.unwrap_or(1)])?;
+    one(fft_dim(&fft_dim(num(&a[0])?, r, Some(0), inverse), c, Some(1), inverse))
+}
 pub fn register(t: &mut Table) {
     def!(t, "det", 1, 1, |it, a, n| {
         let d = la::det(num(&a[0])?)?;
@@ -876,20 +886,19 @@ pub fn register(t: &mut Table) {
         d.push(a.get(1).map_or(Ok(0.0), |v| v.scalar())?);
         one(Tensor::row(d))
     });
-    def!(t, "conv", 2, 3, |it, a, n| {
-        let (x, y) = (num(&a[0])?, num(&a[1])?);
-        let mut r = conv(&x.re, &y.re);
-        match a.get(2).and_then(|v| v.str_opt()).as_deref() {
-            Some("same") => {
-                let s = y.re.len() / 2;
-                r = r[s..s + x.re.len()].to_vec();
-            }
-            Some("valid") => r = if x.re.len() >= y.re.len() { r[y.re.len() - 1..x.re.len()].to_vec() } else { vec![] },
-            _ => {}
+    def!(t, "conv2", 2, 4, |it, a, n| {
+        // conv2(u, v, A): columns with u, then rows with v
+        if a.len() > 2 && !a[2].is_text() {
+            let kernel = |v: &Value, row: bool| -> R<Value> { let t = num(v)?; Ok(if row { Tensor::row(t.re.clone()) } else { Tensor::col(t.re.clone()) }.into()) };
+            let mut rest = a.split_off(2);
+            let (u, v) = (kernel(&a[0], false)?, kernel(&a[1], true)?);
+            let shape = rest.split_off(1);
+            let first = it.call("conv2", [vec![rest.remove(0), u], shape.clone()].concat(), 1)?.remove(0);
+            return it.call("conv2", [vec![first, v], shape].concat(), 1);
         }
-        one(if x.dims[1] == 1 && x.re.len() > 1 || x.re.len() == 1 && y.dims[1] == 1 { Tensor::col(r) } else { Tensor::row(r) })
-    });
-    def!(t, "conv2", 2, 3, |it, a, n| {
+        if a.len() > 3 {
+            return err("Too many input arguments.");
+        }
         let (x, y) = (num(&a[0])?, num(&a[1])?);
         let (m, c, p, q) = (x.rows(), x.cols(), y.rows(), y.cols());
         if x.re.is_empty() || y.re.is_empty() {
@@ -931,32 +940,14 @@ pub fn register(t: &mut Table) {
         }
         Ok(vec![Tensor::row(q).into(), Tensor::row(r).into()])
     });
-    def!(t, "filter", 3, 3, |it, a, n| {
-        let (b, c) = (num(&a[0])?.re.clone(), num(&a[1])?.re.clone());
-        if c.first().map_or(true, |x| *x == 0.0) {
-            return err("First denominator filter coefficient must be non-zero.");
-        }
-        let l = b.len().max(c.len());
-        let g = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0) / c[0];
-        one(along(num(&a[2])?, None, |x| {
-            let mut z = vec![0.0; l];
-            x.iter().map(|x| {
-                let y = g(&b, 0) * x + z[0];
-                for i in 1..l {
-                    z[i - 1] = g(&b, i) * x + z.get(i).copied().unwrap_or(0.0) - g(&c, i) * y;
-                }
-                y
-            }).collect()
-        }))
-    });
     fn dofft(a: &[Value], inv: bool) -> R<Vec<Value>> {
         let n = a.get(1).filter(|v| !v.is_empty()).map(|v| v.index_size()).transpose()?;
         one(fft_dim(num(&a[0])?, n, dim_arg(a, 2)?, inv))
     }
     def!(t, "fft", 1, 3, |it, a, n| dofft(&a, false));
     def!(t, "ifft", 1, 3, |it, a, n| dofft(&a, true));
-    def!(t, "fft2", 1, 1, |it, a, n| one(fft_dim(&fft_dim(num(&a[0])?, None, Some(0), false), None, Some(1), false)));
-    def!(t, "ifft2", 1, 1, |it, a, n| one(fft_dim(&fft_dim(num(&a[0])?, None, Some(0), true), None, Some(1), true)));
+    def!(t, "fft2", 1, 3, |it, a, n| fft2(&a, false));
+    def!(t, "ifft2", 1, 3, |it, a, n| fft2(&a, true));
     fn shift(it: &mut Interp, a: Vec<Value>, up: bool) -> R<Vec<Value>> {
         let mut v = a[0].clone();
         for (k, d) in a[0].dims().iter().enumerate() {
@@ -1057,7 +1048,7 @@ pub fn register(t: &mut Table) {
         Ok(Tensor::new(vec![c, c], (0..c).flat_map(|j| (0..c).map(move |i| (i, j))).map(|(i, j)| cols[i].iter().zip(&cols[j]).map(|(x, y)| x * y).sum::<f64>() / d).collect()))
     }
     def!(t, "cov", 1, 2, |it, a, n| one(covm(&a)?));
-    def!(t, "corrcoef" | "corr", 1, 2, |it, a, n| {
+    def!(t, "corrcoef_", 1, 2, |it, a, n| {
         let c = covm(&a)?;
         let k = c.dims[0];
         let mut r = c.clone();
@@ -1088,12 +1079,6 @@ pub fn register(t: &mut Table) {
     }
     def!(t, "quantile", 2, 3, |it, a, n| quant(&a, 1.0));
     def!(t, "prctile", 2, 3, |it, a, n| quant(&a, 100.0));
-    def!(t, "zscore" | "normalize", 1, 1, |it, a, n| one(along(num(&a[0])?, None, |v| { let (m, s) = (mean(v), variance(v, 0.0).sqrt()); v.iter().map(|x| if s == 0.0 { 0.0 } else { (x - m) / s }).collect() })));
-    def!(t, "movmean", 2, 2, |it, a, n| {
-        let k = a[1].index_size()?;
-        let (b, f) = (k / 2, (k.max(1) - 1) / 2);
-        one(along(num(&a[0])?, None, |v| (0..v.len()).map(|i| mean(&v[i.saturating_sub(b)..(i + f + 1).min(v.len())])).collect()))
-    });
     def!(t, "interp1", 2, 5, |it, a, n| {
         let mut ex = false;
         let mut val = None;
@@ -1128,13 +1113,13 @@ pub fn register(t: &mut Table) {
         }
         one(Tensor::new(q.dims.clone(), interp1(&num(&a[0])?.re, &y.re, &q.re, &m, val, ex)?))
     });
-    def!(t, "spline", 3, 3, |it, a, n| {
-        let q = num(&a[2])?;
-        one(Tensor::new(q.dims.clone(), interp1(&num(&a[0])?.re, &num(&a[1])?.re, &q.re, "spline", None, true)?))
-    });
-    def!(t, "pchip", 3, 3, |it, a, n| {
-        let q = num(&a[2])?;
-        one(Tensor::new(q.dims.clone(), interp1(&num(&a[0])?.re, &num(&a[1])?.re, &q.re, "pchip", None, true)?))
+    // Slopes of the interpolating cubic at its points; the library builds spline and pchip on it.
+    def!(t, "slopes_", 3, 3, |it, a, n| {
+        let (x, y) = (num(&a[0])?, num(&a[1])?);
+        if x.re.len() != y.re.len() || x.re.len() < 2 || !x.re.windows(2).all(|w| w[0] < w[1]) {
+            return err("The data sites must be distinct and increasing, one for each value.");
+        }
+        one(Tensor::new(x.dims.clone(), slopes(&x.re, &y.re, a[2].str()? == "pchip")?))
     });
     def!(t, "interp2", 5, 6, |it, a, n| {
         if a.len() == 6 && a[5].str()? != "linear" {
@@ -1179,7 +1164,7 @@ pub fn register(t: &mut Table) {
         };
         one(quadgk(&mut g, a[1].scalar()?, a[2].scalar()?, abs, rel)?)
     });
-    def!(t, "integral2" | "dblquad", 5, 5, |it, a, n| {
+    def!(t, "integral2" | "dblquad" | "quad2d", 5, 99, |it, a, n| {
         let f = a[0].clone();
         let (yl, yh) = (a[3].clone(), a[4].clone());
         let mut outer = |xs: Vec<f64>| -> R<Vec<f64>> {
@@ -1195,7 +1180,7 @@ pub fn register(t: &mut Table) {
         };
         one(quadgk(&mut outer, a[1].scalar()?, a[2].scalar()?, 1e-10, 1e-6)?)
     });
-    def!(t, "ode45", 3, 4, |it, a, n| {
+    def!(t, "ode45_", 3, 4, |it, a, n| {
         let span = num(&a[1])?.re.clone();
         if span.len() < 2 || span[0] == span[span.len() - 1] {
             return err("The last entry in tspan must be different from the first entry.");
@@ -1207,14 +1192,6 @@ pub fn register(t: &mut Table) {
         let (m, k) = (ts.len(), y0.len());
         let y = Tensor::new(vec![m, k], (0..k).flat_map(|j| ys.iter().map(move |r| r[j])).collect());
         let t = Tensor::col(ts);
-        if n == 1 {
-            let s = StructArr::from_pairs(vec![("solver", "ode45".into()), ("x", transpose_t(&t, false).into()), ("y", transpose_t(&y, false).into())]);
-            return one(s);
-        }
-        if n == 0 {
-            it.call("plot", vec![t.into(), y.into()], 0)?;
-            return Ok(vec![]);
-        }
         Ok(vec![t.into(), y.into()])
     });
     def!(t, "odeset" | "optimset" | "optimoptions", 0, 99, |it, a, n| {
@@ -1234,23 +1211,24 @@ pub fn register(t: &mut Table) {
         }
         one(s)
     });
-    def!(t, "fzero", 2, 3, |it, a, n| {
+    def!(t, "fzero_", 2, 3, |it, a, n| {
         if !(1..=2).contains(&a[1].numel()) {
             return err("Second argument must be of length 1 or 2.");
         }
-        let (x, f) = fzero(it, &a[0], &num(&a[1])?.re, opt_num(a.get(2), "TolX", f64::EPSILON))?;
-        Ok(vec![x.into(), f.into(), if x.is_nan() { -3.0 } else { 1.0 }.into()])
+        let (x, f, k) = fzero(it, &a[0], &num(&a[1])?.re, opt_num(a.get(2), "TolX", f64::EPSILON))?;
+        Ok(vec![x.into(), f.into(), if x.is_nan() { -3.0 } else { 1.0 }.into(), (k as f64).into()])
     });
-    def!(t, "fminsearch", 2, 3, |it, a, n| {
+    def!(t, "fminsearch_", 2, 3, |it, a, n| {
         let x0 = num(&a[1])?;
-        let (x, f, ok) = fminsearch(it, &a[0], x0, a.get(2))?;
-        Ok(vec![Tensor::new(x0.dims.clone(), x).into(), f.into(), (ok as u8 as f64).into()])
+        let (x, f, ok, i, k) = fminsearch(it, &a[0], x0, a.get(2))?;
+        Ok(vec![Tensor::new(x0.dims.clone(), x).into(), f.into(), (ok as u8 as f64).into(), (i as f64).into(), (k as f64).into()])
     });
-    def!(t, "fminbnd", 3, 4, |it, a, n| {
+    def!(t, "fminbnd_", 3, 4, |it, a, n| {
         let (mut l, mut h) = (a[1].scalar()?, a[2].scalar()?);
         let tol = opt_num(a.get(3), "TolX", 1e-4).min(1e-8);
         let g = (3.0 - 5f64.sqrt()) / 2.0;
-        let mut f = |x: f64| it.call1(&a[0], vec![x.into()])?.scalar();
+        let mut k = 0;
+        let mut f = |x: f64| { k += 1; it.call1(&a[0], vec![x.into()])?.scalar() };
         let (mut x1, mut x2) = (l + g * (h - l), h - g * (h - l));
         let (mut f1, mut f2) = (f(x1)?, f(x2)?);
         while h - l > tol {
@@ -1268,6 +1246,6 @@ pub fn register(t: &mut Table) {
         }
         let x = (l + h) / 2.0;
         let v = f(x)?;
-        Ok(vec![x.into(), v.into(), 1.0.into()])
+        Ok(vec![x.into(), v.into(), 1.0.into(), (k as f64).into()])
     });
 }

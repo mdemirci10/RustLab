@@ -87,7 +87,23 @@ pub fn register(t: &mut Table) {
         let k = d.iter().product();
         one(Arr::new(d, vec![Value::empty(); k]))
     });
-    def!(t, "num2cell", 1, 1, |it, a, n| one(Arr::new(a[0].dims(), (0..a[0].numel()).map(|i| elem(&a[0], i)).collect())));
+    def!(t, "num2cell", 1, 2, |it, a, n| {
+        let Some(keep) = a.get(1) else { return one(Arr::new(a[0].dims(), (0..a[0].numel()).map(|i| elem(&a[0], i)).collect())) };
+        // Cells holding whole rows, columns or pages
+        let keep: Vec<f64> = num(keep)?.re.clone();
+        let mut dims = a[0].dims();
+        (0..dims.len()).filter(|d| keep.contains(&(*d as f64 + 1.0))).for_each(|d| dims[d] = 1);
+        let cells = (0..dims.iter().product::<usize>()).map(|mut i| {
+            let at: Vec<Value> = dims.iter().enumerate().map(|(d, &k)| {
+                if keep.contains(&(d as f64 + 1.0)) { return Value::from(":"); }
+                let j = i % k;
+                i /= k;
+                (j as f64 + 1.0).into()
+            }).collect();
+            index::index(&a[0], &at)
+        }).collect::<R<Vec<_>>>()?;
+        one(Arr::new(dims, cells))
+    });
     def!(t, "cell2mat", 1, 1, |it, a, n| {
         let c = want_cell(&a[0])?;
         if c.data.is_empty() {
