@@ -17,9 +17,12 @@ the terminal version and the examples.
 - **Mac with Apple silicon** (M1 or newer, macOS 11 or later): unzip and move `RustLab.app` to
   Applications. The program is not notarised by Apple, so macOS blocks it the first time. Try
   to open it once, then choose **Open Anyway** under System Settings > Privacy & Security.
-- **Pardus** (23 or 25, 64-bit): open the `.deb` file with the package installer, or run
-  `sudo apt install ./rustlab_*_amd64.deb`. RustLab then appears in the applications menu, the
-  terminal version is `rustlab`, and the examples are in `/usr/share/doc/rustlab/examples`.
+- **Pardus** (23 or 25, 64-bit): open the file ending in `_pardus_amd64.deb` with the package
+  installer, or run `sudo apt install ./rustlab_*_pardus_amd64.deb`. RustLab then appears in the
+  applications menu, the terminal version is `rustlab`, and the examples are in
+  `/usr/share/doc/rustlab/examples`.
+- **Ubuntu** (22.04 or later, 64-bit): the same with the file ending in `_ubuntu_amd64.deb`:
+  `sudo apt install ./rustlab_*_ubuntu_amd64.deb`.
 - **Windows** (64-bit, Windows 10 or later): unzip the whole folder and open `RustLab.exe`. The
   program is not signed, so SmartScreen may stop it the first time: choose **More info**,
   then **Run anyway**. The terminal version is `rustlab-cli.exe`.
@@ -53,14 +56,23 @@ The second command saves every figure as `out/figure_N.svg`.
 
 - **Language**: scripts, functions and function files, anonymous functions and handles,
   `if`/`for`/`while`/`switch`/`try`, `varargin`/`varargout`, `nargin`/`nargout`,
-  `global` and `persistent`, command syntax, implicit expansion, `eval`
+  `global` and `persistent`, command syntax, implicit expansion, `eval`, nested functions,
+  `arguments` blocks, packages, and `classdef` classes with inheritance, handle classes,
+  events, enumerations and operator overloading
 - **Types**: double, single, all integer classes, logical, char, string, complex, N-D arrays,
-  cell arrays, struct arrays, function handles, `containers.Map`
+  cell arrays, struct arrays, function handles, `containers.Map`, `table` and `timetable`,
+  `datetime`, `duration` and `calendarDuration`, `categorical`, sparse matrices
 - **About 700 functions**: linear algebra, statistics, polynomials, interpolation, FFT and
   filtering, integration, root finding, optimisation, ODEs, text and regular expressions, JSON
-- **Files**: text files, CSV, and MAT-files up to version 7
+- **Files**: text files, CSV, MAT-files of versions 5 to 7.3, HDF5, and pictures (PNG, JPEG,
+  GIF, BMP, TIFF)
 - **Plots**: lines, scatter, bars, histograms, areas, pies, error bars, contours, surfaces,
   meshes, images, quiver, polar, log axes, subplots, legends, colour maps; saved as PNG or SVG
+- **Windows of your own**: `uicontrol`, `uifigure` and its components, menus, tabs, grid
+  layouts, dialogs, timers, and apps written as `matlab.apps.AppBase` classes; see
+  [interface.m](examples/interface.m)
+- **Functions in C and C++**: `mex` compiles them with the compiler of your computer; see
+  [mex_function.m](examples/mex_function.m)
 
 `help` lists every function. The [examples](examples) folder has programs to try.
 
@@ -122,7 +134,7 @@ check anything important and report differences.
 | `crates/gui` | The `rustlab-gui` desktop program |
 
 Functions written in the MATLAB language itself are in
-`crates/core/src/builtins/lib.m`, which is the easiest place to add one.
+`crates/core/src/builtins/lib`, which is the easiest place to add one.
 
 `scripts` holds a program for each system that builds its package. The one for Macs runs by
 hand; a workflow tests and builds the others when a version tag is pushed.
