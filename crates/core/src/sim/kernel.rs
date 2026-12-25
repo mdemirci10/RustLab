@@ -495,9 +495,7 @@ impl Calls {
         let r = it.call_value(&self.f, a, self.outs)?;
         if r.len() < self.outs { err("the function did not return a value.") } else { Ok(r) }
     }
-}
-impl Kernel for Calls {
-    fn ty(&mut self, it: &mut Interp, u: &[Option<&Ty>]) -> R<Option<Ty>> {
+    fn trial(&mut self, it: &mut Interp, u: &[Option<&Ty>]) -> R<Option<Ty>> {
         let Some(u) = known(u) else { return Ok(None) };
         if self.ty.is_none() {
             let r = self.call(it, u.iter().map(|t| t.value(&vec![0.0; t.len()])).collect())?;
@@ -516,6 +514,16 @@ impl Kernel for Calls {
             });
         }
         Ok(self.ty.clone())
+    }
+}
+impl Kernel for Calls {
+    fn ty(&mut self, it: &mut Interp, u: &[Option<&Ty>]) -> R<Option<Ty>> {
+        // A trial with zeros shows the sizes; its warnings mean nothing.
+        it.warnings_off.push("all".into());
+        let r = self.trial(it, u);
+        it.warnings_off.pop();
+        crate::linalg::WARN.with(|w| w.borrow_mut().take());
+        r
     }
     fn init(&mut self, _: &mut [f64]) {
         if let Some(Ok(f)) = self.source.as_ref().map(|s| crate::interp::function_from(s)) {

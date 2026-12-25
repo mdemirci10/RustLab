@@ -654,7 +654,11 @@ impl Builder<'_> {
                 let method = if m.starts_with("Accum") { 3 } else if m.contains("Backward") { 1 } else if m.contains("Trap") { 2 } else { 0 };
                 Op::Accumulate { k: a.num("gainval")?, method, x0: a.vec("InitialCondition")?, lim: a.limits()? }
             }
-            "DiscreteDerivative" => Op::Difference { k: a.num("gainval")? },
+            "DiscreteDerivative" => {
+                let (g, x0) = (a.vec("gainval")?, a.vec("ICPrevScaledInput")?);
+                let h = g.clone();
+                Op::Kernel(Box::new(Disc::new(each(None), move |t, _| spread(&x0, t.len()), move |c, u, d, o| (0..o.len()).for_each(|k| o[k] = at(&g, k) * u.at(0, k) / c.step() - d[k]), move |c, u, d, _| (0..d.len()).for_each(|k| d[k] = at(&h, k) * u.at(0, k) / c.step()))))
+            }
             "Sum" => {
                 let s = b.signs();
                 let names: Vec<String> = (0..s.len()).map(|i| format!("u{i}")).collect();

@@ -1208,6 +1208,9 @@ impl Interp {
                         continue;
                     }
                     if is_method(&base, n) {
+                        if matches!(&base, Value::Struct(s) if crate::sim::commands::answers(s.cls, n)) {
+                            return crate::sim::commands::method(self, n, vec![base]);
+                        }
                         return self.call(n, vec![base], nargout);
                     }
                     out.extend(get_field(&base, n)?);
@@ -1604,6 +1607,7 @@ pub const NARGOUT: &str = "#nargout";
 /// Library functions written in the language itself.
 const LIBS: &[&str] = &[
     include_str!("builtins/lib/base.m"),
+    include_str!("sim/lib.m"),
     include_str!("builtins/lib/data.m"),
     include_str!("builtins/lib/sparse.m"),
     include_str!("builtins/lib/control.m"),

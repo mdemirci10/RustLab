@@ -85,7 +85,6 @@ pub(super) enum Op {
     Hold,
     DiscreteLinear(Lin),
     Accumulate { k: f64, method: u8, x0: Vec<f64>, lim: Option<(Vec<f64>, Vec<f64>)> },
-    Difference { k: f64 },
     Sum(Vec<char>),
     Gain(Tensor, bool),
     Product(Vec<char>),
@@ -447,7 +446,7 @@ impl Sim {
                     d = wide(x0, len);
                     d.extend(vec![0.0; len]);
                 }
-                Op::Difference { .. } | Op::RateLimit { .. } | Op::Relay { .. } => d = vec![0.0; len],
+                Op::RateLimit { .. } | Op::Relay { .. } => d = vec![0.0; len],
                 Op::Backlash { y0, .. } => d = wide(y0, len),
                 Op::Random { seed, .. } => d = (0..len).map(|k| if seed.len() == 1 { seed[0] + k as f64 } else { at(seed, k) }).collect(),
                 Op::Gate { .. } => d = vec![0.0; 3],
@@ -723,7 +722,7 @@ impl Sim {
         let fixed = self.fixed();
         let sampled = |o: &Op| match o {
             Op::Kernel(k) => k.sampled(),
-            o => matches!(o, Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Difference { .. } | Op::Hold),
+            o => matches!(o, Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Hold),
         };
         // Signals that follow the solver's own steps, and everything they reach.
         let mut smooth: Vec<bool> = self.nodes.iter().map(|n| match n.rate {
@@ -809,7 +808,7 @@ impl Sim {
                         Held::Inputs => matches!(nd.rate, Rate::Every(..)) || nd.ins.iter().all(|k| held[*k]),
                     },
                     Op::Compare(..) | Op::Logic(_) | Op::Jump(_) | Op::Relay { .. } | Op::Quantizer(_) if free => nd.ins.iter().all(|k| held[*k]),
-                    Op::Constant(..) | Op::Store(..) | Op::Write(_) | Op::Count | Op::Step { .. } | Op::Pulse { .. } | Op::Square { .. } | Op::Hold | Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Difference { .. } | Op::Random { .. } | Op::Compare(..) | Op::Logic(_) | Op::Jump(_) | Op::Relay { .. } | Op::Quantizer(_) | Op::Gate { .. } | Op::Memory { .. } | Op::Derivative => true,
+                    Op::Constant(..) | Op::Store(..) | Op::Write(_) | Op::Count | Op::Step { .. } | Op::Pulse { .. } | Op::Square { .. } | Op::Hold | Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Random { .. } | Op::Compare(..) | Op::Logic(_) | Op::Jump(_) | Op::Relay { .. } | Op::Quantizer(_) | Op::Gate { .. } | Op::Memory { .. } | Op::Derivative => true,
                     Op::Sine { .. } | Op::Clock => matches!(nd.rate, Rate::Every(..)),
                     Op::External { .. } | Op::Ramp { .. } | Op::Sawtooth { .. } | Op::Repeat { .. } | Op::Chirp { .. } | Op::Table { .. } | Op::Transport { .. } | Op::Integrator { .. } | Op::StatePort(_) | Op::Linear(_) | Op::RateLimit { .. } => false,
                     _ => nd.ins.iter().all(|k| held[*k]),
@@ -1242,11 +1241,6 @@ impl Sim {
                     o[k] = lim.as_ref().map_or(v, |(lo, hi)| v.min(at(hi, k)).max(at(lo, k)));
                 }
             }
-            Op::Difference { k: g } => {
-                let ts = if let Rate::Every(a, _) = nd.rate { a } else { t - nd.last };
-                let v = u(0);
-                each!(|k| if ts.is_finite() && ts > 0.0 { g * (v[k] - nd.d[k]) / ts } else { 0.0 })
-            }
             Op::Sum(s) => {
                 if s.len() == 1 {
                     let v: f64 = u(0).iter().sum();
@@ -1508,7 +1502,6 @@ impl Sim {
                         nd.d[k] = lim.as_ref().map_or(s, |(lo, hi)| s.min(at(hi, k)).max(at(lo, k)));
                     }
                 }
-                Op::Difference { .. } => nd.d = u0.unwrap().clone(),
                 _ => {}
             }
             nd.last = t;
@@ -1746,6 +1739,8 @@ impl Sim {
             self.record(t, &self.y, &x, &mut o);
             self.watch(it, t, &o, &mut shown)?;
             if t >= tf || it.sim.control.stop.load(Ordering::Relaxed) || self.stops.iter().any(|n| self.y[self.nodes[*n].ins[0]].iter().any(|v| *v != 0.0)) {
+                // The last step counts too, for checks and blocks that keep records.
+                self.commit(it, t, &hit, &x)?;
                 break;
             }
             if o.t.len() * (1 + o.ny + o.nx + o.scopes.iter().map(|s| s.1.ports.iter().map(|p| p.0).sum::<usize>()).sum::<usize>()) > 200_000_000 {

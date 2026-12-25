@@ -649,7 +649,14 @@ impl Kernel for Hit {
     }
     fn output(&mut self, _: &mut Ctx, u: &In, _: &mut [f64], o: &mut [f64]) -> R<()> {
         for k in 0..o.len() {
-            o[k] = self.old.get(k).is_some_and(|a| self.e.hit(*a, u.at(0, k) - self.x)) as u8 as f64;
+            let (v, old) = (u.at(0, k) - self.x, self.old.get(k).copied());
+            // Resting on the value counts all along; leaving it is no second hit.
+            let (up, down) = (self.e != Edge::Falling, self.e != Edge::Rising);
+            o[k] = match old {
+                None => v == 0.0,
+                Some(a) if a == 0.0 => v == 0.0 && (self.on || self.e == Edge::Either),
+                Some(a) => up && a < 0.0 && v >= 0.0 || down && a > 0.0 && v <= 0.0,
+            } as u8 as f64;
         }
         Ok(())
     }

@@ -479,7 +479,7 @@ fn formatted(r: &engine::Outcome, d: &[f64], all: usize, parts: &[(String, Strin
     if format == "Dataset" {
         return dataset(name, o);
     }
-    let mut sig = StructArr { keys: ["values", "dimensions", "label", "blockName"].iter().map(|k| (*k).into()).collect(), elems: Arr::new(vec![1, o.len()], vec![]), cls: None };
+    let mut sig = StructArr { keys: ["values", "dimensions", "label", "blockName"].iter().map(|k| (*k).into()).collect(), elems: Arr { dims: vec![1, o.len()], data: vec![] }, cls: None };
     sig.elems.data = o.into_iter().filter_map(|v| if let Value::Struct(s) = v { s.elems.data.first().cloned() } else { None }).collect();
     StructArr::from_pairs(vec![("time", if format == "Structure" { Value::empty() } else { Tensor::col(r.t.clone()).into() }), ("signals", sig.into())]).into()
 }
@@ -1011,7 +1011,7 @@ pub fn register(t: &mut Table) {
             }
             if low == "maskwsvariables" {
                 let v = x.clone().workspace(it, &vec![], &p)?;
-                let mut s = StructArr { keys: vec!["Name".into(), "Value".into()], elems: Arr::new(vec![1, v.len()], vec![]), cls: None };
+                let mut s = StructArr { keys: vec!["Name".into(), "Value".into()], elems: Arr { dims: vec![1, v.len()], data: vec![] }, cls: None };
                 s.elems.data = v.into_iter().map(|(n, v)| vec![(&*n).into(), v]).collect();
                 return one(Value::from(s));
             }
