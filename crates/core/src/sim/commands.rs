@@ -1273,9 +1273,14 @@ pub fn register(t: &mut Table) {
         })
     });
     def!(t, "add_note", 2, 3, |it, a, n| {
-        let (text, p) = (a[1].str()?, a.get(2).map(boxed).transpose()?);
-        let s = system(it, &a[0].str()?)?;
+        let text = a[1].str()?;
         let (w, h) = store::extent(&text);
+        // Two numbers place the corner; four give a box.
+        let p = match a.get(2) {
+            Some(Value::Num(t)) if t.re.len() == 2 => Some([t.re[0], t.re[1], t.re[0] + w, t.re[1] + h]),
+            p => p.map(boxed).transpose()?,
+        };
+        let s = system(it, &a[0].str()?)?;
         let y = s.blocks.values().map(|b| b.pos[3]).chain(s.notes.iter().map(|n| n.pos[3])).fold(20.0, f64::max) + 20.0;
         s.notes.push(Note { area: false, pos: p.unwrap_or([60.0, y, 60.0 + w, y + h]), text });
         Ok(vec![])

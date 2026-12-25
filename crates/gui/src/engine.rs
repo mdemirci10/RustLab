@@ -121,6 +121,8 @@ pub struct Engine {
     input: Sender<String>,
     q: Queue,
     interrupt: Arc<AtomicBool>,
+    /// Follows and steers simulations.
+    pub control: Arc<sim::Control>,
 }
 impl Engine {
     pub fn start(wake: Wake) -> Self {
@@ -135,7 +137,8 @@ impl Engine {
             .stack_size(512 << 20)
             .spawn(move || {
                 let mut it = Interp::new(Box::new(UiHost { q: q2.clone(), input: irx }));
-                let _ = itx.send(it.interrupt.clone());
+                it.sim.control.live.store(true, Ordering::Relaxed);
+                let _ = itx.send((it.interrupt.clone(), it.sim.control.clone()));
                 q2.push(done(&mut it, false));
                 for c in rx {
                     let r = match c {
@@ -183,7 +186,8 @@ impl Engine {
                 }
             })
             .expect("cannot start the interpreter thread");
-        Engine { cmd, input, q, interrupt: int.recv().expect("interpreter thread stopped") }
+        let (interrupt, control) = int.recv().expect("interpreter thread stopped");
+        Engine { cmd, input, q, interrupt, control }
     }
     fn start_command(&self, c: Cmd) {
         // A stop that came too late for the last command is not meant for this one.
