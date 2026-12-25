@@ -185,14 +185,19 @@ impl Engine {
             .expect("cannot start the interpreter thread");
         Engine { cmd, input, q, interrupt: int.recv().expect("interpreter thread stopped") }
     }
+    fn start_command(&self, c: Cmd) {
+        // A stop that came too late for the last command is not meant for this one.
+        self.interrupt.store(false, Ordering::Relaxed);
+        let _ = self.cmd.send(c);
+    }
     pub fn prompt(&self, s: String) {
-        let _ = self.cmd.send(Cmd::Prompt(s));
+        self.start_command(Cmd::Prompt(s));
     }
     pub fn run(&self, s: String) {
-        let _ = self.cmd.send(Cmd::Run(s));
+        self.start_command(Cmd::Run(s));
     }
     pub fn run_file(&self, p: PathBuf) {
-        let _ = self.cmd.send(Cmd::File(p));
+        self.start_command(Cmd::File(p));
     }
     pub fn close(&self, n: u32) {
         let _ = self.cmd.send(Cmd::Close(n));
@@ -201,13 +206,13 @@ impl Engine {
         let _ = self.cmd.send(Cmd::Model(stamp, was.into(), m.map(Box::new)));
     }
     pub fn simulate(&self, name: String) {
-        let _ = self.cmd.send(Cmd::Simulate(name));
+        self.start_command(Cmd::Simulate(name));
     }
     pub fn scope(&self, path: String) {
-        let _ = self.cmd.send(Cmd::Scope(path));
+        self.start_command(Cmd::Scope(path));
     }
     pub fn open_model(&self, p: PathBuf) {
-        let _ = self.cmd.send(Cmd::Open(p));
+        self.start_command(Cmd::Open(p));
     }
     pub fn answer(&self, s: String) {
         let _ = self.input.send(s);

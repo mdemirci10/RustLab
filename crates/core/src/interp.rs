@@ -246,7 +246,6 @@ impl Interp {
     }
     /// Run program text in the base workspace.
     pub fn run(&mut self, src: &str) -> R<()> {
-        self.interrupt.store(false, Ordering::Relaxed);
         self.rescan();
         self.file_cache.retain(|p, c| std::fs::metadata(p).and_then(|m| m.modified()).ok() == c.time);
         let r = self.guard(|s| {
@@ -260,7 +259,6 @@ impl Interp {
     }
     /// Run a file from the prompt level, cleaning up after errors.
     pub fn run_script(&mut self, path: &Path) -> R<()> {
-        self.interrupt.store(false, Ordering::Relaxed);
         self.rescan();
         self.file_cache.retain(|p, c| std::fs::metadata(p).and_then(|m| m.modified()).ok() == c.time);
         let r = self.guard(|s| s.run_file(path));
@@ -268,7 +266,6 @@ impl Interp {
     }
     /// Run `f` from the prompt level, cleaning up after errors as `run` does.
     pub fn guarded(&mut self, f: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
-        self.interrupt.store(false, Ordering::Relaxed);
         self.rescan();
         let r = self.guard(f);
         self.finish(r)
@@ -278,6 +275,8 @@ impl Interp {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))).unwrap_or_else(|_| err_id("RustLab:internal", "Internal error while running the program."))
     }
     fn finish(&mut self, r: R<()>) -> R<()> {
+        // Not cleared at the start: that would lose a stop asked for just before.
+        self.interrupt.store(false, Ordering::Relaxed);
         if let Err(e) = &r {
             self.last_error = Some(e.clone());
             self.frames.truncate(1);

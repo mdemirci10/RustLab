@@ -83,7 +83,21 @@ fn stop_and_input() {
     wait(&mut h, "busy", |a| a.busy);
     h.state_mut().stop();
     idle(&mut h);
-    enter(&mut h, "n = input('How many? ');");
+    // However early the stop comes, it is not lost, and it does not reach the next command.
+    for i in 0..200 {
+        let a = h.state_mut();
+        a.busy = true;
+        a.engine.run("while true, end".into());
+        a.stop();
+        idle(&mut h);
+        if i % 20 == 0 {
+            h.state_mut().stop();
+            enter(&mut h, "k = 3;");
+            idle(&mut h);
+            assert_eq!(h.state().vars[0].value, "3", "{}", text(&h));
+        }
+    }
+    enter(&mut h, "clear k, n = input('How many? ');");
     wait(&mut h, "prompt", |a| a.prompt.is_some());
     enter(&mut h, "7");
     idle(&mut h);
