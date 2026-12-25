@@ -79,8 +79,3 @@ fn functions_typed_at_the_prompt_need_end() {
     s.it.prompt("function r = f(x)\nr = x + 1;\nend\n").unwrap();
     assert_eq!(s.run("disp(f(1))"), "     2\n");
 }
-#[test]
-fn unsupported_features_say_so() {
-    let e = error("classdef A\nend");
-    assert!(e.msg.contains("not supported"), "{}", e.msg);
-}

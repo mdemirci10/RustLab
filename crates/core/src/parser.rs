@@ -17,7 +17,7 @@ pub fn parse(src: &str) -> R<Program> {
     let mut ends = 0i64;
     for k in &t {
         match k.tok {
-            Tok::Kw("if" | "for" | "parfor" | "while" | "switch" | "try" | "function") => openers += 1,
+            Tok::Kw("if" | "for" | "parfor" | "while" | "switch" | "try" | "function" | "classdef" | "properties" | "methods" | "events" | "enumeration" | "arguments") => openers += 1,
             Tok::Kw("end") => ends += 1,
             _ => {}
         }
@@ -78,7 +78,7 @@ impl Parser {
     }
 
     fn program(&mut self) -> R<Program> {
-        let mut pr = Program { stmts: vec![], funcs: vec![], open: false };
+        let mut pr = Program { stmts: vec![], funcs: vec![], class: None, open: false };
         loop {
             self.skip_seps();
             match self.peek() {
@@ -90,7 +90,12 @@ impl Parser {
                     let f = self.function()?;
                     pr.funcs.push(f);
                 }
-                Tok::Kw("classdef") => return self.fail("Class definitions (classdef) are not supported yet."),
+                Tok::Kw("classdef") => {
+                    if pr.class.is_some() || !pr.stmts.is_empty() || !pr.funcs.is_empty() {
+                        return self.fail("A class definition must be the first thing in its file.");
+                    }
+                    pr.class = Some(self.class()?);
+                }
                 Tok::Kw("end") => return self.fail("Illegal use of reserved keyword \"end\"."),
                 _ => {
                     let s = self.stmt()?;
@@ -155,23 +160,198 @@ impl Parser {
         }
         let start = self.line();
         let mut body = vec![];
+        let (mut checks, mut nested) = (vec![], vec![]);
         loop {
             self.skip_seps();
             match self.peek() {
                 Tok::Eof if self.funcs_have_end => return Err(incomplete(start)),
                 Tok::Eof => break,
-                Tok::Kw("function") if self.funcs_have_end => return self.fail("Nested functions are not supported yet. Move the function out of the enclosing function."),
+                Tok::Kw("function") if self.funcs_have_end => {
+                    let f = self.function()?;
+                    nested.push(f);
+                }
                 Tok::Kw("function") => break,
                 Tok::Kw("end") => {
                     self.p += 1;
                     break;
                 }
-                Tok::Command(n, _) if &**n == "arguments" => return self.fail("'arguments' blocks are not supported yet."),
-                Tok::Ident(n) if &**n == "arguments" && matches!(self.t[self.p + 1].tok, Tok::Newline) => return self.fail("'arguments' blocks are not supported yet."),
+                Tok::Kw("arguments") => {
+                    let b = self.arguments()?;
+                    checks.push(b);
+                }
                 _ => body.push(self.stmt()?),
             }
         }
-        Ok(FuncDef { name, params, outs, body })
+        let mut f = FuncDef { name, params, outs, body, checks, ..Default::default() };
+        if !nested.is_empty() {
+            f.vars = assigned(&f);
+            // Variables set only by nested functions but read here are shared as well.
+            let mut inner = vec![];
+            nested.iter().for_each(|n| inner.extend(all_vars(n)));
+            reads(&f.body, &mut |n| {
+                if inner.contains(n) && !f.vars.contains(n) {
+                    f.vars.push(n.clone());
+                }
+            });
+        }
+        f.nested = nested
+            .into_iter()
+            .map(|mut n| {
+                n.vars = assigned(&n);
+                Rc::new(n)
+            })
+            .collect();
+        Ok(f)
+    }
+    fn arguments(&mut self) -> R<ArgBlock> {
+        let start = self.line();
+        self.p += 1;
+        let mut kind = ArgKind::Input;
+        for (n, _) in self.attrs()? {
+            kind = match &*n {
+                "Input" => kind,
+                "Output" => ArgKind::Output,
+                "Repeating" => ArgKind::Repeating,
+                _ => return self.fail(format!("Unknown attribute '{n}' of an arguments block.")),
+            };
+        }
+        let mut decls = vec![];
+        while !self.block_end(start)? {
+            decls.push(self.decl()?);
+        }
+        Ok(ArgBlock { kind, decls })
+    }
+    /// Skip separators; true once the closing `end` has been consumed.
+    fn block_end(&mut self, start: u32) -> R<bool> {
+        self.skip_seps();
+        match self.peek() {
+            Tok::Kw("end") => {
+                self.p += 1;
+                Ok(true)
+            }
+            Tok::Eof => Err(incomplete(start)),
+            _ => Ok(false),
+        }
+    }
+    fn dotted(&mut self) -> R<Rc<str>> {
+        let mut n = self.ident()?;
+        while self.eat(".") {
+            n = format!("{n}.{}", self.ident()?).into();
+        }
+        Ok(n)
+    }
+    fn attrs(&mut self) -> R<Attrs> {
+        let mut v = vec![];
+        if self.eat("(") {
+            while !self.eat(")") {
+                if self.eat(",") {
+                    continue;
+                }
+                let off = self.eat("~");
+                let n = self.ident()?;
+                let e = if self.eat("=") { Some(self.expr()?) } else { off.then(|| Expr::Num(false.into(), "false".into())) };
+                v.push((n, e));
+            }
+        }
+        Ok(v)
+    }
+    fn decl(&mut self) -> R<Decl> {
+        let name = self.ident()?;
+        let field = if self.eat(".") {
+            Some(if self.eat("?") { "?".into() } else { self.ident()? })
+        } else {
+            None
+        };
+        let mut d = Decl { name, field, dims: None, class: None, checks: vec![], default: None };
+        if self.eat("(") {
+            let mut v = vec![];
+            for e in self.args(")")? {
+                v.push(match e {
+                    Expr::Colon => None,
+                    Expr::Num(x, _) => Some(x.index_size()?),
+                    _ => return self.fail("Sizes must be given as numbers or ':'."),
+                });
+            }
+            d.dims = Some(v);
+        }
+        if matches!(self.peek(), Tok::Ident(_)) {
+            d.class = Some(self.dotted()?);
+        }
+        if self.eat("{") {
+            d.checks = self.args("}")?;
+        }
+        if self.eat("=") {
+            d.default = Some(self.expr()?);
+        }
+        self.term()?;
+        Ok(d)
+    }
+    fn class(&mut self) -> R<ClassAst> {
+        let start = self.line();
+        self.p += 1;
+        let attrs = self.attrs()?;
+        let name = self.ident()?;
+        let mut c = ClassAst { name, attrs, supers: vec![], props: vec![], methods: vec![], events: vec![], enums: vec![] };
+        if self.eat("<") {
+            loop {
+                c.supers.push(self.dotted()?);
+                if !self.eat("&") {
+                    break;
+                }
+            }
+        }
+        while !self.block_end(start)? {
+            let line = self.line();
+            match self.next() {
+                Tok::Kw("properties") => {
+                    let a = Rc::new(self.attrs()?);
+                    while !self.block_end(line)? {
+                        let d = self.decl()?;
+                        c.props.push((a.clone(), d));
+                    }
+                }
+                Tok::Kw("methods") => {
+                    let a = Rc::new(self.attrs()?);
+                    while !self.block_end(line)? {
+                        if matches!(self.peek(), Tok::Kw("function")) {
+                            let f = self.function()?;
+                            c.methods.push((a.clone(), f));
+                        } else {
+                            // A signature: abstract, or defined in a file of its own.
+                            let mut f = FuncDef::default();
+                            match self.stmt()?.kind {
+                                StmtKind::Expr(e, _) | StmtKind::Assign(_, e, _) => match e {
+                                    Expr::Index(n, _) => f.name = n.text().into(),
+                                    e => f.name = e.text().into(),
+                                },
+                                _ => return self.fail("Invalid method signature."),
+                            }
+                            if a.iter().any(|x| &*x.0 == "Abstract") {
+                                c.methods.push((a.clone(), f));
+                            }
+                        }
+                    }
+                }
+                Tok::Kw("events") => {
+                    self.attrs()?;
+                    while !self.block_end(line)? {
+                        c.events.push(self.ident()?);
+                    }
+                }
+                Tok::Kw("enumeration") => {
+                    while !self.block_end(line)? {
+                        let n = self.ident()?;
+                        let a = if self.eat("(") { self.args(")")? } else { vec![] };
+                        c.enums.push((n, a));
+                    }
+                }
+                _ => {
+                    self.p -= 1;
+                    return self.unexpected();
+                }
+            }
+        }
+        Ok(c)
     }
 
     /// Statements up to one of the given keywords (not consumed).
@@ -594,6 +774,10 @@ impl Parser {
             Tok::Imag(v, s) => Expr::Num(Tensor::complex(vec![1, 1], vec![0.0], vec![v]).into(), s),
             Tok::Str(s) => Expr::Str(Value::from(s.as_str()), s, false),
             Tok::DStr(s) => Expr::Str(Value::string(s.clone()), s, true),
+            Tok::Ident(n) if self.is("@") && !self.sp(0) => {
+                self.p += 1;
+                Expr::Super(n, self.dotted()?)
+            }
             Tok::Ident(n) => Expr::Ident(n),
             Tok::EndIdx => Expr::End,
             Tok::Op("(") => {
@@ -606,6 +790,10 @@ impl Parser {
             Tok::Op("[") => Expr::Matrix(self.rows("]")?),
             Tok::Op("{") => Expr::Cell(self.rows("}")?),
             Tok::Op(":") => Expr::Colon,
+            Tok::Op("?") => {
+                let n = self.dotted()?;
+                Expr::Index(Box::new(Expr::Ident("meta.class.fromName".into())), vec![Expr::Str(Value::from(&*n), n.to_string(), false)])
+            }
             Tok::Op("@") => {
                 if self.eat("(") {
                     let mut p = vec![];
@@ -664,4 +852,108 @@ impl Parser {
         self.matrix = save;
         Ok(rows)
     }
+}
+
+fn all_vars(f: &FuncDef) -> Vec<Rc<str>> {
+    let own = f.params.iter().chain(&f.outs);
+    let mut v: Vec<Rc<str>> = assigned(f).into_iter().filter(|n| !own.clone().any(|p| p == n)).collect();
+    f.nested.iter().for_each(|n| v.extend(all_vars(n)));
+    v
+}
+/// Visit every identifier read in a block.
+fn reads(b: &Block, f: &mut dyn FnMut(&Rc<str>)) {
+    fn target(l: &LValue, f: &mut dyn FnMut(&Rc<str>)) {
+        if let LValue::Var(_, a) | LValue::List(_, a) = l {
+            for x in a {
+                match x {
+                    Accessor::Paren(v) | Accessor::Brace(v) => v.iter().for_each(|e| e.idents(f)),
+                    Accessor::Dyn(e) => e.idents(f),
+                    Accessor::Field(_) => {}
+                }
+            }
+        }
+    }
+    for s in b {
+        match &s.kind {
+            StmtKind::Expr(e, _) => e.idents(f),
+            StmtKind::Assign(l, e, _) => {
+                l.iter().for_each(|x| target(x, f));
+                e.idents(f);
+            }
+            StmtKind::If(a, o) => {
+                for (c, b) in a {
+                    c.idents(f);
+                    reads(b, f);
+                }
+                o.iter().for_each(|b| reads(b, f));
+            }
+            StmtKind::Switch(e, a, o) => {
+                e.idents(f);
+                for (c, b) in a {
+                    c.idents(f);
+                    reads(b, f);
+                }
+                o.iter().for_each(|b| reads(b, f));
+            }
+            StmtKind::While(c, b) => {
+                c.idents(f);
+                reads(b, f);
+            }
+            StmtKind::For(_, e, b) => {
+                e.idents(f);
+                reads(b, f);
+            }
+            StmtKind::Try(a, _, b) => {
+                reads(a, f);
+                reads(b, f);
+            }
+            _ => {}
+        }
+    }
+}
+/// Variables a function assigns, apart from those of the functions nested in it.
+fn assigned(f: &FuncDef) -> Vec<Rc<str>> {
+    fn add(v: &mut Vec<Rc<str>>, n: &Rc<str>) {
+        if !v.contains(n) {
+            v.push(n.clone());
+        }
+    }
+    fn go(b: &Block, v: &mut Vec<Rc<str>>) {
+        for s in b {
+            match &s.kind {
+                StmtKind::Assign(l, ..) => {
+                    for x in l {
+                        if let LValue::Var(n, _) | LValue::List(n, _) = x {
+                            add(v, n);
+                        }
+                    }
+                }
+                StmtKind::If(a, o) => {
+                    a.iter().for_each(|x| go(&x.1, v));
+                    o.iter().for_each(|x| go(x, v));
+                }
+                StmtKind::Switch(_, a, o) => {
+                    a.iter().for_each(|x| go(&x.1, v));
+                    o.iter().for_each(|x| go(x, v));
+                }
+                StmtKind::While(_, b) => go(b, v),
+                StmtKind::For(l, _, b) => {
+                    if let LValue::Var(n, _) = l {
+                        add(v, n);
+                    }
+                    go(b, v);
+                }
+                StmtKind::Try(b, n, h) => {
+                    go(b, v);
+                    n.iter().for_each(|n| add(v, n));
+                    go(h, v);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut v = vec![];
+    f.params.iter().chain(&f.outs).filter(|n| &***n != "~").for_each(|n| add(&mut v, n));
+    go(&f.body, &mut v);
+    v
 }

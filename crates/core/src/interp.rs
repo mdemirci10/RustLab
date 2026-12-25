@@ -34,24 +34,42 @@ pub trait Host {
 #[derive(Default)]
 pub struct FileCtx {
     pub funcs: RefCell<HashMap<Rc<str>, Rc<UserFunc>>>,
+    /// The class defined in the file.
+    pub(crate) class: crate::classes::ClassRef,
+    /// Persistent variables of nested functions.
+    nested: RefCell<HashMap<*const FuncDef, Scope>>,
 }
-type Scope = Rc<RefCell<HashMap<Rc<str>, Value>>>;
+/// Workspace a function shares with the functions nested in it.
+pub struct Env {
+    func: Rc<FuncDef>,
+    scope: Scope,
+    /// Global and persistent variables declared by the function.
+    alias: RefCell<HashMap<Rc<str>, Scope>>,
+    parent: Option<Rc<Env>>,
+    ctx: Rc<FileCtx>,
+}
+pub(crate) type Scope = Rc<RefCell<HashMap<Rc<str>, Value>>>;
 pub struct UserFunc {
-    pub def: FuncDef,
+    pub def: Rc<FuncDef>,
     pub ctx: Rc<FileCtx>,
     pub persistent: Scope,
+    /// Set for nested functions.
+    pub env: Option<Rc<Env>>,
 }
 
 #[derive(Default)]
 pub struct Frame {
     /// Parameters the caller did not supply.
-    missing: Vec<Rc<str>>,
+    pub(crate) missing: Vec<Rc<str>>,
     pub vars: HashMap<Rc<str>, Value>,
     /// Names bound to global or persistent storage.
-    linked: HashMap<Rc<str>, Scope>,
+    pub(crate) linked: HashMap<Rc<str>, Scope>,
     pub name: String,
-    ctx: Option<Rc<FileCtx>>,
-    persistent: Option<Scope>,
+    pub(crate) ctx: Option<Rc<FileCtx>>,
+    pub(crate) persistent: Option<Scope>,
+    pub(crate) env: Option<Rc<Env>>,
+    /// Packages named by `import`.
+    pub imports: Vec<String>,
     pub line: u32,
 }
 impl Frame {
@@ -75,6 +93,12 @@ impl Frame {
         } else {
             self.vars.insert(n.clone(), v);
         }
+    }
+    fn link(&mut self, n: &Rc<str>, s: Scope) {
+        if let Some(e) = self.env.as_ref().filter(|e| *e.func.name == *self.name) {
+            e.alias.borrow_mut().insert(n.clone(), s.clone());
+        }
+        self.linked.insert(n.clone(), s);
     }
     pub fn has(&self, n: &str) -> bool {
         self.vars.contains_key(n) || self.linked.contains_key(n)
@@ -105,7 +129,7 @@ pub enum Flow {
 
 /// Index step whose subscripts are already evaluated.
 #[derive(Clone)]
-enum Step {
+pub(crate) enum Step {
     Paren(Vec<Value>),
     Brace(Vec<Value>),
     Field(Rc<str>),
@@ -114,6 +138,7 @@ enum Step {
 enum FileKind {
     Func(Rc<UserFunc>),
     Script(Rc<Program>, Rc<FileCtx>),
+    Class(Rc<crate::classes::ClassDef>),
 }
 struct CachedFile {
     time: Option<SystemTime>,
@@ -130,7 +155,12 @@ pub struct Interp {
     base_ctx: Rc<FileCtx>,
     /// Directories searched for .m files after the current directory.
     pub path: Vec<PathBuf>,
-    dir_cache: HashMap<String, PathBuf>,
+    pub(crate) dir_cache: HashMap<String, PathBuf>,
+    pub(crate) classes: HashMap<Rc<str>, Rc<crate::classes::ClassDef>>,
+    /// Some loaded class overloads indexing.
+    pub(crate) overloads: bool,
+    /// Positional arguments left out in the call being set up.
+    pub(crate) gap: usize,
     file_cache: HashMap<PathBuf, CachedFile>,
     ends: Vec<(Value, usize, usize)>,
     pub fmt: Format,
@@ -162,6 +192,9 @@ impl Interp {
             base_ctx: Default::default(),
             path: vec![],
             dir_cache: HashMap::new(),
+            classes: HashMap::new(),
+            overloads: false,
+            gap: 0,
             file_cache: HashMap::new(),
             ends: vec![],
             fmt: Format::default(),
@@ -222,15 +255,30 @@ impl Interp {
         let mut dirs = vec![std::env::current_dir().unwrap_or_default()];
         dirs.extend(self.path.iter().cloned());
         for d in dirs.iter().rev() {
-            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-                let p = e.path();
-                if p.extension().is_some_and(|x| x == "m") {
-                    if let Some(s) = p.file_stem() {
-                        self.dir_cache.insert(s.to_string_lossy().into_owned(), p.clone());
-                    }
-                }
+            self.scan(d, "");
+        }
+    }
+    /// Collect the functions of a folder, its packages (`+name`) and class folders (`@name`).
+    fn scan(&mut self, d: &Path, prefix: &str) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let Some(s) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+            if p.extension().is_some_and(|x| x == "m") {
+                let class = prefix.strip_suffix('.').and_then(|c| c.rsplit_once('@')).is_some_and(|c| c.1 == s);
+                let key = if class { prefix.trim_end_matches('.').replacen('@', "", 1) } else { format!("{prefix}{s}") };
+                self.dir_cache.insert(key, p);
+            } else if s.starts_with('+') && p.is_dir() {
+                self.scan(&p, &format!("{prefix}{}.", &s[1..]));
+            } else if s.starts_with('@') && p.is_dir() {
+                self.scan(&p, &format!("{prefix}{s}."));
             }
         }
+    }
+    pub(crate) fn load_class(&mut self, p: &Path) -> R<Option<Rc<crate::classes::ClassDef>>> {
+        Ok(match &*self.load(p)? {
+            FileKind::Class(c) => Some(c.clone()),
+            _ => None,
+        })
     }
     pub fn find_file(&self, n: &str) -> Option<PathBuf> {
         self.dir_cache.get(n).cloned()
@@ -249,7 +297,13 @@ impl Interp {
         self.rescan();
         self.file_cache.retain(|p, c| std::fs::metadata(p).and_then(|m| m.modified()).ok() == c.time);
         let r = self.guard(|s| {
-            let (funcs, stmts) = split_program(parse(src)?, &s.base_ctx);
+            let p = parse(src)?;
+            if let Some(c) = &p.class {
+                // A class may be defined at the prompt too.
+                let name = c.name.clone();
+                return s.define(p, &Default::default(), &name, vec![]).map(|_| ());
+            }
+            let (funcs, stmts) = split_program(p, &s.base_ctx);
             for f in funcs {
                 s.base_ctx.funcs.borrow_mut().insert(f.def.name.clone(), f);
             }
@@ -312,6 +366,9 @@ impl Interp {
             e
         })?;
         let ctx = Rc::new(FileCtx::default());
+        if prog.class.is_some() {
+            return self.load_class_file(path, prog, &ctx);
+        }
         let is_func = prog.stmts.is_empty() && !prog.funcs.is_empty();
         let (funcs, stmts) = split_program(prog, &ctx);
         for f in &funcs {
@@ -322,8 +379,28 @@ impl Interp {
             ctx.funcs.borrow_mut().insert(name.as_str().into(), funcs[0].clone());
             FileKind::Func(funcs[0].clone())
         } else {
-            FileKind::Script(Rc::new(Program { stmts, funcs: vec![], open: false }), ctx)
+            FileKind::Script(Rc::new(Program { stmts, funcs: vec![], class: None, open: false }), ctx)
         });
+        let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        self.file_cache.insert(path.to_path_buf(), CachedFile { time, kind: kind.clone() });
+        Ok(kind)
+    }
+
+    fn load_class_file(&mut self, path: &Path, prog: Program, ctx: &Rc<FileCtx>) -> R<Rc<FileKind>> {
+        let name = self.dir_cache.iter().find(|x| x.1 == path).map(|x| x.0.clone()).unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        // Methods in files of their own, inside an @ folder.
+        let (pk, short) = name.rsplit_once('.').map_or((String::new(), name.as_str()), |(a, b)| (format!("{a}."), b));
+        let pre = format!("{pk}@{short}.");
+        let files: Vec<PathBuf> = self.dir_cache.iter().filter(|x| x.0.starts_with(&pre)).map(|x| x.1.clone()).collect();
+        let mut defs = vec![];
+        for f in files {
+            let src = std::fs::read(&f).map_err(|e| MError::new("MATLAB:fileread", format!("Unable to read file '{}': {e}", f.display())))?;
+            let mut p = parse(&String::from_utf8_lossy(&src))?;
+            if !p.funcs.is_empty() {
+                defs.push(p.funcs.remove(0));
+            }
+        }
+        let kind = Rc::new(FileKind::Class(self.define(prog, ctx, &name, defs)?));
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         self.file_cache.insert(path.to_path_buf(), CachedFile { time, kind: kind.clone() });
         Ok(kind)
@@ -335,6 +412,7 @@ impl Interp {
         match &*self.load(path)? {
             FileKind::Func(f) => self.call_user(f, vec![], 0).map(|_| ()),
             FileKind::Script(p, ctx) => self.exec_script(path, p, ctx),
+            FileKind::Class(_) => Ok(()),
         }
     }
     fn exec_script(&mut self, path: &Path, p: &Program, ctx: &Rc<FileCtx>) -> R<()> {
@@ -361,6 +439,14 @@ impl Interp {
     }
 
     fn user_func(&mut self, n: &str) -> Option<Rc<UserFunc>> {
+        let mut e = self.frames.last().unwrap().env.as_ref();
+        while let Some(x) = e {
+            if let Some(f) = x.func.nested.iter().find(|f| *f.name == *n) {
+                let persistent = x.ctx.nested.borrow_mut().entry(Rc::as_ptr(f)).or_default().clone();
+                return Some(Rc::new(UserFunc { def: f.clone(), ctx: x.ctx.clone(), persistent, env: Some(x.clone()) }));
+            }
+            e = x.parent.as_ref();
+        }
         if let Some(c) = &self.frames.last().unwrap().ctx {
             if let Some(f) = c.funcs.borrow().get(n) {
                 return Some(f.clone());
@@ -382,6 +468,9 @@ impl Interp {
             }
             self.frame().line = s.line;
             let f = self.exec(s)?;
+            if crate::classes::destructors_waiting() {
+                self.run_destructors();
+            }
             if f != Flow::Next {
                 return Ok(f);
             }
@@ -400,6 +489,12 @@ impl Interp {
                     }
                 }
                 let v = self.eval_multi(e, 0)?;
+                if let Expr::Index(b, _) = e {
+                    // obj@Super(...) sets obj, not ans.
+                    if matches!(&**b, Expr::Super(m, _) if self.frame().has(m)) {
+                        return Ok(Flow::Next);
+                    }
+                }
                 for v in v {
                     self.frame().set(&"ans".into(), v.clone());
                     if *print {
@@ -425,7 +520,7 @@ impl Interp {
                 }
                 for (t, v) in to.into_iter().zip(vals) {
                     if let Some((n, s)) = t {
-                        self.with_var(n, |cur| assign_into(cur, &s, v))?;
+                        self.store(n, &s, v)?;
                     }
                 }
                 if *print {
@@ -552,7 +647,10 @@ impl Interp {
                 }
                 for c in 0..cols {
                     let pos: Vec<usize> = (c * rows..(c + 1) * rows).collect();
-                    let x = index::take(&v, &pos, vec![rows, 1]);
+                    let mut nd = d.clone();
+                    nd.truncate(1);
+                    nd.push(1);
+                    let x = index::take(&v, &pos, nd);
                     self.assign(n, acc, x)?;
                     if self.interrupt.load(Ordering::Relaxed) {
                         return err_id("RustLab:interrupt", "Operation terminated by user");
@@ -572,8 +670,8 @@ impl Interp {
                 for (c, b) in arms {
                     let c = self.eval(c)?;
                     let hit = match &c {
-                        Value::Cell(items) => items.data.iter().any(|x| case_eq(&v, x)),
-                        x => case_eq(&v, x),
+                        Value::Cell(items) => items.data.iter().any(|x| self.case_eq(&v, x)),
+                        x => self.case_eq(&v, x),
                     };
                     if hit {
                         return self.exec_block(b);
@@ -609,7 +707,7 @@ impl Interp {
                     g.borrow_mut().entry(n.clone()).or_insert_with(Value::empty);
                     let f = self.frame();
                     f.vars.remove(n);
-                    f.linked.insert(n.clone(), g);
+                    f.link(n, g);
                 }
             }
             StmtKind::Persistent(ns) => {
@@ -624,7 +722,7 @@ impl Interp {
                         };
                         p.borrow_mut().insert(n.clone(), v);
                     }
-                    self.frame().linked.insert(n.clone(), p.clone());
+                    self.frame().link(n, p.clone());
                 }
             }
             StmtKind::Command(n, args, print) => {
@@ -654,6 +752,12 @@ impl Interp {
         }
     }
     pub fn display(&mut self, n: &str, v: &Value) {
+        if let Value::Obj(_) = v {
+            if let Err(e) = self.display_object(n, v) {
+                self.warn("RustLab:display", &format!("The value could not be displayed: {}", e.msg));
+            }
+            return;
+        }
         let s = format::display(n, v, &self.fmt);
         self.out(&s);
     }
@@ -681,9 +785,7 @@ impl Interp {
             };
             if last_end.is_some_and(|l| i < l) {
                 cur = cur.and_then(|c| match &step {
-                    Step::Paren(a) => self.index_value(&c, a).ok(),
-                    Step::Brace(a) => brace_index(&c, a).ok().and_then(|v| v.into_iter().next()),
-                    Step::Field(f) => get_field(&c, f).ok().and_then(|v| v.into_iter().next()),
+                    s => self.step(&c, s, 1).ok().and_then(|v| v.into_iter().next()),
                 });
             }
             out.push(step);
@@ -728,9 +830,9 @@ impl Interp {
                     if let Some(ix) = picks(a, count) {
                         return ix.into_iter().map(|k| make(outer, &[Step::Paren(at(k)), last.clone()])).collect();
                     }
-                } else if let Some(Value::Struct(v)) = look(self, &s) {
-                    if v.elems.data.len() != 1 {
-                        return (0..v.elems.data.len()).map(|k| make(&s, &[Step::Paren(at(k)), last.clone()])).collect();
+                } else if let Some(v @ (Value::Struct(_) | Value::Obj(_))) = look(self, &s) {
+                    if v.numel() != 1 && !matches!(&v, Value::Obj(o) if o.cls.overloads || !o.cls.parallel.is_empty()) {
+                        return (0..v.numel()).map(|k| make(&s, &[Step::Paren(at(k)), last.clone()])).collect();
                     }
                 }
             }
@@ -745,13 +847,59 @@ impl Interp {
             return Ok(());
         }
         let steps = self.steps(n, acc)?;
-        self.with_var(n, |cur| assign_into(cur, &steps, v))
+        self.store(n, &steps, v)
+    }
+    fn store(&mut self, n: &Rc<str>, steps: &[Step], v: Value) -> R<()> {
+        use crate::classes::Edit;
+        let slow = matches!(v, Value::Obj(_)) && !steps.is_empty() || !steps.is_empty() && self.meets_object(n, steps);
+        if slow { self.edit_var(n, steps, Edit::Put(v)) } else { self.with_var(n, |cur| assign_into(cur, steps, v)) }
+    }
+    /// Does the path to the target lead into an object?
+    fn meets_object(&mut self, n: &Rc<str>, steps: &[Step]) -> bool {
+        let fr = self.frames.last().unwrap();
+        match fr.vars.get(n) {
+            Some(Value::Obj(_)) => return true,
+            Some(Value::Struct(_) | Value::Cell(_) | Value::Map(_)) if steps.len() > 1 => {}
+            None if fr.linked.contains_key(n) => {}
+            _ => return false,
+        }
+        let mut cur = fr.get(n);
+        for s in steps {
+            match &cur {
+                Some(Value::Obj(_)) => return true,
+                Some(Value::Struct(_) | Value::Cell(_) | Value::Map(_)) => {}
+                _ => return false,
+            }
+            cur = self.step(cur.as_ref().unwrap(), s, 1).ok().filter(|v| v.len() == 1).and_then(|mut v| v.pop());
+        }
+        false
+    }
+    fn edit_var(&mut self, n: &Rc<str>, steps: &[Step], e: crate::classes::Edit) -> R<()> {
+        // The variable is taken out so that class code can run meanwhile.
+        let had = self.frame().has(n);
+        let mut v = self.with_taken(n);
+        let r = self.edit(&mut v, steps, e);
+        if had || r.is_ok() {
+            self.frame().set(n, v);
+        }
+        r
+    }
+    fn with_taken(&mut self, n: &Rc<str>) -> Value {
+        let fr = self.frame();
+        if let Some(s) = fr.linked.get(n) {
+            return s.borrow_mut().get_mut(n).map_or_else(Value::empty, |v| std::mem::replace(v, Value::empty()));
+        }
+        fr.vars.get_mut(n).map_or_else(Value::empty, |v| std::mem::replace(v, Value::empty()))
     }
     fn delete(&mut self, n: &Rc<str>, acc: &[Accessor]) -> R<()> {
         let mut steps = self.steps(n, acc)?;
         let Some(Step::Paren(last)) = steps.pop() else { unreachable!() };
         if !self.frame().has(n) {
             return err_id("MATLAB:UndefinedFunction", format!("Unrecognized function or variable '{n}'."));
+        }
+        let whole: Vec<Step> = steps.iter().cloned().chain([Step::Paren(last.clone())]).collect();
+        if self.meets_object(n, &whole) {
+            return self.edit_var(n, &whole, crate::classes::Edit::Delete);
         }
         self.with_var(n, |cur| descend(cur, &steps, &mut |t| index::delete(t, &last)))
     }
@@ -799,9 +947,15 @@ impl Interp {
                 let Some((v, k, n)) = self.ends.last() else {
                     return err("The 'end' operator must be used within an array index expression.");
                 };
+                if let Value::Obj(o) = v {
+                    if let Some(m) = o.cls.methods.get("end").cloned() {
+                        let a = vec![v.clone(), (*k as f64 + 1.0).into(), (*n as f64).into()];
+                        return Ok(self.call_user(&m.func, a, 1)?.into_iter().next().unwrap_or_else(Value::empty));
+                    }
+                }
                 let d = v.dims();
                 let r = if *n == 1 {
-                    v.numel()
+                    d.iter().product()
                 } else if *k + 1 == *n {
                     d.get(*k..).map_or(1, |x| x.iter().product())
                 } else {
@@ -809,17 +963,26 @@ impl Interp {
                 };
                 Ok((r as f64).into())
             }
-            Expr::Neg(a) => ops::negate(&self.eval(a)?),
+            Expr::Neg(a) => {
+                let v = self.eval(a)?;
+                self.unary("uminus", &v)
+            }
             Expr::Plus(a) => {
                 let v = self.eval(a)?;
                 if v.is_logical() || v.is_char() { ops::binary(BinOp::Add, &v, &0.0.into()) } else { Ok(v) }
             }
-            Expr::Not(a) => ops::not(&self.eval(a)?),
-            Expr::Transpose(a, c) => ops::transpose(&self.eval(a)?, *c),
+            Expr::Not(a) => {
+                let v = self.eval(a)?;
+                self.unary("not", &v)
+            }
+            Expr::Transpose(a, c) => {
+                let v = self.eval(a)?;
+                self.unary(if *c { "ctranspose" } else { "transpose" }, &v)
+            }
             Expr::Binary(op, a, b) => {
                 let x = self.eval(a)?;
                 let y = self.eval(b)?;
-                let r = ops::binary(*op, &x, &y);
+                let r = self.binary(*op, &x, &y);
                 if matches!(op, BinOp::MatLDiv | BinOp::MatDiv | BinOp::MatPow) {
                     self.flush_linalg_warning();
                 }
@@ -834,15 +997,21 @@ impl Interp {
                     None => 1.0.into(),
                 };
                 let b = self.eval(b)?;
+                if matches!(a, Value::Obj(_)) || matches!(b, Value::Obj(_)) {
+                    let args = if matches!(s, Value::Num(ref t) if t.re == [1.0]) && !matches!(e, Expr::Range(_, Some(_), _)) { vec![a.clone(), b.clone()] } else { vec![a.clone(), s.clone(), b.clone()] };
+                    if let Some(r) = self.dispatch("colon", &args, 1)? {
+                        return Ok(r.into_iter().next().unwrap_or_else(Value::empty));
+                    }
+                }
                 make_range(&a, &s, &b)
             }
             Expr::Matrix(rows) => {
                 let mut rs = Vec::with_capacity(rows.len());
                 for r in rows {
                     let items = self.eval_args(r, None)?;
-                    rs.push(index::concat(1, items)?);
+                    rs.push(self.concat(1, items)?);
                 }
-                index::concat(0, rs)
+                self.concat(0, rs)
             }
             Expr::Cell(rows) => {
                 let mut rs = vec![];
@@ -871,9 +1040,22 @@ impl Interp {
                         }
                     }
                 });
-                Ok(Value::Func(Rc::new(FuncValue::Anon { params: p.clone(), body: body.clone(), captured: cap, ctx: f.ctx.clone() })))
+                Ok(Value::Func(Rc::new(FuncValue::Anon { params: p.clone(), body: body.clone(), captured: cap, ctx: f.ctx.clone(), env: f.env.clone() })))
             }
-            Expr::Handle(n) => Ok(self.handle(n)),
+            Expr::Handle(n) => {
+                // @obj.method keeps the object.
+                if let Some((o, m)) = n.split_once('.') {
+                    if let Some(v) = self.frame().get(o) {
+                        let o: Rc<str> = o.into();
+                        let all = Expr::Brace(Box::new(Expr::Ident("varargin".into())), vec![Expr::Colon]);
+                        let f = m.split('.').fold(Expr::Ident(o.clone()), |e, m| Expr::Field(Box::new(e), m.into()));
+                        let ctx = self.frame().ctx.clone();
+                        let body = Rc::new(Expr::Index(Box::new(f), vec![all]));
+                        return Ok(Value::Func(Rc::new(FuncValue::Anon { params: vec!["varargin".into()], body, captured: vec![(o, v)], ctx, env: None })));
+                    }
+                }
+                Ok(self.handle(n))
+            }
             _ => self.eval_first(e),
         }
     }
@@ -941,6 +1123,11 @@ impl Interp {
 
     /// Evaluate an expression that may yield any number of values.
     pub fn eval_multi(&mut self, e: &Expr, nargout: usize) -> R<Vec<Value>> {
+        if self.overloads {
+            if let Some(r) = self.overloaded_chain(e, nargout)? {
+                return Ok(r);
+            }
+        }
         match e {
             Expr::Ident(n) => {
                 if let Some(v) = self.frame().get(n) {
@@ -954,8 +1141,34 @@ impl Interp {
                     return self.call(&n, a, nargout);
                 }
                 // Method-style calls: map.keys(), ME.getReport()
+                if let Expr::Super(m, c) = &**b {
+                    let a = self.eval_args(args, None)?;
+                    return self.call_super(m, c, a, nargout);
+                }
                 if let Expr::Field(o, m) = &**b {
+                    if let Some(c) = self.class_expr(o)? {
+                        let ctx = self.static_value(&c, m);
+                        let a = self.eval_args(args, ctx.as_ref())?;
+                        return self.static_member(&c, m, Some(a), nargout);
+                    }
                     let obj = self.eval(o)?;
+                    if let Value::Obj(x) = &obj {
+                        if self.has_method(x, m) && self.overloaded(x, "subsref").is_none() {
+                            let stat = x.cls.methods.get(m).is_some_and(|f| f.is_static);
+                            let mut a = if stat { vec![] } else { vec![obj.clone()] };
+                            a.extend(self.eval_args(args, None)?);
+                            if stat {
+                                let c = x.cls.clone();
+                                return self.static_member(&c, m, Some(a), nargout);
+                            }
+                            return self.call(m, a, nargout);
+                        }
+                        let f = self.step(&obj, &Step::Field(m.clone()), 1)?;
+                        let [f] = &f[..] else {
+                            return err(format!("Expected one output from a curly brace or dot indexing expression, but there were {} results.", f.len()));
+                        };
+                        return self.apply(f.clone(), args, nargout);
+                    }
                     if is_method(&obj, m) {
                         let mut a = vec![obj];
                         a.extend(self.eval_args(args, None)?);
@@ -970,14 +1183,28 @@ impl Interp {
             Expr::Brace(b, args) => {
                 let base = self.eval(b)?;
                 let a = self.eval_args(args, Some(&base))?;
-                brace_index(&base, &a)
+                self.step(&base, &Step::Brace(a), nargout)
             }
             Expr::Field(b, n) => {
                 if let Some(f) = self.func_name(e) {
                     return self.call(&f, vec![], nargout);
                 }
+                if let Some(c) = self.class_expr(b)? {
+                    return self.static_member(&c, n, None, nargout);
+                }
                 let mut out = vec![];
                 for base in self.eval_multi(b, 1)? {
+                    if let Value::Obj(o) = &base {
+                        if self.has_method(o, n) && self.overloaded(o, "subsref").is_none() {
+                            if o.cls.methods.get(n).is_some_and(|f| f.is_static) {
+                                let c = o.cls.clone();
+                                return self.static_member(&c, n, None, nargout);
+                            }
+                            return self.call(n, vec![base], nargout);
+                        }
+                        out.extend(self.step(&base, &Step::Field(n.clone()), nargout.max(1))?);
+                        continue;
+                    }
                     if is_method(&base, n) {
                         return self.call(n, vec![base], nargout);
                     }
@@ -988,8 +1215,14 @@ impl Interp {
             Expr::DynField(b, n) => {
                 let base = self.eval(b)?;
                 let n = self.field_name(n)?;
-                get_field(&base, &n)
+                if let Value::Obj(o) = &base {
+                    if self.has_method(o, &n) && self.overloaded(o, "subsref").is_none() {
+                        return self.call(&n, vec![base], nargout);
+                    }
+                }
+                self.step(&base, &Step::Field(n.as_str().into()), 1)
             }
+            Expr::Super(m, c) => self.call_super(m, c, vec![], nargout),
             _ => Ok(vec![self.eval(e)?]),
         }
     }
@@ -1001,11 +1234,91 @@ impl Interp {
             }
             _ => {
                 let a = self.eval_args(args, Some(&base))?;
-                Ok(vec![self.index_value(&base, &a)?])
+                self.step(&base, &Step::Paren(a), nargout)
             }
         }
     }
-    fn index_value(&mut self, base: &Value, a: &[Value]) -> R<Value> {
+    /// Full name when `e` is a dotted name that does not start at a variable.
+    fn dotted_name(&mut self, e: &Expr) -> Option<String> {
+        match e {
+            Expr::Ident(n) => (!self.frame().has(n)).then(|| n.to_string()),
+            Expr::Field(b, n) => self.dotted_name(b).map(|b| format!("{b}.{n}")),
+            _ => None,
+        }
+    }
+    /// The class an expression names, as in `Class.member`.
+    fn class_expr(&mut self, e: &Expr) -> R<Option<Rc<crate::classes::ClassDef>>> {
+        if !matches!(e, Expr::Ident(_) | Expr::Field(..)) {
+            return Ok(None);
+        }
+        let Some(n) = self.dotted_name(e) else { return Ok(None) };
+        if let Some(c) = self.class(&n)? {
+            return Ok(Some(c));
+        }
+        for p in self.imported(&n) {
+            if let Some(c) = self.class(&p)? {
+                return Ok(Some(c));
+            }
+        }
+        Ok(None)
+    }
+    /// Full names `n` may stand for after `import`.
+    fn imported(&mut self, n: &str) -> Vec<String> {
+        self.frame()
+            .imports
+            .iter()
+            .filter_map(|i| match i.strip_suffix(".*") {
+                Some(p) => Some(format!("{p}.{n}")),
+                None => i.ends_with(&format!(".{n}")).then(|| i.clone()),
+            })
+            .collect()
+    }
+    /// A constant whose size gives `end` a meaning in `Class.Constant(end)`.
+    fn static_value(&mut self, c: &Rc<crate::classes::ClassDef>, m: &str) -> Option<Value> {
+        if c.methods.contains_key(m) {
+            return None;
+        }
+        self.static_member(c, m, None, 1).ok()?.pop()
+    }
+    /// Hand a whole chain of accesses to a class that overloads `subsref`.
+    fn overloaded_chain(&mut self, e: &Expr, nargout: usize) -> R<Option<Vec<Value>>> {
+        let mut chain = vec![];
+        let mut root = e;
+        loop {
+            match root {
+                Expr::Index(b, _) | Expr::Brace(b, _) | Expr::Field(b, _) | Expr::DynField(b, _) => {
+                    chain.push(root);
+                    root = b;
+                }
+                _ => break,
+            }
+        }
+        let (Expr::Ident(n), false) = (root, chain.is_empty()) else { return Ok(None) };
+        let Some(v @ Value::Obj(_)) = self.frame().get(n) else { return Ok(None) };
+        let Value::Obj(o) = &v else { unreachable!() };
+        let Some(f) = self.overloaded(o, "subsref") else { return Ok(None) };
+        let mut steps = vec![];
+        for x in chain.into_iter().rev() {
+            steps.push(match x {
+                Expr::Index(b, a) | Expr::Brace(b, a) => {
+                    let ctx = if a.iter().any(|e| e.has_end()) { Some(self.eval(b)?) } else { None };
+                    let a = self.eval_args(a, ctx.as_ref())?;
+                    if matches!(x, Expr::Index(..)) { Step::Paren(a) } else { Step::Brace(a) }
+                }
+                Expr::Field(_, n) => Step::Field(n.clone()),
+                Expr::DynField(_, n) => Step::Field(self.field_name(n)?.as_str().into()),
+                _ => unreachable!(),
+            });
+        }
+        self.call_user(&f, vec![v, crate::classes::subs_struct(&steps)], nargout).map(Some)
+    }
+    fn case_eq(&mut self, v: &Value, c: &Value) -> bool {
+        if matches!(v, Value::Obj(_)) || matches!(c, Value::Obj(_)) {
+            return self.binary(BinOp::Eq, v, c).and_then(|r| r.is_true()).unwrap_or(false);
+        }
+        case_eq(v, c)
+    }
+    pub(crate) fn index_value(&mut self, base: &Value, a: &[Value]) -> R<Value> {
         if let Value::Map(m) = base {
             let m = m.borrow();
             let k = m.key(a.first().ok_or_else(|| MError::new("", "Specify a key to index a containers.Map object."))?)?;
@@ -1017,13 +1330,14 @@ impl Interp {
     fn func_name(&mut self, e: &Expr) -> Option<Rc<str>> {
         match e {
             Expr::Ident(n) if !self.frame().has(n) => Some(n.clone()),
-            Expr::Field(b, m) => match &**b {
-                Expr::Ident(p) if !self.frame().has(p) => {
-                    let full = format!("{p}.{m}");
-                    self.builtins.contains_key(full.as_str()).then(|| full.into())
+            Expr::Field(..) => {
+                let full = self.dotted_name(e)?;
+                let known = |s: &Self, n: &str| s.builtins.contains_key(n) || s.dir_cache.contains_key(n) || s.classes.contains_key(n) || Self::is_lib_class(n);
+                if known(self, &full) {
+                    return Some(full.into());
                 }
-                _ => None,
-            },
+                self.imported(&full).into_iter().find(|n| known(self, n)).map(|n| n.into())
+            }
             _ => None,
         }
     }
@@ -1034,6 +1348,11 @@ impl Interp {
         if let Some(f) = self.user_func(n) {
             return self.call_user(&f, args, nargout);
         }
+        if args.iter().any(|a| matches!(a, Value::Obj(_))) {
+            if let Some(r) = self.dispatch(n, &args, nargout)? {
+                return Ok(r);
+            }
+        }
         if let Some(p) = self.dir_cache.get(n).cloned() {
             return match &*self.load(&p)? {
                 FileKind::Func(f) => self.call_user(f, args, nargout),
@@ -1043,9 +1362,31 @@ impl Interp {
                     }
                     self.exec_script(&p, s, ctx).map(|_| vec![])
                 }
+                FileKind::Class(c) => self.construct(c, args).map(|v| vec![v]),
             };
         }
+        if let Some(c) = self.class(n)? {
+            return self.construct(&c, args).map(|v| vec![v]);
+        }
+        if matches!(n, "methods" | "properties" | "events" | "enumeration" | "metaclass" | "meta.class.fromName") {
+            if let Some(c) = args.first().and_then(|v| v.str_opt()) {
+                return self.class_function(if n.starts_with("meta") { "metaclass" } else { n }, &c, nargout);
+            }
+        }
+        self.call_builtin(n, args, nargout)
+    }
+    /// Call a function of the program itself, passing over the user's own.
+    pub fn call_builtin(&mut self, n: &str, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
         if let Some(b) = self.builtins.get(n).copied() {
+            let mut args = args;
+            if args.iter().any(|a| matches!(a, Value::Sparse(_))) {
+                if let Some(r) = crate::sparse::function(self, n, &args, nargout)? {
+                    return Ok(r);
+                }
+                if !crate::sparse::aware(n) {
+                    args = args.into_iter().map(crate::sparse::to_full).collect::<R<_>>()?;
+                }
+            }
             // A bug in one function must not take the session and its data down.
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b(self, args, nargout)));
             let mut r = r.unwrap_or_else(|p| {
@@ -1058,6 +1399,16 @@ impl Interp {
         let f = self.lib.funcs.borrow().get(n).cloned();
         if let Some(f) = f {
             return self.call_user(&f, args, nargout);
+        }
+        if let Some((c, m)) = n.rsplit_once('.') {
+            if let Some(c) = self.class(c)? {
+                return self.static_member(&c, m, Some(args), nargout);
+            }
+        }
+        for p in self.imported(n) {
+            if self.dir_cache.contains_key(&p) || self.class(&p)?.is_some() {
+                return self.call(&p, args, nargout);
+            }
         }
         if self.frame().missing.iter().any(|p| **p == *n) {
             return err_id("MATLAB:minrhs", "Not enough input arguments.");
@@ -1076,7 +1427,7 @@ impl Interp {
         match &*fv {
             FuncValue::Named(_, Some(u)) => self.call_user(u, args, nargout),
             FuncValue::Named(n, None) => self.call(n, args, nargout),
-            FuncValue::Anon { params, body, captured, ctx } => {
+            FuncValue::Anon { params, body, captured, ctx, env } => {
                 if self.depth >= MAX_DEPTH {
                     return self.too_deep();
                 }
@@ -1084,7 +1435,7 @@ impl Interp {
                 if args.len() > params.len() && !variadic {
                     return err_id("MATLAB:TooManyInputs", "Too many input arguments.");
                 }
-                let mut fr = Frame { name: "anonymous function".into(), ctx: ctx.clone(), line: 1, ..Default::default() };
+                let mut fr = Frame { name: "anonymous function".into(), ctx: ctx.clone(), env: env.clone(), line: 1, ..Default::default() };
                 for (n, v) in captured {
                     fr.vars.insert(n.clone(), v.clone());
                 }
@@ -1109,11 +1460,22 @@ impl Interp {
         Ok(r.swap_remove(0))
     }
     pub fn call_user(&mut self, f: &Rc<UserFunc>, args: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
+        self.call_with(f, args, nargout, vec![])
+    }
+    /// Call a function whose workspace already holds the variables `preset`.
+    pub(crate) fn call_with(&mut self, f: &Rc<UserFunc>, mut args: Vec<Value>, nargout: usize, preset: Vec<(Rc<str>, Value)>) -> R<Vec<Value>> {
         if self.depth >= MAX_DEPTH {
             return self.too_deep();
         }
         let d = &f.def;
-        let variadic = d.params.last().is_some_and(|p| &**p == "varargin");
+        let (mut count, mut gap) = (args.len(), 0);
+        let mut variadic = d.params.last().is_some_and(|p| &**p == "varargin");
+        if !d.checks.is_empty() {
+            self.gap = 0;
+            (args, count) = self.name_values(d, args).map_err(|e| MError { msg: format!("Error using {}\n{}", d.name, e.msg), ..e })?;
+            gap = std::mem::take(&mut self.gap);
+            variadic |= d.checks.iter().any(|b| b.kind == ArgKind::Repeating);
+        }
         let varout = d.outs.last().is_some_and(|p| &**p == "varargout");
         if args.len() > d.params.len() && !variadic {
             return err_id("MATLAB:TooManyInputs", format!("Error using {}\nToo many input arguments.", d.name));
@@ -1122,16 +1484,46 @@ impl Interp {
             return err_id("MATLAB:TooManyOutputs", format!("Error using {}\nToo many output arguments.", d.name));
         }
         let mut fr = Frame { name: d.name.to_string(), ctx: Some(f.ctx.clone()), persistent: Some(f.persistent.clone()), ..Default::default() };
-        fr.vars.insert(NARGIN.into(), (args.len() as f64).into());
+        fr.vars.insert(NARGIN.into(), (count as f64).into());
         fr.vars.insert(NARGOUT.into(), (nargout as f64).into());
-        bind(&mut fr, &d.params, args, variadic);
+        if f.env.is_some() || !d.nested.is_empty() {
+            self.share(f, &mut fr);
+        }
+        if variadic && !d.checks.is_empty() {
+            repeat(&mut fr, d, args)?;
+        } else {
+            bind(&mut fr, &d.params, args, variadic);
+        }
+        if gap > 0 {
+            for p in &d.params[count..count + gap] {
+                fr.vars.remove(p);
+                fr.missing.push(p.clone());
+            }
+        }
+        for (n, v) in preset {
+            fr.set(&n, v);
+        }
         self.frames.push(fr);
         self.depth += 1;
         let ends = std::mem::take(&mut self.ends);
-        let r = self.exec_block(&d.body);
+        let r = match if d.checks.is_empty() { Ok(()) } else { self.check_arguments(d) } {
+            Ok(()) => self.exec_block(&d.body),
+            Err(e) => Err(e),
+        };
         self.ends = ends;
         self.depth -= 1;
         let fr = self.frames.pop().unwrap();
+        if !d.nested.is_empty() {
+            // Handles to nested functions keep the workspace alive; cleanup must not wait for them.
+            if let Some(e) = &fr.env {
+                let done: Vec<Value> = {
+                    let mut s = e.scope.borrow_mut();
+                    let k: Vec<Rc<str>> = s.iter().filter(|(_, v)| v.class_name() == "onCleanup").map(|x| x.0.clone()).collect();
+                    k.iter().filter_map(|k| s.remove(k)).collect()
+                };
+                drop(done);
+            }
+        }
         if let Err(mut e) = r {
             e.stack.push((d.name.to_string(), fr.line));
             return Err(e);
@@ -1152,12 +1544,56 @@ impl Interp {
                 None => break,
             }
         }
+        for x in d.checks.iter().filter(|b| b.kind == ArgKind::Output).flat_map(|b| &b.decls) {
+            if let Some(i) = d.outs.iter().position(|o| *o == x.name).filter(|i| *i < out.len()) {
+                self.frames.push(Frame { name: d.name.to_string(), ctx: Some(f.ctx.clone()), ..Default::default() });
+                let r = self.validate(x, out[i].clone());
+                self.frames.pop();
+                out[i] = r.map_err(|e| MError { msg: format!("Error using {}\nInvalid output argument '{}'. {}", d.name, x.name, e.msg), ..e })?;
+            }
+        }
         if varout && out.len() == fixed {
             if let Some(Value::Cell(c)) = fr.get("varargout") {
                 out.extend(c.data.iter().take(nargout.max(1).saturating_sub(out.len())).cloned());
             }
         }
         Ok(out)
+    }
+    /// Link the variables a nested function shares with the functions around it.
+    fn share(&mut self, f: &Rc<UserFunc>, fr: &mut Frame) {
+        let d = &f.def;
+        let mut chain = vec![];
+        let mut e = f.env.as_ref();
+        while let Some(x) = e {
+            chain.push(x.clone());
+            e = x.parent.as_ref();
+        }
+        let own = |n: &Rc<str>| d.params.contains(n) || d.outs.contains(n);
+        for x in &chain {
+            for n in &x.func.vars {
+                if !own(n) {
+                    // The outermost function that uses a name holds it.
+                    fr.linked.insert(n.clone(), x.scope.clone());
+                }
+            }
+        }
+        for x in chain.iter().rev() {
+            for (n, s) in x.alias.borrow().iter().filter(|x| !own(x.0)) {
+                fr.linked.insert(n.clone(), s.clone());
+            }
+        }
+        if d.nested.is_empty() {
+            fr.env = f.env.clone();
+            return;
+        }
+        let scope = Scope::default();
+        for n in &d.vars {
+            if own(n) || !fr.linked.contains_key(n) {
+                fr.linked.insert(n.clone(), scope.clone());
+            }
+        }
+        // Names that live further out must be reached through this function too.
+        fr.env = Some(Rc::new(Env { func: d.clone(), scope, alias: Default::default(), parent: f.env.clone(), ctx: f.ctx.clone() }));
     }
 }
 
@@ -1186,7 +1622,7 @@ pub fn function_from(src: &str) -> R<Value> {
     }
 }
 fn split_program(p: Program, ctx: &Rc<FileCtx>) -> (Vec<Rc<UserFunc>>, Block) {
-    let funcs = p.funcs.into_iter().map(|def| Rc::new(UserFunc { def, ctx: ctx.clone(), persistent: Default::default() })).collect();
+    let funcs = p.funcs.into_iter().map(|def| Rc::new(UserFunc { def: Rc::new(def), ctx: ctx.clone(), persistent: Default::default(), env: None })).collect();
     (funcs, p.stmts)
 }
 
@@ -1198,7 +1634,7 @@ fn bind(fr: &mut Frame, params: &[Rc<str>], args: Vec<Value>, variadic: bool) {
         match it.next() {
             Some(v) => {
                 if &**p != "~" {
-                    fr.vars.insert(p.clone(), v);
+                    fr.set(p, v);
                 }
             }
             None => break,
@@ -1211,6 +1647,30 @@ fn bind(fr: &mut Frame, params: &[Rc<str>], args: Vec<Value>, variadic: bool) {
     }
 }
 
+/// Hand out arguments when some parameters repeat: each of those becomes a cell array.
+fn repeat(fr: &mut Frame, d: &FuncDef, args: Vec<Value>) -> R<()> {
+    let rep: Vec<&Rc<str>> = d.checks.iter().filter(|b| b.kind == ArgKind::Repeating).flat_map(|b| &b.decls).map(|d| &d.name).collect();
+    let named = d.params.iter().filter(|p| d.checks.iter().flat_map(|b| &b.decls).any(|x| x.name == **p && x.field.is_some())).count();
+    let fixed = d.params.len() - rep.len().max(if rep.is_empty() { 1 } else { 0 }) - named;
+    if rep.is_empty() {
+        bind(fr, &d.params, args, true);
+        return Ok(());
+    }
+    let mut args = args;
+    let tail = args.split_off(args.len() - named);
+    let more = args.split_off(fixed.min(args.len()));
+    bind(fr, &d.params[..fixed], args, false);
+    if more.len() % rep.len() != 0 {
+        return err_id("MATLAB:minrhs", format!("Error using {}\nInvalid argument list. The repeating arguments must be given in groups of {}.", d.name, rep.len()));
+    }
+    for (k, n) in rep.iter().enumerate() {
+        fr.set(n, Value::cell_row(more.iter().skip(k).step_by(rep.len()).cloned().collect()));
+    }
+    for (p, v) in d.params[d.params.len() - named..].iter().zip(tail) {
+        fr.set(p, v);
+    }
+    Ok(())
+}
 fn make_range(a: &Value, s: &Value, b: &Value) -> R<Value> {
     let mut class = Class::Double;
     for v in [a, s, b] {
@@ -1244,7 +1704,7 @@ fn is_method(v: &Value, m: &str) -> bool {
         _ => false,
     }
 }
-fn brace_index(v: &Value, a: &[Value]) -> R<Vec<Value>> {
+pub(crate) fn brace_index(v: &Value, a: &[Value]) -> R<Vec<Value>> {
     match v {
         Value::Cell(c) => {
             let idx = index::to_idxs(a)?;
@@ -1287,7 +1747,7 @@ fn single_field(v: &Value, n: &str) -> R<Value> {
 }
 
 /// Walk to the value addressed by `steps`, creating containers on the way, and apply `f`.
-fn descend(base: &mut Value, steps: &[Step], f: &mut dyn FnMut(&mut Value) -> R<()>) -> R<()> {
+pub(crate) fn descend(base: &mut Value, steps: &[Step], f: &mut dyn FnMut(&mut Value) -> R<()>) -> R<()> {
     let Some(s) = steps.first() else { return f(base) };
     let fresh = matches!(base, Value::Num(t) if t.re.is_empty());
     match s {
@@ -1379,7 +1839,7 @@ fn one_pos(base: &mut Value, a: &[Value], grow: &dyn Fn(&mut Value, &[Value]) ->
     find(base)?.ok_or_else(|| MError::new("MATLAB:badsubscript", "Invalid subscript."))
 }
 
-fn assign_into(base: &mut Value, steps: &[Step], v: Value) -> R<()> {
+pub(crate) fn assign_into(base: &mut Value, steps: &[Step], v: Value) -> R<()> {
     // Trailing () is a slice store; everything else addresses exactly one slot.
     if let Some(Step::Paren(a)) = steps.last() {
         return descend(base, &steps[..steps.len() - 1], &mut |t| index::assign(t, a, &v));

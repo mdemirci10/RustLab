@@ -17,6 +17,7 @@ mod strings;
 
 pub use io::Files;
 pub use lang::exception;
+pub use array::same;
 pub use math::rational;
 
 pub type Builtin = fn(&mut Interp, Vec<Value>, usize) -> R<Vec<Value>>;

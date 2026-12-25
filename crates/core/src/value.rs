@@ -1,6 +1,9 @@
 //! Runtime values: numeric/char/logical tensors, strings, cells, structs, handles.
 use crate::ast::Expr;
-use crate::interp::{FileCtx, UserFunc};
+use crate::classes::ObjArr;
+use crate::interp::{Env, FileCtx, UserFunc};
+use crate::sparse::Csc;
+use crate::sym::S;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -308,7 +311,7 @@ impl Default for StructArr {
 
 pub enum FuncValue {
     Named(Rc<str>, Option<Rc<UserFunc>>),
-    Anon { params: Vec<Rc<str>>, body: Rc<Expr>, captured: Vec<(Rc<str>, Value)>, ctx: Option<Rc<FileCtx>> },
+    Anon { params: Vec<Rc<str>>, body: Rc<Expr>, captured: Vec<(Rc<str>, Value)>, ctx: Option<Rc<FileCtx>>, env: Option<Rc<Env>> },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -364,6 +367,9 @@ pub enum Value {
     Struct(Rc<StructArr>),
     Func(Rc<FuncValue>),
     Map(Rc<RefCell<MapObj>>),
+    Obj(Rc<ObjArr>),
+    Sparse(Rc<Csc>),
+    Sym(Rc<Arr<S>>),
 }
 
 impl From<Tensor> for Value {
@@ -379,6 +385,21 @@ impl From<Arr<Value>> for Value {
 impl From<Arr<String>> for Value {
     fn from(t: Arr<String>) -> Self {
         Value::Str(Rc::new(t))
+    }
+}
+impl From<ObjArr> for Value {
+    fn from(t: ObjArr) -> Self {
+        Value::Obj(Rc::new(t))
+    }
+}
+impl From<Csc> for Value {
+    fn from(t: Csc) -> Self {
+        Value::Sparse(Rc::new(t))
+    }
+}
+impl From<Arr<S>> for Value {
+    fn from(t: Arr<S>) -> Self {
+        Value::Sym(Rc::new(t))
     }
 }
 impl From<StructArr> for Value {
@@ -442,6 +463,9 @@ impl Value {
             Value::Struct(t) => t.elems.dims.clone(),
             Value::Func(_) => vec![1, 1],
             Value::Map(m) => vec![m.borrow().map.len(), 1],
+            Value::Obj(o) => o.dims(),
+            Value::Sparse(s) => vec![s.m, s.n],
+            Value::Sym(s) => s.dims.clone(),
         }
     }
     pub fn numel(&self) -> usize {
@@ -452,6 +476,7 @@ impl Value {
             Value::Struct(t) => t.elems.data.len(),
             Value::Func(_) => 1,
             Value::Map(m) => m.borrow().map.len(),
+            v => v.dims().iter().product(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -465,6 +490,9 @@ impl Value {
             Value::Struct(s) => s.cls.unwrap_or("struct"),
             Value::Func(_) => "function_handle",
             Value::Map(_) => "containers.Map",
+            Value::Obj(o) => &o.cls.name,
+            Value::Sparse(s) => if s.logical { "logical" } else { "double" },
+            Value::Sym(_) => "sym",
         }
     }
     pub fn is_char(&self) -> bool {
@@ -509,6 +537,7 @@ impl Value {
         match self {
             Value::Num(t) => Ok(t),
             Value::Str(_) => err("Argument must be numeric, but a string was given."),
+            Value::Obj(o) if o.number().is_some() => Ok(o.number().unwrap()),
             v => err(format!("Undefined function for input arguments of type '{}'.", v.class_name())),
         }
     }
@@ -516,6 +545,8 @@ impl Value {
         match self {
             Value::Num(t) if !t.re.is_empty() => Ok(t.re[0]),
             Value::Num(_) => err("Expected a scalar value, but the input is empty."),
+            Value::Obj(o) if o.number().is_some() => Value::Num(o.number().unwrap().clone()).scalar(),
+            Value::Sparse(s) if s.m * s.n == 1 => Ok(s.re.first().copied().unwrap_or(0.0)),
             v => err(format!("Expected a numeric scalar, but the input is of type '{}'.", v.class_name())),
         }
     }
@@ -535,6 +566,8 @@ impl Value {
         match self {
             Value::Num(t) => Ok(!t.re.is_empty() && t.re.iter().enumerate().all(|(i, x)| *x != 0.0 || t.imag(i) != 0.0)),
             Value::Str(_) => err("Conversion to logical from string is not possible."),
+            Value::Obj(o) if o.number().is_some() => Value::Num(o.number().unwrap().clone()).is_true(),
+            Value::Sparse(s) => Ok(s.m * s.n > 0 && s.re.len() == s.m * s.n),
             v => err(format!("Conversion to logical from {} is not possible.", v.class_name())),
         }
     }
@@ -553,6 +586,8 @@ impl Value {
                 t.elems.dims = dims;
                 t.into()
             }
+            Value::Obj(o) => o.each(|v| v.reshape(dims.clone()), |e| Arr::new(dims.clone(), e.data.clone())).into(),
+            Value::Sym(t) => Arr::new(dims, t.data.clone()).into(),
             v => v.clone(),
         }
     }

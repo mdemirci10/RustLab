@@ -24,6 +24,42 @@ fn to_error(v: &Value) -> R<MError> {
     }
     Ok(e)
 }
+/// `subsref`, with or without the overloads of the class.
+fn access(it: &mut Interp, v: &Value, s: &Value, n: usize, plain: bool) -> R<Vec<Value>> {
+    let steps = crate::classes::steps_from(s)?;
+    let mut cur = vec![v.clone()];
+    let mut k = 0;
+    while k < steps.len() {
+        let [x] = &cur[..] else { return err("Expected one output from a curly brace or dot indexing expression.") };
+        let x = x.clone();
+        // obj.method(args)
+        if let (Value::Obj(o), crate::interp::Step::Field(m)) = (&x, &steps[k]) {
+            if it.has_method(o, m) {
+                let mut a = vec![x.clone()];
+                if let Some(crate::interp::Step::Paren(p)) = steps.get(k + 1) {
+                    a.extend(p.iter().cloned());
+                    k += 1;
+                }
+                let out = if k + 1 >= steps.len() { n } else { 1 };
+                cur = it.call(m, a, out)?;
+                k += 1;
+                continue;
+            }
+        }
+        cur = if plain && k == 0 { it.plain_step(&x, &steps[k])? } else { it.step(&x, &steps[k], 1)? };
+        k += 1;
+    }
+    Ok(cur)
+}
+/// `subsasgn`, with or without the overloads of the class.
+fn replace(it: &mut Interp, mut a: Vec<Value>, plain: bool) -> R<Vec<Value>> {
+    let v = a.pop().unwrap();
+    let steps = crate::classes::steps_from(&a.pop().unwrap())?;
+    let mut x = a.pop().unwrap();
+    let e = crate::classes::Edit::Put(v);
+    if plain { it.plain_edit(&mut x, &steps, e)? } else { it.edit(&mut x, &steps, e)? }
+    Ok(vec![x])
+}
 fn is_id(s: &str) -> bool {
     s.contains(':') && !s.contains(char::is_whitespace) && !s.ends_with(':')
 }
@@ -114,6 +150,48 @@ pub fn register(t: &mut Table) {
         }
         if k > a[1].scalar()? {
             return err_id("MATLAB:narginchk:tooManyInputs", "Too many input arguments.");
+        }
+        Ok(vec![])
+    });
+
+    // --- classes ---
+    def!(t, "methods" | "properties" | "events" | "enumeration" | "metaclass" | "meta.class.fromName", 1, 2, |it, a, n| err("Input must be an object or the name of a class."));
+    def!(t, "ismethod", 2, 2, |it, a, n| {
+        let k = a[1].str()?;
+        let c = match a[0].str_opt() {
+            Some(s) => it.class(&s)?,
+            None => None,
+        };
+        one(c.is_some_and(|c| c.methods.contains_key(&*k)))
+    });
+    def!(t, "builtin", 1, 999, |it, a, n| {
+        let f = a.remove(0).str()?;
+        match (f.as_str(), a.first()) {
+            ("subsref", Some(_)) => return access(it, &a[0], &a[1], n, true),
+            ("subsasgn", Some(_)) => return replace(it, a, true),
+            ("numel" | "size" | "length" | "isempty", _) | (_, None | Some(Value::Num(_))) => {}
+            ("disp" | "display", Some(Value::Obj(o))) => {
+                let s = it.object_text(o)?;
+                it.out(&s);
+                return Ok(vec![]);
+            }
+            _ => {}
+        }
+        it.call_builtin(&f, a, n)
+    });
+    def!(t, "subsref", 2, 2, |it, a, n| access(it, &a[0], &a[1], n, false));
+    def!(t, "subsasgn", 3, 3, |it, a, n| replace(it, a, false));
+    def!(t, "substruct", 2, 99, |it, a, n| {
+        let e = a.chunks(2).map(|p| p.to_vec()).collect::<Vec<_>>();
+        if e.iter().any(|p| p.len() != 2) {
+            return err("There must be at least two input arguments, given in pairs.");
+        }
+        one(StructArr { keys: vec!["type".into(), "subs".into()], elems: Arr::row(e), cls: None })
+    });
+    def!(t, "import", 0, 99, |it, a, n| {
+        for v in &a {
+            let s = v.str()?;
+            it.frame().imports.push(s);
         }
         Ok(vec![])
     });
@@ -261,6 +339,8 @@ pub fn register(t: &mut Table) {
             2.0
         } else if (any || kind == "dir" || kind == "file") && p.is_dir() {
             7.0
+        } else if (any || kind == "class") && matches!(it.class(&k), Ok(Some(_))) {
+            8.0
         } else if (any || kind == "builtin") && it.is_builtin(&k) {
             5.0
         } else {
@@ -493,6 +573,8 @@ fn bytes(v: &Value) -> usize {
         Value::Str(s) => s.data.iter().map(|x| 54 + 2 * x.len()).sum(),
         Value::Cell(c) => c.data.iter().map(|x| 104 + bytes(x)).sum(),
         Value::Struct(s) => s.keys.len() * 64 + s.elems.data.iter().flatten().map(|x| 104 + bytes(x)).sum::<usize>(),
+        Value::Obj(o) if !o.cls.handle => o.values().iter().map(bytes).sum(),
+        Value::Sparse(s) => s.re.len() * 16 + s.ptr.len() * 8,
         _ => 8,
     }
 }

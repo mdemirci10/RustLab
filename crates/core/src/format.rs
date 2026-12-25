@@ -541,6 +541,9 @@ fn brief(v: &Value, in_cell: bool) -> String {
         }
         Value::Str(s) if s.data.len() == 1 => if in_cell { format!("[\"{}\"]", s.data[0]) } else { format!("\"{}\"", s.data[0]) },
         Value::Func(_) => func_text(v),
+        Value::Sym(s) if s.data.len() == 1 => crate::sym::text(&s.data[0]),
+        Value::Sparse(s) => format!("{}×{} sparse double", s.m, s.n),
+        Value::Obj(o) if o.enum_names().is_some_and(|n| n.len() == 1) => o.enum_names().unwrap()[0].to_string(),
         v => size(v),
     }
 }
@@ -548,7 +551,7 @@ fn brief_boxed(v: &Value) -> String {
     let s = brief(v, false);
     match v {
         Value::Cell(_) => format!("{{{s}}}"),
-        Value::Num(_) | Value::Struct(_) | Value::Str(_) | Value::Map(_) if s.contains('×') && !s.starts_with(['\'', '"']) => format!("[{s}]"),
+        Value::Num(_) | Value::Struct(_) | Value::Str(_) | Value::Map(_) | Value::Obj(_) | Value::Sparse(_) if s.contains('×') && !s.starts_with(['\'', '"']) => format!("[{s}]"),
         _ => s,
     }
 }
@@ -575,7 +578,7 @@ fn header(v: &Value) -> String {
     format!("  {ds} {c} {kind}")
 }
 
-fn struct_fields(s: &StructArr) -> String {
+pub fn struct_fields(s: &StructArr) -> String {
     let w = s.keys.iter().map(|k| k.chars().count()).max().unwrap_or(0);
     let mut o = String::new();
     if let Some(e) = s.elems.data.first() {
@@ -584,6 +587,15 @@ fn struct_fields(s: &StructArr) -> String {
         }
     }
     o
+}
+fn sym_rows(s: &Arr<crate::sym::S>) -> Vec<String> {
+    let t: Vec<String> = s.data.iter().map(crate::sym::text).collect();
+    if t.len() == 1 {
+        return t;
+    }
+    let (r, c) = (s.dims[0], s.dims[1..].iter().product::<usize>());
+    let w: Vec<usize> = (0..c).map(|j| (0..r).map(|i| t[i + j * r].chars().count()).max().unwrap_or(0)).collect();
+    (0..r).map(|i| format!("[{}]", (0..c).map(|j| format!("{:>1$}", t[i + j * r], w[j])).collect::<Vec<_>>().join(", "))).collect()
 }
 fn text_table(dims: &[usize], cells: Vec<String>) -> String {
     let (r, c) = (dims[0], dims[1..].iter().product::<usize>());
@@ -631,6 +643,9 @@ fn body(v: &Value, f: &Format) -> String {
             let m = m.borrow();
             format!("        Count: {}\n      KeyType: {}\n    ValueType: {}\n", m.map.len(), m.key_type, m.value_type)
         }
+        Value::Sparse(s) => crate::sparse::text(s),
+        Value::Obj(_) => format!("  {}\n", brief(v, true)),
+        Value::Sym(s) => sym_rows(s).iter().map(|l| format!("{l}\n")).collect(),
     }
 }
 
@@ -677,6 +692,7 @@ pub fn display(name: &str, v: &Value, f: &Format) -> String {
         Value::Struct(_) => format!("{head}{} with fields:\n{nl}{}{nl}", header(v), body(v, f)),
         Value::Func(_) => format!("{head}  function_handle with value:\n{nl}{}{nl}", body(v, f)),
         Value::Map(_) => format!("{head}  Map with properties:\n{nl}{}{nl}", body(v, f)),
+        Value::Sparse(_) | Value::Sym(_) | Value::Obj(_) => format!("{head}{}{nl}", body(v, f)),
     }
 }
 

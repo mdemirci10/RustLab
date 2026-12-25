@@ -48,6 +48,8 @@ pub enum Expr {
     Anon(Vec<Rc<str>>, Rc<Expr>),
     Handle(Rc<str>),
     Paren(Box<Expr>),
+    /// `method@Class`: the version of a method, or the constructor, of a superclass.
+    Super(Rc<str>, Rc<str>),
 }
 
 pub enum Accessor {
@@ -84,15 +86,54 @@ pub enum StmtKind {
     Return,
 }
 
+#[derive(Default)]
 pub struct FuncDef {
     pub name: Rc<str>,
     pub params: Vec<Rc<str>>,
     pub outs: Vec<Rc<str>>,
     pub body: Block,
+    /// `arguments` blocks.
+    pub checks: Vec<ArgBlock>,
+    pub nested: Vec<Rc<FuncDef>>,
+    /// Names assigned in the body. Filled only for functions taking part in nesting.
+    pub vars: Vec<Rc<str>>,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum ArgKind {
+    Input,
+    Output,
+    Repeating,
+}
+pub struct ArgBlock {
+    pub kind: ArgKind,
+    pub decls: Vec<Decl>,
+}
+/// `name (1,:) class {validators} = default`, as in `arguments` and `properties`.
+pub struct Decl {
+    pub name: Rc<str>,
+    /// `opts.Name` declares a name-value argument.
+    pub field: Option<Rc<str>>,
+    /// None stands for `:`.
+    pub dims: Option<Vec<Option<usize>>>,
+    pub class: Option<Rc<str>>,
+    pub checks: Vec<Expr>,
+    pub default: Option<Expr>,
+}
+/// `(Name, ~Name, Name = value)` after a class keyword.
+pub type Attrs = Vec<(Rc<str>, Option<Expr>)>;
+pub struct ClassAst {
+    pub name: Rc<str>,
+    pub attrs: Attrs,
+    pub supers: Vec<Rc<str>>,
+    pub props: Vec<(Rc<Attrs>, Decl)>,
+    pub methods: Vec<(Rc<Attrs>, FuncDef)>,
+    pub events: Vec<Rc<str>>,
+    pub enums: Vec<(Rc<str>, Vec<Expr>)>,
 }
 pub struct Program {
     pub stmts: Block,
     pub funcs: Vec<FuncDef>,
+    pub class: Option<ClassAst>,
     /// The last function ran to the end of the text without its own `end`.
     pub open: bool,
 }
@@ -165,12 +206,37 @@ impl Expr {
             Expr::Cell(r) => format!("{{{}}}", rows(r)),
             Expr::Anon(p, b) => format!("@({}){}", p.join(","), b.text()),
             Expr::Handle(n) => format!("@{n}"),
+            Expr::Super(m, c) => format!("{m}@{c}"),
             Expr::Paren(a) => format!("({})", a.text()),
         }
     }
 }
 
 impl BinOp {
+    /// Name of the method that overloads the operator.
+    pub fn method(self) -> &'static str {
+        use BinOp::*;
+        match self {
+            Add => "plus",
+            Sub => "minus",
+            MatMul => "mtimes",
+            Mul => "times",
+            MatDiv => "mrdivide",
+            Div => "rdivide",
+            MatLDiv => "mldivide",
+            LDiv => "ldivide",
+            MatPow => "mpower",
+            Pow => "power",
+            Eq => "eq",
+            Ne => "ne",
+            Lt => "lt",
+            Le => "le",
+            Gt => "gt",
+            Ge => "ge",
+            And => "and",
+            Or => "or",
+        }
+    }
     pub fn symbol(self) -> &'static str {
         use BinOp::*;
         match self {

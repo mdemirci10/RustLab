@@ -10,6 +10,7 @@ fn script(name: &str) {
         .stack_size(512 << 20)
         .spawn(move || {
             let mut s = common::Session::new();
+            s.it.path.push(p.parent().unwrap().join("classes"));
             if let Err(e) = s.it.run_script(&p) {
                 panic!("{name}: {}", e.report());
             }
@@ -19,4 +20,4 @@ fn script(name: &str) {
         .unwrap();
 }
 macro_rules! scripts { ($($n:ident),+) => { $( #[test] fn $n() { script(concat!("t_", stringify!($n), ".m")); } )+ }; }
-scripts!(language, matrices, text, containers, numeric, errors, files, models);
+scripts!(language, matrices, text, containers, numeric, errors, files, models, classes);

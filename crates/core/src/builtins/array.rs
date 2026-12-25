@@ -246,8 +246,10 @@ pub fn order(v: &[f64], desc: bool) -> Vec<usize> {
 }
 fn type_is(v: &Value, k: &str) -> bool {
     match k {
-        "numeric" => v.is_numeric(),
-        "float" => matches!(v, Value::Num(t) if t.class.is_float()),
+        "numeric" => v.is_numeric() || matches!(v, Value::Sparse(s) if !s.logical),
+        "float" => matches!(v, Value::Num(t) if t.class.is_float()) || matches!(v, Value::Sparse(s) if !s.logical),
+        k if matches!(v, Value::Obj(_)) => matches!(v, Value::Obj(o) if o.cls.is_a(k)),
+        "handle" => matches!(v, Value::Map(_)),
         "integer" => matches!(v, Value::Num(t) if t.class.is_int()),
         k => v.class_name() == k,
     }
@@ -797,7 +799,7 @@ pub fn register(t: &mut Table) {
     });
     def!(t, "class", 1, 1, |it, a, n| one(a[0].class_name()));
     def!(t, "isa", 2, 2, |it, a, n| one(type_is(&a[0], &a[1].str()?)));
-    def!(t, "isnumeric", 1, 1, |it, a, n| one(a[0].is_numeric()));
+    def!(t, "isnumeric", 1, 1, |it, a, n| one(type_is(&a[0], "numeric")));
     def!(t, "isreal", 1, 1, |it, a, n| one(matches!(&a[0], Value::Num(t) if t.im.is_none())));
     def!(t, "iscomplex", 1, 1, |it, a, n| one(matches!(&a[0], Value::Num(t) if t.im.is_some())));
     def!(t, "isfloat", 1, 1, |it, a, n| one(type_is(&a[0], "float")));
@@ -807,9 +809,10 @@ pub fn register(t: &mut Table) {
     def!(t, "isstring", 1, 1, |it, a, n| one(matches!(a[0], Value::Str(_))));
     def!(t, "iscell", 1, 1, |it, a, n| one(matches!(a[0], Value::Cell(_))));
     def!(t, "isstruct", 1, 1, |it, a, n| one(matches!(&a[0], Value::Struct(s) if s.cls.is_none())));
-    def!(t, "isobject", 1, 1, |it, a, n| one(matches!(a[0], Value::Map(_))));
-    def!(t, "issparse", 1, 1, |it, a, n| one(false));
-    def!(t, "full", 1, 1, |it, a, n| Ok(a));
+    def!(t, "isobject", 1, 1, |it, a, n| one(matches!(a[0], Value::Map(_) | Value::Obj(_))));
+    def!(t, "issparse", 1, 1, |it, a, n| one(matches!(a[0], Value::Sparse(_))));
+    def!(t, "full", 1, 1, |it, a, n| Ok(vec![crate::sparse::to_full(a.remove(0))?]));
+    def!(t, "sparse", 1, 6, |it, a, n| Ok(vec![crate::sparse::build(&a)?]));
     def!(t, "isnan", 1, 1, |it, a, n| predicate(&a[0], f64::is_nan));
     def!(t, "isinf", 1, 1, |it, a, n| predicate(&a[0], f64::is_infinite));
     def!(t, "isfinite", 1, 1, |it, a, n| match &a[0] {
@@ -842,6 +845,12 @@ pub fn same(a: &Value, b: &Value, nan: bool) -> bool {
         }
         (Value::Func(x), Value::Func(y)) => std::rc::Rc::ptr_eq(x, y) || (matches!((&**x, &**y), (FuncValue::Named(p, _), FuncValue::Named(q, _)) if p == q)),
         (Value::Map(x), Value::Map(y)) => std::rc::Rc::ptr_eq(x, y),
+        (Value::Obj(x), Value::Obj(y)) => x.same(y, nan),
+        (Value::Sym(x), Value::Sym(y)) => x.dims == y.dims && x.data.iter().zip(&y.data).all(|(p, q)| crate::sym::text(p) == crate::sym::text(q)),
+        (Value::Sparse(_), Value::Sparse(_) | Value::Num(_)) | (Value::Num(_), Value::Sparse(_)) => match (crate::sparse::to_full(a.clone()), crate::sparse::to_full(b.clone())) {
+            (Ok(x), Ok(y)) => same(&x, &y, nan),
+            _ => false,
+        },
         _ => false,
     }
 }

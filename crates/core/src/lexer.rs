@@ -30,6 +30,8 @@ pub struct Token {
 const KEYWORDS: &[&str] = &[
     "if", "elseif", "else", "end", "for", "parfor", "while", "switch", "case", "otherwise", "function", "return", "break", "continue", "try", "catch", "global", "persistent", "classdef",
 ];
+/// Keywords only where a class or a function header makes them so.
+const BLOCKS: &[&str] = &["properties", "methods", "events", "enumeration", "arguments"];
 pub fn is_keyword(s: &str) -> bool {
     KEYWORDS.contains(&s)
 }
@@ -39,7 +41,7 @@ const COMMANDS: &[&str] = &[
     "diary", "who", "whos", "which", "shading", "disp", "view", "box", "legend", "pkg", "echo", "tic", "toc", "print",
 ];
 const OPS: &[&str] = &[
-    "...", ".^'", "==", "~=", "!=", "<=", ">=", "&&", "||", ".*", "./", ".\\", ".^", ".'", "+", "-", "*", "/", "\\", "^", "<", ">", "=", "&", "|", "~", "!", ",", ";", ":", "(", ")", "[", "]", "{", "}", ".", "@",
+    "...", ".^'", "==", "~=", "!=", "<=", ">=", "&&", "||", ".*", "./", ".\\", ".^", ".'", "+", "-", "*", "/", "\\", "^", "<", ">", "=", "&", "|", "~", "!", ",", ";", ":", "(", ")", "[", "]", "{", "}", ".", "@", "?",
 ];
 
 pub fn lex(src: &str) -> R<Vec<Token>> {
@@ -49,6 +51,9 @@ pub fn lex(src: &str) -> R<Vec<Token>> {
     let mut line = 1u32;
     let mut stack: Vec<char> = Vec::new();
     let mut sp = false;
+    // Open blocks, and whether an `arguments` block may start here.
+    let mut blocks: Vec<&str> = vec![];
+    let mut header = false;
     let fail = |line: u32, m: &str| -> MError { MError::new("MATLAB:m_syntax", format!("Error: Line: {line}\n{m}")) };
 
     while i < c.len() {
@@ -173,9 +178,28 @@ pub fn lex(src: &str) -> R<Vec<Token>> {
             }
             let w: String = c[s..i].iter().collect();
             let after_dot = !sp && matches!(out.last(), Some(Token { tok: Tok::Op("."), .. }));
+            let decl = matches!(blocks.last(), Some(&"properties" | &"events" | &"enumeration" | &"arguments"));
+            if !after_dot && stmt_start && !decl {
+                let place = if w == "arguments" { header } else { blocks.last() == Some(&"classdef") };
+                let next = c[i..].iter().find(|x| !matches!(x, ' ' | '\t' | '\r'));
+                if let Some(k) = BLOCKS.iter().find(|k| place && **k == w && matches!(next, None | Some('\n' | '(' | '%' | ';' | ','))) {
+                    blocks.push(k);
+                    out.push(Token { tok: Tok::Kw(k), line, sp });
+                    sp = false;
+                    continue;
+                }
+                header = w == "function";
+            }
             if !after_dot {
                 if let Some(k) = KEYWORDS.iter().find(|k| **k == w) {
                     if stack.is_empty() {
+                        match *k {
+                            "end" => {
+                                header = blocks.pop() == Some("arguments");
+                            }
+                            "if" | "for" | "parfor" | "while" | "switch" | "try" | "function" | "classdef" => blocks.push(k),
+                            _ => {}
+                        }
                         out.push(Token { tok: Tok::Kw(k), line, sp });
                         sp = false;
                         continue;
@@ -186,7 +210,7 @@ pub fn lex(src: &str) -> R<Vec<Token>> {
                         continue;
                     }
                 }
-                if stmt_start {
+                if stmt_start && !decl {
                     if let Some((args, n)) = command_args(&w, &c[i..]) {
                         out.push(Token { tok: Tok::Command(w.as_str().into(), args), line, sp });
                         i += n;

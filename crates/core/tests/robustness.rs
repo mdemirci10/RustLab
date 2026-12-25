@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn damaged_source_never_panics() {
-    let mut seeds: Vec<String> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/scripts")).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    let mut seeds: Vec<String> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/scripts")).unwrap().filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok()).collect();
     seeds.sort();
     let junk = ["(", ")", "[", "]", "{", "}", "'", "\"", "end", "@", "...", "%{", "=", ",", ";", "\n", "~", ".", ":", "é", "function "];
     let mut r = 12345u64;

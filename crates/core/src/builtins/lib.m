@@ -356,3 +356,59 @@ function [x, y] = fgrid(r, n)
     [x, y] = meshgrid(linspace(r(1), r(2), n), linspace(r(3), r(4), n));
 end
 function d = eomday(y, m), d = datenum(y, m + 1, 1) - datenum(y, m, 1); end
+
+% --- validation functions for `arguments` and `properties` blocks ---
+function mustBeNumeric(x), if ~isnumeric(x), error('MATLAB:validators:mustBeNumeric', 'Value must be numeric.'); end, end
+function mustBeNumericOrLogical(x), if ~(isnumeric(x) || islogical(x)), error('MATLAB:validators:mustBeNumericOrLogical', 'Value must be numeric or logical.'); end, end
+function mustBeReal(x), if ~isreal(x), error('MATLAB:validators:mustBeReal', 'Value must be real.'); end, end
+function mustBeFinite(x), if ~all(isfinite(x(:))), error('MATLAB:validators:mustBeFinite', 'Value must be finite.'); end, end
+function mustBeNonNan(x), if any(isnan(x(:))), error('MATLAB:validators:mustBeNonNan', 'Value must not be NaN.'); end, end
+function mustBeInteger(x), if ~(isreal(x) && all(isfinite(x(:))) && all(x(:) == floor(x(:)))), error('MATLAB:validators:mustBeInteger', 'Value must be integer.'); end, end
+function mustBePositive(x), if ~all(x(:) > 0), error('MATLAB:validators:mustBePositive', 'Value must be positive.'); end, end
+function mustBeNonpositive(x), if ~all(x(:) <= 0), error('MATLAB:validators:mustBeNonpositive', 'Value must be nonpositive.'); end, end
+function mustBeNegative(x), if ~all(x(:) < 0), error('MATLAB:validators:mustBeNegative', 'Value must be negative.'); end, end
+function mustBeNonnegative(x), if ~all(x(:) >= 0), error('MATLAB:validators:mustBeNonnegative', 'Value must be nonnegative.'); end, end
+function mustBeNonzero(x), if ~all(x(:) ~= 0), error('MATLAB:validators:mustBeNonzero', 'Value must not be zero.'); end, end
+function mustBeGreaterThan(x, c), if ~all(x(:) > c), error('MATLAB:validators:mustBeGreaterThan', 'Value must be greater than %g.', c); end, end
+function mustBeGreaterThanOrEqual(x, c), if ~all(x(:) >= c), error('MATLAB:validators:mustBeGreaterThanOrEqual', 'Value must be greater than or equal to %g.', c); end, end
+function mustBeLessThan(x, c), if ~all(x(:) < c), error('MATLAB:validators:mustBeLessThan', 'Value must be less than %g.', c); end, end
+function mustBeLessThanOrEqual(x, c), if ~all(x(:) <= c), error('MATLAB:validators:mustBeLessThanOrEqual', 'Value must be less than or equal to %g.', c); end, end
+function mustBeInRange(x, a, b, varargin)
+    low = ~any(strcmp(varargin, 'exclusive') | strcmp(varargin, 'exclude-lower'));
+    high = ~any(strcmp(varargin, 'exclusive') | strcmp(varargin, 'exclude-upper'));
+    x = x(:);
+    if ~all((x > a | (low & x == a)) & (x < b | (high & x == b)))
+        error('MATLAB:validators:mustBeInRange', 'Value must be greater than or equal to %g, and less than or equal to %g.', a, b);
+    end
+end
+function mustBeNonempty(x), if isempty(x), error('MATLAB:validators:mustBeNonempty', 'Value must not be empty.'); end, end
+function mustBeNonsparse(x), if issparse(x), error('MATLAB:validators:mustBeNonsparse', 'Value must not be sparse.'); end, end
+function mustBeVector(x, flag)
+    if ~(isvector(x) || (nargin > 1 && isempty(x))), error('MATLAB:validators:mustBeVector', 'Value must be a vector.'); end
+end
+function mustBeRow(x), if ~isrow(x), error('MATLAB:validators:mustBeRow', 'Value must be a row vector.'); end, end
+function mustBeColumn(x), if ~iscolumn(x), error('MATLAB:validators:mustBeColumn', 'Value must be a column vector.'); end, end
+function mustBeMatrix(x), if ~ismatrix(x), error('MATLAB:validators:mustBeMatrix', 'Value must be a matrix.'); end, end
+function mustBeText(x), if ~(ischar(x) || isstring(x) || iscellstr(x)), error('MATLAB:validators:mustBeText', 'Value must be a character vector, string array or cell array of character vectors.'); end, end
+function mustBeTextScalar(x), if ~((ischar(x) && size(x, 1) <= 1) || (isstring(x) && isscalar(x))), error('MATLAB:validators:mustBeTextScalar', 'Value must be a character vector or string scalar.'); end, end
+function mustBeNonzeroLengthText(x)
+    mustBeText(x);
+    if any(strlength(string(x)) == 0), error('MATLAB:validators:mustBeNonzeroLengthText', 'Value must be text with one or more characters.'); end
+end
+function mustBeFile(x), if ~isfile(x), error('MATLAB:validators:mustBeFile', 'The following files do not exist: ''%s''.', char(x)); end, end
+function mustBeFolder(x), if ~isfolder(x), error('MATLAB:validators:mustBeFolder', 'The following folders do not exist: ''%s''.', char(x)); end, end
+function mustBeValidVariableName(x), if ~isvarname(x), error('MATLAB:validators:mustBeValidVariableName', 'Value must be a valid variable name.'); end, end
+function mustBeA(x, c)
+    if ~any(cellfun(@(k) isa(x, k), cellstr(c))), error('MATLAB:validators:mustBeA', 'Value must be one of the following types: ''%s''.', strjoin(cellstr(c), ''', ''')); end
+end
+function mustBeUnderlyingType(x, c), if ~any(strcmp(class(x), c)), error('MATLAB:validators:mustBeUnderlyingType', 'Value must be of the underlying type ''%s''.', char(c)); end, end
+function mustBeMember(x, set)
+    if ~all(ismember(x, set))
+        if isnumeric(set) || islogical(set)
+            t = sprintf('''%g'', ', set);
+        else
+            t = sprintf('''%s'', ', string(set));
+        end
+        error('MATLAB:validators:mustBeMember', 'Value must be a member of this set: %s.', t(1:end-2));
+    end
+end

@@ -31,6 +31,8 @@ impl Idx {
 pub fn to_idx(v: &Value, pos: usize, n: usize) -> R<Idx> {
     let t = match v {
         Value::Num(t) => t,
+        Value::Sparse(s) => return to_idx(&s.full()?.into(), pos, n),
+        Value::Obj(o) if o.number().is_some() => o.number().unwrap(),
         Value::Str(s) if s.data.len() == 1 && s.data[0] == ":" => return Ok(Idx::Colon),
         v => return err_id("MATLAB:badsubscript", format!("Unable to use a value of type {} as an index.", v.class_name())),
     };
@@ -157,6 +159,9 @@ pub fn index(v: &Value, args: &[Value]) -> R<Value> {
     if let Value::Func(_) | Value::Map(_) = v {
         return err(format!("Unable to index a value of type {}.", v.class_name()));
     }
+    if let Value::Sparse(s) = v {
+        return crate::sparse::index(s, args);
+    }
     let idx = to_idxs(args)?;
     let (pos, dims) = resolve_get(&v.dims(), &idx)?;
     Ok(take(v, &pos, dims))
@@ -192,6 +197,9 @@ pub fn take(v: &Value, pos: &[usize], dims: Vec<usize>) -> Value {
         Value::Str(t) => Arr::new(dims, gather(&t.data, pos)).into(),
         Value::Cell(t) => Arr::new(dims, gather(&t.data, pos)).into(),
         Value::Struct(t) => StructArr { keys: t.keys.clone(), elems: Arr::new(dims, gather(&t.elems.data, pos)), cls: t.cls }.into(),
+        Value::Sym(t) => Arr::new(dims, gather(&t.data, pos)).into(),
+        Value::Obj(o) => o.each(|v| take(v, pos, dims.clone()), |e| Arr::new(dims.clone(), gather(&e.data, pos))).into(),
+        Value::Sparse(s) => s.full().map_or_else(|_| Value::empty(), |t| take(&t.into(), pos, dims)),
         v => v.clone(),
     }
 }
@@ -355,6 +363,16 @@ pub fn assign(base: &mut Value, args: &[Value], rhs: &Value) -> R<()> {
         }
     }
     let idx = to_idxs(args)?;
+    if let Value::Sparse(s) = base {
+        *base = crate::sparse::assign(s, args, rhs)?.into();
+        return Ok(());
+    }
+    if let Value::Sparse(s) = rhs {
+        return assign(base, args, &s.full()?.into());
+    }
+    if matches!(rhs, Value::Sym(_)) && matches!(base, Value::Num(_)) {
+        *base = crate::sym::to_sym(base)?;
+    }
     // Adopt the right-hand container type when the target is still empty.
     let base_empty = base.is_empty() && matches!(base, Value::Num(_));
     match (&*base, rhs) {
@@ -367,6 +385,7 @@ pub fn assign(base: &mut Value, args: &[Value], rhs: &Value) -> R<()> {
                 *base = Tensor::with_class(t.dims.clone(), vec![], r.class).into();
             }
         }
+        (Value::Num(_), Value::Obj(r)) if base_empty => *base = r.none().into(),
         (Value::Num(_), Value::Func(_) | Value::Map(_)) if base_empty && idx.iter().all(|i| matches!(i, Idx::List(v, _) if v == &[0])) => {
             *base = rhs.clone();
             return Ok(());
@@ -455,8 +474,30 @@ pub fn assign(base: &mut Value, args: &[Value], rhs: &Value) -> R<()> {
             scatter(&mut t.elems.data, &plan.pos, &rd);
             t.elems.dims = plan.new_dims;
         }
+        Value::Sym(t) => {
+            let Value::Sym(r) = crate::sym::to_sym(rhs)? else { unreachable!() };
+            let t = Rc::make_mut(t);
+            resize(&mut t.data, &t.dims, &plan.new_dims, crate::sym::zero());
+            scatter(&mut t.data, &plan.pos, &r.data);
+            t.dims = plan.new_dims;
+        }
+        Value::Obj(t) => {
+            let Value::Obj(r) = rhs else {
+                return err(format!("Conversion to {} from {} is not possible.", t.cls.name, rhs.class_name()));
+            };
+            if !Rc::ptr_eq(&t.cls, &r.cls) && !r.cls.is_a(&t.cls.name) {
+                return err(format!("Conversion to {} from {} is not possible.", t.cls.name, r.cls.name));
+            }
+            let t = Rc::make_mut(t);
+            if !t.cls.parallel.is_empty() {
+                return t.zip_mut(r, |a, b| assign(a, args, b));
+            }
+            resize(&mut t.elems.data, &t.elems.dims, &plan.new_dims, crate::classes::Inst::Hole);
+            scatter(&mut t.elems.data, &plan.pos, &r.elems.data);
+            t.elems.dims = plan.new_dims;
+        }
         Value::Func(_) => return err("Unable to index into a function handle for assignment."),
-        Value::Map(_) => unreachable!(),
+        Value::Map(_) | Value::Sparse(_) => unreachable!(),
     }
     Ok(())
 }
@@ -566,6 +607,9 @@ pub fn concat(dim: usize, items: Vec<Value>) -> R<Value> {
     if items.is_empty() {
         return Ok(Value::empty());
     }
+    if items.iter().any(|v| matches!(v, Value::Sparse(_))) && items.iter().all(|v| matches!(v, Value::Sparse(_) | Value::Num(_))) {
+        return crate::sparse::concat(dim, &items);
+    }
     let any_cell = items.iter().any(|v| matches!(v, Value::Cell(_)));
     let any_struct = items.iter().any(|v| matches!(v, Value::Struct(_)));
     let any_str = items.iter().any(|v| matches!(v, Value::Str(_)));
@@ -582,6 +626,15 @@ pub fn concat(dim: usize, items: Vec<Value>) -> R<Value> {
             }
         }
         let p: Vec<(&[usize], &[Value])> = parts.iter().map(|c| (&c.dims[..], &c.data[..])).collect();
+        let (d, x) = cat_raw(dim, &p)?;
+        return Ok(Arr::new(d, x).into());
+    }
+    if !any_cell && items.iter().any(|v| matches!(v, Value::Obj(_))) {
+        return cat_objects(dim, items);
+    }
+    if items.iter().any(|v| matches!(v, Value::Sym(_))) {
+        let parts = items.iter().map(crate::sym::to_sym).collect::<R<Vec<_>>>()?;
+        let p: Vec<(&[usize], &[crate::sym::S])> = parts.iter().filter_map(|v| if let Value::Sym(c) = v { Some((&c.dims[..], &c.data[..])) } else { None }).collect();
         let (d, x) = cat_raw(dim, &p)?;
         return Ok(Arr::new(d, x).into());
     }
@@ -698,4 +751,33 @@ fn cat_raw<T: Clone>(dim: usize, parts: &[(&[usize], &[T])]) -> R<(Vec<usize>, V
         }
     }
     Ok((norm_dims(out), data))
+}
+
+fn cat_objects(dim: usize, items: Vec<Value>) -> R<Value> {
+    let mut parts = vec![];
+    for v in items {
+        match v {
+            Value::Obj(o) => parts.push(o),
+            v if v.is_empty() => {}
+            v => {
+                let Some(o) = parts.first() else { return err(format!("Unable to concatenate a {} array and an object array.", v.class_name())) };
+                return err(format!("Unable to concatenate a {} array and a {} array.", o.cls.name, v.class_name()));
+            }
+        }
+    }
+    let first = parts[0].clone();
+    if let Some(o) = parts.iter().find(|o| o.cls.name != first.cls.name) {
+        return err(format!("Unable to concatenate a {} array and a {} array.", first.cls.name, o.cls.name));
+    }
+    if !first.cls.parallel.is_empty() {
+        let mut r = (*first).clone();
+        for &s in &first.cls.parallel {
+            let v = concat(dim, parts.iter().map(|p| p.slot(s)).collect())?;
+            r.put(s, v);
+        }
+        return Ok(r.into());
+    }
+    let p: Vec<(&[usize], &[crate::classes::Inst])> = parts.iter().map(|c| (&c.elems.dims[..], &c.elems.data[..])).collect();
+    let (d, x) = cat_raw(dim, &p)?;
+    Ok(crate::classes::ObjArr { cls: first.cls.clone(), elems: Arr::new(d, x) }.into())
 }

@@ -1,6 +1,7 @@
 //! RustLab core: a MATLAB-compatible interpreter with no external dependencies.
 pub mod ast;
 pub mod builtins;
+pub mod classes;
 pub mod format;
 pub mod index;
 pub mod interp;
@@ -11,6 +12,8 @@ pub mod parser;
 pub mod plot;
 pub mod regex;
 pub mod sim;
+pub mod sparse;
+pub mod sym;
 pub mod value;
 
 pub use interp::{Host, Interp};

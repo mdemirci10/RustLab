@@ -159,6 +159,14 @@ fn compare(a: &Tensor, b: &Tensor, f: impl Fn(f64, f64) -> bool) -> R<Value> {
 
 pub fn binary(op: BinOp, a: &Value, b: &Value) -> R<Value> {
     use BinOp::*;
+    match (a, b) {
+        (Value::Num(_), Value::Num(_)) => {}
+        (Value::Sym(_), _) | (_, Value::Sym(_)) => return crate::sym::binary(op, a, b),
+        (Value::Obj(o), _) if o.number().is_some() => return binary(op, &Value::Num(o.number().unwrap().clone()), b),
+        (_, Value::Obj(o)) if o.number().is_some() => return binary(op, a, &Value::Num(o.number().unwrap().clone())),
+        (Value::Sparse(_), Value::Sparse(_) | Value::Num(_)) | (Value::Num(_), Value::Sparse(_)) => return crate::sparse::binary(op, a, b),
+        _ => {}
+    }
     if let (Value::Num(x), Value::Num(y)) = (a, b) {
         if x.re.len() == 1 && y.re.len() == 1 && x.class == Class::Double && y.class == Class::Double && x.im.is_none() && y.im.is_none() && x.dims.len() == 2 && y.dims.len() == 2 {
             let (p, q) = (x.re[0], y.re[0]);
@@ -269,6 +277,11 @@ fn tensor_op(op: BinOp, a: &Tensor, b: &Tensor) -> R<Value> {
 }
 
 pub fn negate(v: &Value) -> R<Value> {
+    match v {
+        Value::Sym(_) => return crate::sym::binary(BinOp::Mul, &(-1.0).into(), v),
+        Value::Sparse(_) => return crate::sparse::binary(BinOp::Mul, &(-1.0).into(), v),
+        _ => {}
+    }
     let t = v.tensor()?;
     let class = if matches!(t.class, Class::Logical | Class::Char) { Class::Double } else { t.class };
     let mut r = t.map(|x| -x);
@@ -276,6 +289,9 @@ pub fn negate(v: &Value) -> R<Value> {
     Ok(r.fit_class(class).into())
 }
 pub fn not(v: &Value) -> R<Value> {
+    if let Value::Sparse(s) = v {
+        return crate::sparse::from_value(&not(&s.full()?.into())?);
+    }
     let t = v.tensor()?;
     if t.re.iter().any(|x| x.is_nan()) {
         return err("NaN values cannot be converted to logicals.");
@@ -318,6 +334,9 @@ pub fn transpose(v: &Value, conj: bool) -> R<Value> {
         Value::Str(t) => Arr::new(vec![c, r], tr(r, c, &t.data)).into(),
         Value::Cell(t) => Arr::new(vec![c, r], tr(r, c, &t.data)).into(),
         Value::Struct(s) => StructArr { keys: s.keys.clone(), elems: Arr::new(vec![c, r], tr(r, c, &s.elems.data)), cls: s.cls }.into(),
+        Value::Sym(t) => Arr::new(vec![c, r], tr(r, c, &t.data)).into(),
+        Value::Sparse(s) => crate::sparse::transpose(s, conj).into(),
+        Value::Obj(o) if !o.cls.parallel.is_empty() || r * c > 1 => o.each(|v| transpose(v, false).unwrap_or_else(|_| v.clone()), |e| Arr::new(vec![c, r], tr(r, c, &e.data))).into(),
         v => v.clone(),
     })
 }
