@@ -1,0 +1,198 @@
+//! The library of physical blocks: ports, settings, and where the blocks sit in the
+//! libraries of other programs. The paths and names of settings are written from memory.
+use super::super::library::{Param, Spec};
+use super::Dom::{self, *};
+
+/// A physical port: its label, what connects to it, and whether a signal leaves by it.
+pub type PortDef = (&'static str, Dom, bool);
+pub struct Part {
+    pub kind: &'static str,
+    pub left: &'static [PortDef],
+    pub right: &'static [PortDef],
+    pub lib: &'static str,
+}
+const fn p(name: &'static str, default: &'static str, label: &'static str) -> Param {
+    Param { name, default, label, choices: &[] }
+}
+const fn c(name: &'static str, default: &'static str, label: &'static str, choices: &'static [&'static str]) -> Param {
+    Param { name, default, label, choices }
+}
+const fn s(group: &'static str, kind: &'static str, name: &'static str, size: (f64, f64), about: &'static str, params: &'static [Param]) -> Spec {
+    Spec { kind, name, group, about, size, params }
+}
+const fn t(kind: &'static str, left: &'static [PortDef], right: &'static [PortDef], lib: &'static str) -> Part {
+    Part { kind, left, right, lib }
+}
+const ONOFF: &[&str] = &["off", "on"];
+const PRIORITY: &[&str] = &["High", "Low", "None"];
+
+pub const GROUPS: [&str; 7] = ["Physical Utilities", "Electrical", "Mechanical Translational", "Mechanical Rotational", "Thermal", "Hydraulic", "Physical Signals"];
+const PHYSICAL_UTILITIES: &str = "Physical Utilities";
+const ELECTRICAL: &str = "Electrical";
+const MECHANICAL_TRANSLATIONAL: &str = "Mechanical Translational";
+const MECHANICAL_ROTATIONAL: &str = "Mechanical Rotational";
+const THERMAL: &str = "Thermal";
+const HYDRAULIC: &str = "Hydraulic";
+const PHYSICAL_SIGNALS: &str = "Physical Signals";
+/// Blocks as the library lists them. A setting `X` has its unit in `X_unit`.
+pub const SPECS: &[Spec] = &[
+    s(PHYSICAL_UTILITIES, "SolverConfiguration", "Solver Configuration", (60.0, 40.0), "Needed once in every physical network", &[c("DoDC", "off", "Start simulation from steady state", &["off", "on"]), c("UseLocalSolver", "off", "Use local solver", &["off", "on"]), p("LocalSolverSampleTime", ".001", "Sample time of the local solver")]),
+    s(PHYSICAL_UTILITIES, "SimulinkPSConverter", "Simulink-PS Converter", (30.0, 20.0), "Leads a signal into a physical network", &[p("Unit", "1", "Input signal unit (1 for the SI unit of the block it leads to)"), c("AffineConversion", "on", "Convert temperatures with their offset", &["off", "on"]), c("FilteringAndDerivatives", "provide", "Input handling", &["provide", "filter", "zero"]), c("SimscapeFilterOrder", "1", "Order of the input filter", &["1", "2"]), p("InputFilterTimeConstant", ".001", "Time constant of the input filter (s)")]),
+    s(PHYSICAL_UTILITIES, "PSSimulinkConverter", "PS-Simulink Converter", (30.0, 20.0), "Leads a physical signal out of a network", &[p("Unit", "1", "Output signal unit (1 for the SI unit)"), c("AffineConversion", "on", "Convert temperatures with their offset", &["off", "on"])]),
+    s(PHYSICAL_UTILITIES, "PMIOPort", "Connection Port", (30.0, 14.0), "A physical port of the subsystem around it", &[p("Port", "1", "Port number"), c("Side", "Left", "Side of the subsystem", &["Left", "Right"])]),
+    s(ELECTRICAL, "Resistor", "Resistor", (50.0, 36.0), "v = R*i", &[p("R", "1", "Resistance"), p("R_unit", "Ohm", "")]),
+    s(ELECTRICAL, "VariableResistor", "Variable Resistor", (50.0, 36.0), "v = R*i with R from a signal", &[p("Rmin", "0", "Minimum resistance"), p("Rmin_unit", "Ohm", "")]),
+    s(ELECTRICAL, "Capacitor", "Capacitor", (50.0, 36.0), "i = C*dv/dt", &[p("C", "1e-6", "Capacitance"), p("C_unit", "F", ""), p("r", "1e-6", "Series resistance"), p("r_unit", "Ohm", ""), p("g", "0", "Parallel conductance"), p("g_unit", "1/Ohm", ""), p("vc", "0", "Initial voltage"), p("vc_unit", "V", ""), c("vc_specify", "on", "Use this initial value", ONOFF), c("vc_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(ELECTRICAL, "Inductor", "Inductor", (50.0, 36.0), "v = L*di/dt", &[p("L", "1e-6", "Inductance"), p("L_unit", "H", ""), p("r", "0", "Series resistance"), p("r_unit", "Ohm", ""), p("g", "1e-9", "Parallel conductance"), p("g_unit", "1/Ohm", ""), p("i_L", "0", "Initial current"), p("i_L_unit", "A", ""), c("i_L_specify", "on", "Use this initial value", ONOFF), c("i_L_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(ELECTRICAL, "IdealTransformer", "Ideal Transformer", (50.0, 60.0), "v1 = n*v2, i2 = n*i1", &[p("n", "1", "Winding ratio"), p("n_unit", "1", "")]),
+    s(ELECTRICAL, "MutualInductor", "Mutual Inductor", (50.0, 60.0), "Two coupled windings", &[p("L1", "10", "Inductance L1"), p("L1_unit", "H", ""), p("L2", "0.1", "Inductance L2"), p("L2_unit", "H", ""), p("k", "0.9", "Coefficient of coupling"), p("k_unit", "1", ""), p("i1", "0", "Initial current, winding 1"), p("i1_unit", "A", ""), c("i1_specify", "on", "Use this initial value", ONOFF), c("i1_priority", "High", "Priority of the initial value", PRIORITY), p("i2", "0", "Initial current, winding 2"), p("i2_unit", "A", ""), c("i2_specify", "on", "Use this initial value", ONOFF), c("i2_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(ELECTRICAL, "Gyrator", "Gyrator", (50.0, 60.0), "i1 = G*v2, i2 = G*v1", &[p("G", "1", "Gyration conductance"), p("G_unit", "1/Ohm", "")]),
+    s(ELECTRICAL, "Diode", "Diode", (50.0, 36.0), "Conducts above a forward voltage", &[p("Vf", "0.6", "Forward voltage"), p("Vf_unit", "V", ""), p("Ron", "0.3", "On resistance"), p("Ron_unit", "Ohm", ""), p("Goff", "1e-8", "Off conductance"), p("Goff_unit", "1/Ohm", "")]),
+    s(ELECTRICAL, "ElectricalSwitch", "Electrical Switch", (50.0, 36.0), "Closed while the signal is above the threshold", &[p("R_closed", "0.01", "Closed resistance"), p("R_closed_unit", "Ohm", ""), p("G_open", "1e-8", "Open conductance"), p("G_open_unit", "1/Ohm", ""), p("Threshold", "0.5", "Threshold")]),
+    s(ELECTRICAL, "OpAmp", "Op-Amp", (50.0, 60.0), "Ideal amplifier: equal inputs, no input current", &[]),
+    s(ELECTRICAL, "ElectricalReference", "Electrical Reference", (30.0, 30.0), "Ground", &[]),
+    s(ELECTRICAL, "DCVoltageSource", "DC Voltage Source", (40.0, 40.0), "Constant voltage", &[p("v0", "1", "Constant voltage"), p("v0_unit", "V", "")]),
+    s(ELECTRICAL, "DCCurrentSource", "DC Current Source", (40.0, 40.0), "Constant current from + to - through the source", &[p("i0", "1", "Constant current"), p("i0_unit", "A", "")]),
+    s(ELECTRICAL, "ACVoltageSource", "AC Voltage Source", (40.0, 40.0), "amp*sin(2*pi*f*t + shift)", &[p("amp", "169.71", "Peak amplitude"), p("amp_unit", "V", ""), p("shift", "0", "Phase shift"), p("shift_unit", "deg", ""), p("frequency", "60", "Frequency"), p("frequency_unit", "Hz", "")]),
+    s(ELECTRICAL, "ACCurrentSource", "AC Current Source", (40.0, 40.0), "amp*sin(2*pi*f*t + shift)", &[p("amp", "14.142", "Peak amplitude"), p("amp_unit", "A", ""), p("shift", "0", "Phase shift"), p("shift_unit", "deg", ""), p("frequency", "60", "Frequency"), p("frequency_unit", "Hz", "")]),
+    s(ELECTRICAL, "ControlledVoltageSource", "Controlled Voltage Source", (40.0, 40.0), "Voltage from a signal", &[]),
+    s(ELECTRICAL, "ControlledCurrentSource", "Controlled Current Source", (40.0, 40.0), "Current from a signal, from + to - through the source", &[]),
+    s(ELECTRICAL, "VoltageSensor", "Voltage Sensor", (40.0, 40.0), "Voltage between two points", &[]),
+    s(ELECTRICAL, "CurrentSensor", "Current Sensor", (40.0, 40.0), "Current from + to -", &[]),
+    s(ELECTRICAL, "RotationalElectromechanicalConverter", "Rotational Electromechanical Converter", (50.0, 60.0), "T = K*i, v = K*w", &[p("K", "0.1", "Constant of proportionality"), p("K_unit", "V/(rad/s)", "")]),
+    s(ELECTRICAL, "TranslationalElectromechanicalConverter", "Translational Electromechanical Converter", (50.0, 60.0), "F = K*i, v = K*velocity", &[p("K", "0.1", "Constant of proportionality"), p("K_unit", "V/(m/s)", "")]),
+    s(MECHANICAL_TRANSLATIONAL, "Mass", "Mass", (40.0, 40.0), "F = m*dv/dt", &[p("mass", "1", "Mass"), p("mass_unit", "kg", ""), p("v", "0", "Initial velocity"), p("v_unit", "m/s", ""), c("v_specify", "on", "Use this initial value", ONOFF), c("v_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(MECHANICAL_TRANSLATIONAL, "TranslationalSpring", "Translational Spring", (50.0, 36.0), "F = k*x", &[p("spr_rate", "1000", "Spring rate"), p("spr_rate_unit", "N/m", ""), p("x", "0", "Initial deformation"), p("x_unit", "m", ""), c("x_specify", "on", "Use this initial value", ONOFF), c("x_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(MECHANICAL_TRANSLATIONAL, "TranslationalDamper", "Translational Damper", (50.0, 36.0), "F = D*v", &[p("D", "100", "Damping coefficient"), p("D_unit", "N/(m/s)", "")]),
+    s(MECHANICAL_TRANSLATIONAL, "TranslationalFriction", "Translational Friction", (50.0, 36.0), "Breakaway, Coulomb and viscous friction", &[p("brkwy_frc", "25", "Breakaway friction force"), p("brkwy_frc_unit", "N", ""), p("brkwy_vel", "0.1", "Breakaway friction velocity"), p("brkwy_vel_unit", "m/s", ""), p("Col_frc", "20", "Coulomb friction force"), p("Col_frc_unit", "N", ""), p("visc_coef", "100", "Viscous friction coefficient"), p("visc_coef_unit", "N/(m/s)", "")]),
+    s(MECHANICAL_TRANSLATIONAL, "TranslationalHardStop", "Translational Hard Stop", (50.0, 36.0), "Limits the travel between two bodies", &[p("upper_bnd", "0.1", "Upper bound"), p("upper_bnd_unit", "m", ""), p("lower_bnd", "-0.1", "Lower bound"), p("lower_bnd_unit", "m", ""), p("stiff_up", "1e6", "Stiffness at the upper bound"), p("stiff_up_unit", "N/m", ""), p("stiff_low", "1e6", "Stiffness at the lower bound"), p("stiff_low_unit", "N/m", ""), p("D_up", "150", "Damping at the upper bound"), p("D_up_unit", "N/(m/s)", ""), p("D_low", "150", "Damping at the lower bound"), p("D_low_unit", "N/(m/s)", ""), c("rebound", "Undamped rebound", "Damping", &["Undamped rebound", "Damped rebound"]), p("x", "0", "Initial position"), p("x_unit", "m", ""), c("x_specify", "on", "Use this initial value", ONOFF), c("x_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(MECHANICAL_TRANSLATIONAL, "TranslationalReference", "Mechanical Translational Reference", (30.0, 30.0), "Does not move", &[]),
+    s(MECHANICAL_TRANSLATIONAL, "IdealForceSource", "Ideal Force Source", (40.0, 40.0), "Force from a signal; pushes R away from C", &[]),
+    s(MECHANICAL_TRANSLATIONAL, "IdealTranslationalVelocitySource", "Ideal Translational Velocity Source", (40.0, 40.0), "Velocity of R relative to C from a signal", &[]),
+    s(MECHANICAL_TRANSLATIONAL, "IdealForceSensor", "Ideal Force Sensor", (40.0, 40.0), "Force that passes from R to C", &[]),
+    s(MECHANICAL_TRANSLATIONAL, "IdealTranslationalMotionSensor", "Ideal Translational Motion Sensor", (40.0, 54.0), "Velocity and position of R relative to C", &[p("offset", "0", "Initial position"), p("offset_unit", "m", "")]),
+    s(MECHANICAL_ROTATIONAL, "Inertia", "Inertia", (40.0, 40.0), "T = J*dw/dt", &[p("inertia", "0.01", "Inertia"), p("inertia_unit", "kg*m^2", ""), p("w", "0", "Initial velocity"), p("w_unit", "rad/s", ""), c("w_specify", "on", "Use this initial value", ONOFF), c("w_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(MECHANICAL_ROTATIONAL, "RotationalSpring", "Rotational Spring", (50.0, 36.0), "T = k*angle", &[p("spr_rate", "10", "Spring rate"), p("spr_rate_unit", "N*m/rad", ""), p("phi", "0", "Initial deformation"), p("phi_unit", "rad", ""), c("phi_specify", "on", "Use this initial value", ONOFF), c("phi_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(MECHANICAL_ROTATIONAL, "RotationalDamper", "Rotational Damper", (50.0, 36.0), "T = D*w", &[p("D", "0.001", "Damping coefficient"), p("D_unit", "N*m/(rad/s)", "")]),
+    s(MECHANICAL_ROTATIONAL, "RotationalFriction", "Rotational Friction", (50.0, 36.0), "Breakaway, Coulomb and viscous friction", &[p("brkwy_trq", "25", "Breakaway friction torque"), p("brkwy_trq_unit", "N*m", ""), p("brkwy_vel", "0.1", "Breakaway friction velocity"), p("brkwy_vel_unit", "rad/s", ""), p("Col_trq", "20", "Coulomb friction torque"), p("Col_trq_unit", "N*m", ""), p("visc_coef", "0.001", "Viscous friction coefficient"), p("visc_coef_unit", "N*m/(rad/s)", "")]),
+    s(MECHANICAL_ROTATIONAL, "RotationalHardStop", "Rotational Hard Stop", (50.0, 36.0), "Limits the travel between two bodies", &[p("upper_bnd", "0.1", "Upper bound"), p("upper_bnd_unit", "rad", ""), p("lower_bnd", "-0.1", "Lower bound"), p("lower_bnd_unit", "rad", ""), p("stiff_up", "1e6", "Stiffness at the upper bound"), p("stiff_up_unit", "N*m/rad", ""), p("stiff_low", "1e6", "Stiffness at the lower bound"), p("stiff_low_unit", "N*m/rad", ""), p("D_up", "0.01", "Damping at the upper bound"), p("D_up_unit", "N*m/(rad/s)", ""), p("D_low", "0.01", "Damping at the lower bound"), p("D_low_unit", "N*m/(rad/s)", ""), c("rebound", "Undamped rebound", "Damping", &["Undamped rebound", "Damped rebound"]), p("phi", "0", "Initial position"), p("phi_unit", "rad", ""), c("phi_specify", "on", "Use this initial value", ONOFF), c("phi_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(MECHANICAL_ROTATIONAL, "RotationalReference", "Mechanical Rotational Reference", (30.0, 30.0), "Does not move", &[]),
+    s(MECHANICAL_ROTATIONAL, "IdealTorqueSource", "Ideal Torque Source", (40.0, 40.0), "Torque from a signal; pushes R away from C", &[]),
+    s(MECHANICAL_ROTATIONAL, "IdealAngularVelocitySource", "Ideal Angular Velocity Source", (40.0, 40.0), "Velocity of R relative to C from a signal", &[]),
+    s(MECHANICAL_ROTATIONAL, "IdealTorqueSensor", "Ideal Torque Sensor", (40.0, 40.0), "Torque that passes from R to C", &[]),
+    s(MECHANICAL_ROTATIONAL, "IdealRotationalMotionSensor", "Ideal Rotational Motion Sensor", (40.0, 54.0), "Velocity and position of R relative to C", &[p("offset", "0", "Initial angle"), p("offset_unit", "rad", "")]),
+    s(MECHANICAL_TRANSLATIONAL, "Lever", "Lever", (50.0, 60.0), "v_C = (BC*v_A + AC*v_B)/(AC + BC)", &[p("AC", "0.1", "Arm length AC"), p("AC_unit", "m", ""), p("BC", "0.1", "Arm length BC"), p("BC_unit", "m", "")]),
+    s(MECHANICAL_ROTATIONAL, "GearBox", "Gear Box", (40.0, 40.0), "w_S = ratio*w_O", &[p("ratio", "5", "Gear ratio"), p("ratio_unit", "1", "")]),
+    s(MECHANICAL_ROTATIONAL, "WheelAndAxle", "Wheel and Axle", (40.0, 40.0), "v = r*w", &[p("radius", "0.05", "Wheel radius"), p("radius_unit", "m", ""), c("orientation", "Drives in positive direction", "Mechanism orientation", &["Drives in positive direction", "Drives in negative direction"])]),
+    s(THERMAL, "ThermalMass", "Thermal Mass", (40.0, 40.0), "Q = c*m*dT/dt", &[p("mass", "1", "Mass"), p("mass_unit", "kg", ""), p("sp_heat", "447", "Specific heat"), p("sp_heat_unit", "J/(kg*K)", ""), p("T", "300", "Initial temperature"), p("T_unit", "K", ""), c("T_specify", "on", "Use this initial value", ONOFF), c("T_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(THERMAL, "ConductiveHeatTransfer", "Conductive Heat Transfer", (50.0, 36.0), "Q = k*A/D*(T_A - T_B)", &[p("area", "1e-4", "Area"), p("area_unit", "m^2", ""), p("thickness", "0.1", "Thickness"), p("thickness_unit", "m", ""), p("th_cond", "401", "Thermal conductivity"), p("th_cond_unit", "W/(m*K)", "")]),
+    s(THERMAL, "ConvectiveHeatTransfer", "Convective Heat Transfer", (50.0, 36.0), "Q = k*A*(T_A - T_B)", &[p("area", "1e-4", "Area"), p("area_unit", "m^2", ""), p("heat_tr_coeff", "20", "Heat transfer coefficient"), p("heat_tr_coeff_unit", "W/(m^2*K)", "")]),
+    s(THERMAL, "RadiativeHeatTransfer", "Radiative Heat Transfer", (50.0, 36.0), "Q = k*A*(T_A^4 - T_B^4)", &[p("area", "1e-4", "Area"), p("area_unit", "m^2", ""), p("rad_tr_coeff", "4e-8", "Radiation coefficient"), p("rad_tr_coeff_unit", "W/(m^2*K^4)", "")]),
+    s(THERMAL, "ThermalReference", "Thermal Reference", (30.0, 30.0), "Absolute zero", &[]),
+    s(THERMAL, "HeatFlowSource", "Heat Flow Rate Source", (40.0, 40.0), "Constant heat flow from A to B", &[p("heat_flow", "0", "Heat flow rate"), p("heat_flow_unit", "W", "")]),
+    s(THERMAL, "TemperatureSource", "Temperature Source", (40.0, 40.0), "Constant difference T_B - T_A", &[p("temperature_difference", "293.15", "Temperature difference"), p("temperature_difference_unit", "K", "")]),
+    s(THERMAL, "ControlledHeatFlowSource", "Controlled Heat Flow Rate Source", (40.0, 40.0), "Heat flow from A to B from a signal", &[]),
+    s(THERMAL, "ControlledTemperatureSource", "Controlled Temperature Source", (40.0, 40.0), "T_B - T_A from a signal", &[]),
+    s(THERMAL, "HeatFlowSensor", "Heat Flow Rate Sensor", (40.0, 40.0), "Heat flow from A to B", &[]),
+    s(THERMAL, "TemperatureSensor", "Temperature Sensor", (40.0, 40.0), "T_A - T_B", &[]),
+    s(HYDRAULIC, "HydraulicReference", "Hydraulic Reference", (30.0, 30.0), "Atmospheric pressure", &[]),
+    s(HYDRAULIC, "LinearHydraulicResistance", "Linear Hydraulic Resistance", (50.0, 36.0), "p = R*q", &[p("resistance", "1e10", "Resistance"), p("resistance_unit", "Pa/(m^3/s)", "")]),
+    s(HYDRAULIC, "HydraulicOrifice", "Constant Area Hydraulic Orifice", (50.0, 36.0), "q = Cd*A*sqrt(2*p/rho)", &[p("area", "1e-4", "Orifice area"), p("area_unit", "m^2", ""), p("C_d", "0.7", "Flow discharge coefficient"), p("C_d_unit", "1", ""), p("density", "850", "Fluid density"), p("density_unit", "kg/m^3", ""), p("p_cr", "100", "Pressure difference below which the flow is laminar"), p("p_cr_unit", "Pa", "")]),
+    s(HYDRAULIC, "HydraulicChamber", "Constant Volume Hydraulic Chamber", (40.0, 40.0), "q = V/B*dp/dt", &[p("volume", "1e-3", "Chamber volume"), p("volume_unit", "m^3", ""), p("bulk", "1.6e9", "Bulk modulus of the fluid"), p("bulk_unit", "Pa", ""), p("p", "0", "Initial pressure"), p("p_unit", "Pa", ""), c("p_specify", "on", "Use this initial value", ONOFF), c("p_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(HYDRAULIC, "HydraulicTank", "Hydraulic Tank", (40.0, 40.0), "Open tank: p = rho*g*level", &[p("tank_area", "1", "Cross section"), p("tank_area_unit", "m^2", ""), p("density", "850", "Fluid density"), p("density_unit", "kg/m^3", ""), p("level", "1", "Initial level"), p("level_unit", "m", ""), c("level_specify", "on", "Use this initial value", ONOFF), c("level_priority", "High", "Priority of the initial value", PRIORITY)]),
+    s(HYDRAULIC, "HydraulicPressureSource", "Hydraulic Pressure Source", (40.0, 40.0), "p_A - p_B from a signal", &[]),
+    s(HYDRAULIC, "HydraulicFlowSource", "Hydraulic Flow Rate Source", (40.0, 40.0), "Flow from A to B from a signal", &[]),
+    s(HYDRAULIC, "HydraulicPressureSensor", "Hydraulic Pressure Sensor", (40.0, 40.0), "p_A - p_B", &[]),
+    s(HYDRAULIC, "HydraulicFlowSensor", "Hydraulic Flow Rate Sensor", (40.0, 40.0), "Flow from A to B", &[]),
+    s(HYDRAULIC, "HydroMechanicalConverter", "Translational Hydro-Mechanical Converter", (50.0, 60.0), "F = A*p, q = A*v", &[p("area", "5e-4", "Piston area"), p("area_unit", "m^2", ""), c("or", "Acts in positive direction", "Converter orientation", &["Acts in positive direction", "Acts in negative direction"])]),
+    s(PHYSICAL_SIGNALS, "PSConstant", "PS Constant", (30.0, 30.0), "Constant physical signal", &[p("constant", "1", "Constant"), p("constant_unit", "1", "")]),
+    s(PHYSICAL_SIGNALS, "PSGain", "PS Gain", (30.0, 30.0), "Product with a constant", &[p("gain", "1", "Gain"), p("gain_unit", "1", "")]),
+    s(PHYSICAL_SIGNALS, "PSAdd", "PS Add", (30.0, 30.0), "Sum of two signals", &[]),
+    s(PHYSICAL_SIGNALS, "PSSubtract", "PS Subtract", (30.0, 30.0), "First signal minus the second", &[]),
+    s(PHYSICAL_SIGNALS, "PSProduct", "PS Product", (30.0, 30.0), "Product of two signals", &[]),
+    s(PHYSICAL_SIGNALS, "PSDivide", "PS Divide", (30.0, 30.0), "First signal divided by the second", &[]),
+    s(PHYSICAL_SIGNALS, "PSSaturation", "PS Saturation", (30.0, 30.0), "Limits a signal", &[p("upper_limit", "0.5", "Upper limit"), p("upper_limit_unit", "1", ""), p("lower_limit", "-0.5", "Lower limit"), p("lower_limit_unit", "1", "")]),
+    s(PHYSICAL_SIGNALS, "PSLookup", "PS Lookup Table (1D)", (40.0, 40.0), "Interpolates in a table", &[p("x", "[1 2 3 4 5]", "Input vector"), p("x_unit", "1", ""), p("f", "[0 1 2 3 4]", "Table of outputs"), p("f_unit", "1", ""), c("extrap_method", "Nearest", "Beyond the table", &["Nearest", "Linear"])]),
+    s(PHYSICAL_SIGNALS, "PSIntegrator", "PS Integrator", (30.0, 30.0), "Integral over time", &[p("x0", "0", "Initial output")]),
+];
+/// The physical ports of the same blocks, in the same order.
+pub const PARTS: &[Part] = &[
+    t("SolverConfiguration", &[], &[("", Any, false)], "nesl_utility/Solver\nConfiguration"),
+    t("SimulinkPSConverter", &[], &[("", Signal, true)], "nesl_utility/Simulink-PS\nConverter"),
+    t("PSSimulinkConverter", &[("", Signal, false)], &[], "nesl_utility/PS-Simulink\nConverter"),
+    t("PMIOPort", &[], &[("", Any, false)], "nesl_utility/Connection Port"),
+    t("Resistor", &[("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Resistor"),
+    t("VariableResistor", &[("R", Signal, false), ("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Variable Resistor"),
+    t("Capacitor", &[("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Capacitor"),
+    t("Inductor", &[("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Inductor"),
+    t("IdealTransformer", &[("1+", Electrical, false), ("1-", Electrical, false)], &[("2+", Electrical, false), ("2-", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Ideal Transformer"),
+    t("MutualInductor", &[("1+", Electrical, false), ("1-", Electrical, false)], &[("2+", Electrical, false), ("2-", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Mutual Inductor"),
+    t("Gyrator", &[("1+", Electrical, false), ("1-", Electrical, false)], &[("2+", Electrical, false), ("2-", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Gyrator"),
+    t("Diode", &[("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Diode"),
+    t("ElectricalSwitch", &[("vT", Signal, false), ("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Switch"),
+    t("OpAmp", &[("+", Electrical, false), ("-", Electrical, false)], &[("", Electrical, false)], "fl_lib/Electrical/Electrical Elements/Op-Amp"),
+    t("ElectricalReference", &[("V", Electrical, false)], &[], "fl_lib/Electrical/Electrical Elements/Electrical Reference"),
+    t("DCVoltageSource", &[("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Sources/DC Voltage Source"),
+    t("DCCurrentSource", &[("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Sources/DC Current Source"),
+    t("ACVoltageSource", &[("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Sources/AC Voltage Source"),
+    t("ACCurrentSource", &[("+", Electrical, false)], &[("-", Electrical, false)], "fl_lib/Electrical/Electrical Sources/AC Current Source"),
+    t("ControlledVoltageSource", &[("+", Electrical, false)], &[("s", Signal, false), ("-", Electrical, false)], "fl_lib/Electrical/Electrical Sources/Controlled Voltage Source"),
+    t("ControlledCurrentSource", &[("+", Electrical, false)], &[("s", Signal, false), ("-", Electrical, false)], "fl_lib/Electrical/Electrical Sources/Controlled Current Source"),
+    t("VoltageSensor", &[("+", Electrical, false)], &[("V", Signal, true), ("-", Electrical, false)], "fl_lib/Electrical/Electrical Sensors/Voltage Sensor"),
+    t("CurrentSensor", &[("+", Electrical, false)], &[("I", Signal, true), ("-", Electrical, false)], "fl_lib/Electrical/Electrical Sensors/Current Sensor"),
+    t("RotationalElectromechanicalConverter", &[("+", Electrical, false), ("-", Electrical, false)], &[("C", Rotational, false), ("R", Rotational, false)], "fl_lib/Electrical/Electrical Elements/Rotational Electromechanical Converter"),
+    t("TranslationalElectromechanicalConverter", &[("+", Electrical, false), ("-", Electrical, false)], &[("C", Translational, false), ("R", Translational, false)], "fl_lib/Electrical/Electrical Elements/Translational Electromechanical Converter"),
+    t("Mass", &[("M", Translational, false)], &[], "fl_lib/Mechanical/Translational Elements/Mass"),
+    t("TranslationalSpring", &[("R", Translational, false)], &[("C", Translational, false)], "fl_lib/Mechanical/Translational Elements/Translational Spring"),
+    t("TranslationalDamper", &[("R", Translational, false)], &[("C", Translational, false)], "fl_lib/Mechanical/Translational Elements/Translational Damper"),
+    t("TranslationalFriction", &[("R", Translational, false)], &[("C", Translational, false)], "fl_lib/Mechanical/Translational Elements/Translational Friction"),
+    t("TranslationalHardStop", &[("R", Translational, false)], &[("C", Translational, false)], "fl_lib/Mechanical/Translational Elements/Translational Hard Stop"),
+    t("TranslationalReference", &[("V", Translational, false)], &[], "fl_lib/Mechanical/Translational Elements/Mechanical Translational Reference"),
+    t("IdealForceSource", &[("C", Translational, false)], &[("S", Signal, false), ("R", Translational, false)], "fl_lib/Mechanical/Mechanical Sources/Ideal Force Source"),
+    t("IdealTranslationalVelocitySource", &[("C", Translational, false)], &[("S", Signal, false), ("R", Translational, false)], "fl_lib/Mechanical/Mechanical Sources/Ideal Translational Velocity Source"),
+    t("IdealForceSensor", &[("R", Translational, false)], &[("F", Signal, true), ("C", Translational, false)], "fl_lib/Mechanical/Mechanical Sensors/Ideal Force Sensor"),
+    t("IdealTranslationalMotionSensor", &[("R", Translational, false)], &[("V", Signal, true), ("P", Signal, true), ("C", Translational, false)], "fl_lib/Mechanical/Mechanical Sensors/Ideal Translational Motion Sensor"),
+    t("Inertia", &[("I", Rotational, false)], &[], "fl_lib/Mechanical/Rotational Elements/Inertia"),
+    t("RotationalSpring", &[("R", Rotational, false)], &[("C", Rotational, false)], "fl_lib/Mechanical/Rotational Elements/Rotational Spring"),
+    t("RotationalDamper", &[("R", Rotational, false)], &[("C", Rotational, false)], "fl_lib/Mechanical/Rotational Elements/Rotational Damper"),
+    t("RotationalFriction", &[("R", Rotational, false)], &[("C", Rotational, false)], "fl_lib/Mechanical/Rotational Elements/Rotational Friction"),
+    t("RotationalHardStop", &[("R", Rotational, false)], &[("C", Rotational, false)], "fl_lib/Mechanical/Rotational Elements/Rotational Hard Stop"),
+    t("RotationalReference", &[("W", Rotational, false)], &[], "fl_lib/Mechanical/Rotational Elements/Mechanical Rotational Reference"),
+    t("IdealTorqueSource", &[("C", Rotational, false)], &[("S", Signal, false), ("R", Rotational, false)], "fl_lib/Mechanical/Mechanical Sources/Ideal Torque Source"),
+    t("IdealAngularVelocitySource", &[("C", Rotational, false)], &[("S", Signal, false), ("R", Rotational, false)], "fl_lib/Mechanical/Mechanical Sources/Ideal Angular Velocity Source"),
+    t("IdealTorqueSensor", &[("R", Rotational, false)], &[("T", Signal, true), ("C", Rotational, false)], "fl_lib/Mechanical/Mechanical Sensors/Ideal Torque Sensor"),
+    t("IdealRotationalMotionSensor", &[("R", Rotational, false)], &[("W", Signal, true), ("A", Signal, true), ("C", Rotational, false)], "fl_lib/Mechanical/Mechanical Sensors/Ideal Rotational Motion Sensor"),
+    t("Lever", &[("C", Translational, false)], &[("A", Translational, false), ("B", Translational, false)], "fl_lib/Mechanical/Mechanisms/Lever"),
+    t("GearBox", &[("S", Rotational, false)], &[("O", Rotational, false)], "fl_lib/Mechanical/Mechanisms/Gear Box"),
+    t("WheelAndAxle", &[("A", Rotational, false)], &[("P", Translational, false)], "fl_lib/Mechanical/Mechanisms/Wheel and Axle"),
+    t("ThermalMass", &[("M", Thermal, false)], &[], "fl_lib/Thermal/Thermal Elements/Thermal Mass"),
+    t("ConductiveHeatTransfer", &[("A", Thermal, false)], &[("B", Thermal, false)], "fl_lib/Thermal/Thermal Elements/Conductive Heat Transfer"),
+    t("ConvectiveHeatTransfer", &[("A", Thermal, false)], &[("B", Thermal, false)], "fl_lib/Thermal/Thermal Elements/Convective Heat Transfer"),
+    t("RadiativeHeatTransfer", &[("A", Thermal, false)], &[("B", Thermal, false)], "fl_lib/Thermal/Thermal Elements/Radiative Heat Transfer"),
+    t("ThermalReference", &[("H", Thermal, false)], &[], "fl_lib/Thermal/Thermal Elements/Thermal Reference"),
+    t("HeatFlowSource", &[("A", Thermal, false)], &[("B", Thermal, false)], "fl_lib/Thermal/Thermal Sources/Heat Flow Rate Source"),
+    t("TemperatureSource", &[("A", Thermal, false)], &[("B", Thermal, false)], "fl_lib/Thermal/Thermal Sources/Temperature Source"),
+    t("ControlledHeatFlowSource", &[("A", Thermal, false)], &[("S", Signal, false), ("B", Thermal, false)], "fl_lib/Thermal/Thermal Sources/Controlled Heat Flow Rate Source"),
+    t("ControlledTemperatureSource", &[("A", Thermal, false)], &[("S", Signal, false), ("B", Thermal, false)], "fl_lib/Thermal/Thermal Sources/Controlled Temperature Source"),
+    t("HeatFlowSensor", &[("A", Thermal, false)], &[("H", Signal, true), ("B", Thermal, false)], "fl_lib/Thermal/Thermal Sensors/Heat Flow Rate Sensor"),
+    t("TemperatureSensor", &[("A", Thermal, false)], &[("T", Signal, true), ("B", Thermal, false)], "fl_lib/Thermal/Thermal Sensors/Temperature Sensor"),
+    t("HydraulicReference", &[("H", Hydraulic, false)], &[], "fl_lib/Hydraulic/Hydraulic Elements/Hydraulic Reference"),
+    t("LinearHydraulicResistance", &[("A", Hydraulic, false)], &[("B", Hydraulic, false)], "fl_lib/Hydraulic/Hydraulic Elements/Linear Hydraulic Resistance"),
+    t("HydraulicOrifice", &[("A", Hydraulic, false)], &[("B", Hydraulic, false)], "fl_lib/Hydraulic/Hydraulic Elements/Constant Area Hydraulic Orifice"),
+    t("HydraulicChamber", &[("A", Hydraulic, false)], &[], "fl_lib/Hydraulic/Hydraulic Elements/Constant Volume Hydraulic Chamber"),
+    t("HydraulicTank", &[("A", Hydraulic, false)], &[], "rustlab_lib/Hydraulic/Hydraulic Tank"),
+    t("HydraulicPressureSource", &[("A", Hydraulic, false)], &[("S", Signal, false), ("B", Hydraulic, false)], "fl_lib/Hydraulic/Hydraulic Sources/Hydraulic Pressure Source"),
+    t("HydraulicFlowSource", &[("A", Hydraulic, false)], &[("S", Signal, false), ("B", Hydraulic, false)], "fl_lib/Hydraulic/Hydraulic Sources/Hydraulic Flow Rate Source"),
+    t("HydraulicPressureSensor", &[("A", Hydraulic, false)], &[("P", Signal, true), ("B", Hydraulic, false)], "fl_lib/Hydraulic/Hydraulic Sensors/Hydraulic Pressure Sensor"),
+    t("HydraulicFlowSensor", &[("A", Hydraulic, false)], &[("Q", Signal, true), ("B", Hydraulic, false)], "fl_lib/Hydraulic/Hydraulic Sensors/Hydraulic Flow Rate Sensor"),
+    t("HydroMechanicalConverter", &[("A", Hydraulic, false)], &[("C", Translational, false), ("R", Translational, false)], "fl_lib/Hydraulic/Hydraulic Elements/Translational Hydro-Mechanical Converter"),
+    t("PSConstant", &[], &[("O", Signal, true)], "fl_lib/Physical Signals/Sources/PS Constant"),
+    t("PSGain", &[("I", Signal, false)], &[("O", Signal, true)], "fl_lib/Physical Signals/Functions/PS Gain"),
+    t("PSAdd", &[("I1", Signal, false), ("I2", Signal, false)], &[("O", Signal, true)], "fl_lib/Physical Signals/Functions/PS Add"),
+    t("PSSubtract", &[("I1", Signal, false), ("I2", Signal, false)], &[("O", Signal, true)], "fl_lib/Physical Signals/Functions/PS Subtract"),
+    t("PSProduct", &[("I1", Signal, false), ("I2", Signal, false)], &[("O", Signal, true)], "fl_lib/Physical Signals/Functions/PS Product"),
+    t("PSDivide", &[("I1", Signal, false), ("I2", Signal, false)], &[("O", Signal, true)], "fl_lib/Physical Signals/Functions/PS Divide"),
+    t("PSSaturation", &[("I", Signal, false)], &[("O", Signal, true)], "fl_lib/Physical Signals/Nonlinear Operators/PS Saturation"),
+    t("PSLookup", &[("I", Signal, false)], &[("O", Signal, true)], "fl_lib/Physical Signals/Lookup Tables/PS Lookup Table (1D)"),
+    t("PSIntegrator", &[("I", Signal, false)], &[("O", Signal, true)], "fl_lib/Physical Signals/Linear Operators/PS Integrator"),
+];

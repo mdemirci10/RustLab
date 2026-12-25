@@ -516,6 +516,7 @@ fn output(m: &Model, r: &engine::Outcome) -> Value {
                 let sig = StructArr::from_pairs(vec![("values", stacked(&v.ty, &v.data, v.ty.len())), ("dimensions", Tensor::row(dims).into())]);
                 StructArr::from_pairs(vec![("time", if v.format == "Structure" { Value::empty() } else { time }), ("signals", sig.into())]).into()
             }
+            "Simlog" => phys::build::simlog(&r.t, v),
             _ => series(&r.t, &v.ty, &v.data),
         };
         s.set(&v.name, x);
@@ -714,6 +715,10 @@ fn port_handles(it: &mut Interp, path: &str, b: &Block, s: &System, id: u32, lin
     for n in ["Enable", "Trigger", "State", "LConn", "RConn", "Ifaction", "Reset"] {
         r.set(n, list(ctl.iter().filter(|x| x.0 == n).map(|x| x.1).collect()));
     }
+    for (n, c, right, k) in [("LConn", 'l', false, b.conns().0), ("RConn", 'r', true, b.conns().1)] {
+        let v = (0..k).map(|k| mark(it, format!("{c}{k}"), !lines || s.wires.iter().any(|w| w.has((id, right, k))))).collect();
+        r.set(n, list(v));
+    }
     r.into()
 }
 /// Settings of a port or line: its name and whether it is logged.
@@ -876,7 +881,7 @@ pub fn register(t: &mut Table) {
             let k = s.blocks.len() as f64;
             b.move_to(60.0 + 130.0 * (k % 6.0), 60.0 + 100.0 * (k / 6.0).floor());
         }
-        if ["Inport", "Outport"].contains(&b.kind.as_str()) && !a[2..].iter().step_by(2).any(|v| v.str_opt().is_some_and(|k| k.eq_ignore_ascii_case("Port"))) {
+        if ["Inport", "Outport", "PMIOPort"].contains(&b.kind.as_str()) && !a[2..].iter().step_by(2).any(|v| v.str_opt().is_some_and(|k| k.eq_ignore_ascii_case("Port"))) {
             let used = s.count(&b.kind);
             b.set("Port", &(used + 1).to_string());
         }
@@ -1044,7 +1049,7 @@ pub fn register(t: &mut Table) {
                 let (i, o) = b.ports();
                 let c = b.controls();
                 let has = |n: &str| c.contains(&n) as u8 as f64;
-                let mut v = vec![i as f64, o as f64, has("Enable"), has("Trigger"), 0.0, 0.0, 0.0, has("Ifaction"), has("Reset")];
+                let mut v = vec![i as f64, o as f64, has("Enable"), has("Trigger"), 0.0, b.conns().0 as f64, b.conns().1 as f64, has("Ifaction"), has("Reset")];
                 while v.len() > 2 && v[v.len() - 1] == 0.0 {
                     v.pop();
                 }
@@ -1332,6 +1337,24 @@ fn ports_of(it: &mut Interp, path: &str) -> R<()> {
     Ok(())
 }
 
+/// Connect or part two physical ports, given as `block/LConn1`.
+fn wire(s: &mut System, sys: &str, f: &str, t: &str, add: bool) -> R<()> {
+    let pin = |p: &str| -> R<Pin> {
+        let (b, k) = p.rsplit_once('/').unwrap_or((p, ""));
+        let id = s.find(&b.replace("//", "/")).ok_or_else(|| MError::new("Simulink:Commands:InvSimulinkObjectName", format!("Invalid block name '{b}' in '{sys}'.")))?;
+        let Some((right, n)) = phys::wire::port_name(k) else {
+            return err_id("Simulink:Commands:AddLineInvPort", format!("'{p}' is not a physical port. A physical port, such as 'Resistor/LConn1', can only be connected to another one."));
+        };
+        Ok((id, right, n))
+    };
+    let w = Wire { a: pin(f)?, b: pin(t)? };
+    if add {
+        return s.join(w).map_err(|e| MError::new("Simulink:Commands:AddLineInvPort", e.msg));
+    }
+    let n = s.wires.len();
+    s.wires.retain(|x| !(x.has(w.a) && x.has(w.b)));
+    if n == s.wires.len() { err(format!("There is no line from '{f}' to '{t}'.")) } else { Ok(()) }
+}
 fn line(it: &mut Interp, mut a: Vec<Value>, add: bool) -> R<Vec<Value>> {
     let sys = a[0].str()?;
     // Port handles stand for `block/number`.
@@ -1339,8 +1362,9 @@ fn line(it: &mut Interp, mut a: Vec<Value>, add: bool) -> R<Vec<Value>> {
         let t = num(v)?;
         let mut o = vec![];
         for h in &t.re {
-            let (p, Some((_, k))) = target(it, &(*h).into())? else { return err("The handle must belong to a port.") };
-            o.push(format!("{}/{}", split_parent(&p)?.1.replace('/', "//"), k + 1));
+            let (p, Some((c, k))) = target(it, &(*h).into())? else { return err("The handle must belong to a port.") };
+            let k = if "lr".contains(c) { phys::wire::port_text(c == 'r', k) } else { (k + 1).to_string() };
+            o.push(format!("{}/{k}", split_parent(&p)?.1.replace('/', "//")));
         }
         *v = Value::cellstr(&o, false);
     }
@@ -1353,6 +1377,11 @@ fn line(it: &mut Interp, mut a: Vec<Value>, add: bool) -> R<Vec<Value>> {
     }
     let s = system(it, &sys)?;
     for (f, t) in from.iter().zip(&to) {
+        let conn = |p: &str| p.rsplit_once('/').and_then(|(_, k)| phys::wire::port_name(k)).is_some();
+        if conn(f) || conn(t) {
+            wire(s, &sys, f, t, add)?;
+            continue;
+        }
         let port = |p: &str, out: bool| -> R<(u32, usize)> {
             let bad = || MError::new("Simulink:Commands:AddLineInvPort", format!("Invalid port '{p}'. Use 'block/number'."));
             let (b, k) = p.rsplit_once('/').ok_or_else(bad)?;

@@ -25,6 +25,7 @@ pub struct Param {
     pub choices: &'static [&'static str],
 }
 /// A kind of block in the library.
+#[derive(Clone, Copy)]
 pub struct Spec {
     pub kind: &'static str,
     /// Name shown in the library, and given to new blocks.
@@ -56,7 +57,8 @@ const HALT: Param = c("stopWhenAssertionFail", "on", "Stop the simulation when t
 const EXPORT: Param = c("export", "off", "Output the result of the check", ONOFF);
 const TS: Param = p("SampleTime", "-1", "Sample time (-1 to inherit)");
 
-pub const GROUPS: [&str; 14] = ["Commonly Used", "Continuous", "Discontinuities", "Discrete", "Logic and Bit Operations", "Lookup Tables", "Math Operations", "Model Verification", "Ports & Subsystems", "Signal Attributes", "Signal Routing", "Sinks", "Sources", "User-Defined Functions"];
+const OWN_GROUPS: &[&str] = &["Commonly Used", "Continuous", "Discontinuities", "Discrete", "Logic and Bit Operations", "Lookup Tables", "Math Operations", "Model Verification", "Ports & Subsystems", "Signal Attributes", "Signal Routing", "Sinks", "Sources", "User-Defined Functions"];
+pub const GROUPS: &[&str] = &both::<&str, { OWN_GROUPS.len() + super::phys::list::GROUPS.len() }>(OWN_GROUPS, &super::phys::list::GROUPS);
 /// Kinds repeated in the first group.
 pub const COMMON: [&str; 16] = ["Constant", "Gain", "Sum", "Product", "Integrator", "TransferFcn", "Scope", "Step", "Sin", "Mux", "Demux", "Switch", "Saturate", "UnitDelay", "SubSystem", "Outport"];
 
@@ -77,7 +79,19 @@ const SQ: (f64, f64) = (30.0, 30.0);
 const BOX: (f64, f64) = (60.0, 36.0);
 const BAR: (f64, f64) = (5.0, 40.0);
 
-pub static LIBRARY: &[Spec] = &[
+/// Two lists as one.
+const fn both<T: Copy, const N: usize>(a: &[T], b: &[T]) -> [T; N] {
+    let mut o = [a[0]; N];
+    let mut i = 0;
+    while i < N {
+        o[i] = if i < a.len() { a[i] } else { b[i - a.len()] };
+        i += 1;
+    }
+    o
+}
+/// All blocks, those of physical networks last.
+pub const LIBRARY: &[Spec] = &both::<Spec, { SIGNAL_BLOCKS.len() + super::phys::list::SPECS.len() }>(SIGNAL_BLOCKS, super::phys::list::SPECS);
+const SIGNAL_BLOCKS: &[Spec] = &[
     // Sources
     s(SRC, "Constant", "Constant", SQ, "Output a constant value.", &[p("Value", "1", "Constant value"), c("VectorParams1D", "on", "Interpret vector parameters as 1-D", ONOFF)]),
     s(SRC, "Step", "Step", SQ, "Output a step.", &[p("Time", "1", "Step time"), p("Before", "0", "Initial value"), p("After", "1", "Final value")]),
