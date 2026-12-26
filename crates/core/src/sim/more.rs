@@ -8,7 +8,7 @@ use crate::linalg as la;
 use crate::value::*;
 
 /// Second derivatives of the spline through the points, with the outer two pieces joined smoothly.
-fn bends(x: &[f64], y: &[f64]) -> R<Vec<f64>> {
+pub(super) fn bends(x: &[f64], y: &[f64]) -> R<Vec<f64>> {
     let n = x.len();
     if n < 3 {
         return Ok(vec![0.0; n]);
@@ -172,7 +172,7 @@ pub(super) fn table(a: &mut Args, ni: usize) -> R<Op> {
 }
 
 /// Elements chosen in one dimension.
-enum Pick {
+pub(super) enum Pick {
     All,
     Fixed(Vec<usize>),
     /// Indices from an input; less this base.
@@ -181,7 +181,7 @@ enum Pick {
     From(usize, usize, usize),
 }
 impl Pick {
-    fn len(&self, n: usize, u: &[&Ty]) -> usize {
+    pub fn len(&self, n: usize, u: &[&Ty]) -> usize {
         match self {
             Pick::All => n,
             Pick::Fixed(v) => v.len(),
@@ -203,7 +203,7 @@ impl Pick {
     }
 }
 /// The picks of a Selector or Assignment; `first` is the first index port.
-fn picks(a: &mut Args, first: usize) -> R<Vec<Pick>> {
+pub(super) fn picks(a: &mut Args, first: usize) -> R<Vec<Pick>> {
     let nd = a.whole("NumberOfDimensions", 1.0, 32.0)?;
     let base = a.is("IndexMode", "One-based") as usize;
     let (how, idx, sizes) = (split_top(a.b.get("IndexOptions")), split_top(a.b.get("Indices")), split_top(a.b.get("OutputSizes")));
@@ -230,7 +230,7 @@ fn picks(a: &mut Args, first: usize) -> R<Vec<Pick>> {
     Ok(o)
 }
 /// Dimensions as the picks see them.
-fn seen(t: &Ty, nd: usize) -> R<Vec<usize>> {
+pub(super) fn seen(t: &Ty, nd: usize) -> R<Vec<usize>> {
     if t.bus.is_some() {
         return err("the block does not take a bus.");
     }

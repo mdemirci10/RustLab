@@ -5,6 +5,7 @@
 mod addon;
 mod cfun;
 pub mod chart;
+pub mod codegen;
 pub mod commands;
 pub mod engine;
 mod kernel;
@@ -647,6 +648,8 @@ pub const CONFIG: &[Param] = &[
     p("PostLoadFcn", "", "PostLoadFcn: after the model is loaded"),
     p("CloseFcn", "", "CloseFcn: before the model is closed"),
     p("Description", "", "Description"),
+    c("SystemTargetFile", "grt.tlc", "Kind of C code", &["grt.tlc", "ert.tlc"]),
+    c("GenCodeOnly", "off", "Generate code only, without building the program", ONOFF),
 ];
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {

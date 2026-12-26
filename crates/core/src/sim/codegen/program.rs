@@ -4,20 +4,22 @@
 //! The generator works on the model as the engine has prepared it, so types, order and
 //! sample times are the same, and a step does the same things in the same order:
 //! outputs, slopes, update of the memory, then the solver.
+use super::matlab;
 use super::runtime::ctype;
 use crate::interp::Interp;
 use crate::sim::engine::*;
 use crate::sim::kernel::{Edge, Ty};
 use crate::value::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Numbers with a name in the generated code.
 #[derive(Clone)]
-pub struct Arr {
+pub struct Named {
     pub name: String,
     pub n: usize,
 }
-impl Arr {
+impl Named {
     /// Element `k`; a scalar stands for all.
     pub fn at(&self, k: &str) -> String {
         if self.n == 1 { self.name.clone() } else { format!("{}[{k}]", self.name) }
@@ -56,16 +58,17 @@ pub struct Gen<'a> {
     pub name: Vec<String>,
     /// Declarations of parameters, their values, and what they are.
     pub p: Vec<(String, String, String)>,
-    params: HashMap<(usize, String), Arr>,
+    params: HashMap<(usize, String), Named>,
     pub b: Vec<String>,
     pub u: Vec<String>,
     pub y: Vec<String>,
     pub x: Vec<String>,
     pub dw: Vec<String>,
     pub l: Vec<String>,
-    pub need: BTreeSet<String>,
     /// Static functions, in order.
     pub fns: Vec<String>,
+    /// Memory that is set once, whatever starts anew later.
+    pub start: Vec<String>,
     lasts: HashSet<usize>,
     /// Steps between samples of each rate, and the counter to start with.
     pub rates: Vec<(u64, u64)>,
@@ -73,7 +76,11 @@ pub struct Gen<'a> {
     pub tf: f64,
     pub h: f64,
     /// Functions already translated: what for, and their names.
-    pub done: HashMap<String, super::matlab::Made>,
+    pub done: HashMap<String, matlab::Made>,
+    /// Persistent variables: where they are, the flag that they have a value, and their type.
+    pub held: HashMap<String, ((String, String), Ty)>,
+    /// Their addresses serve as names, so they must stay.
+    pub alive: Vec<Rc<crate::ast::FuncDef>>,
     /// Columns of the table the main program writes: name, expression.
     pub columns: Vec<(String, String)>,
 }
@@ -154,6 +161,13 @@ pub fn pretty(src: &str) -> String {
     let (mut o, mut d) = (String::new(), 0usize);
     for l in src.lines() {
         let l = l.trim();
+        // Neither comments nor linkage are blocks.
+        if l.starts_with('*') || l == "extern \"C\" {" {
+            o += if l.starts_with('*') { " " } else { "" };
+            o += l;
+            o.push('\n');
+            continue;
+        }
         let shut = l.chars().take_while(|c| *c == '}' || *c == ')').filter(|c| *c == '}').count();
         d = d.saturating_sub(shut);
         if !l.is_empty() {
@@ -195,6 +209,14 @@ struct Piece {
     off: String,
 }
 
+impl<'a> Gen<'a> {
+    pub fn new(it: &'a mut Interp, s: &'a Sim, m: &str) -> Gen<'a> {
+        Gen {
+            it, s, m: m.into(), used: Default::default(), at: vec![], name: vec![], p: vec![], params: Default::default(), b: vec![], u: vec![], y: vec![], x: vec![], dw: vec![], l: vec![], fns: vec![], start: vec![],
+            lasts: Default::default(), rates: vec![], t0: 0.0, tf: 0.0, h: 0.0, done: Default::default(), held: Default::default(), alive: vec![], columns: vec![],
+        }
+    }
+}
 impl Gen<'_> {
     pub fn fail<T>(&self, i: usize, m: &str) -> R<T> {
         err_id("RTW:codegen:Unsupported", format!("Error in '{}': {m}", self.s.nodes[i].path))
@@ -234,31 +256,32 @@ impl Gen<'_> {
     pub fn t(&self) -> String {
         format!("{}_M.t", self.m)
     }
-    pub fn helper(&mut self, n: &str) -> &'static str {
-        self.need.insert(n.to_string());
-        ""
-    }
     /// A number as an element of a class, rounded and limited as asked for.
-    pub fn convert(&mut self, class: Class, fit: Option<&Fit>, e: &str) -> String {
+    pub fn convert(&self, class: Class, fit: Option<&Fit>, e: &str) -> String {
+        let whole = |e: &str, round: &str| match round {
+            "nearest" => format!("floor({} + 0.5)", matlab::p(e)),
+            r => format!("{r}({e})"),
+        };
+        // Fixed-point signals hold the real value, a multiple of the slope.
+        if let Some((q, f)) = fit.and_then(|q| q.fix.map(|f| (q, f))) {
+            let (lo, hi) = f.range();
+            let v = match (q.stored, f.bias != 0.0) {
+                (true, _) => e.to_string(),
+                (_, true) => format!("({} - {}) / {}", matlab::p(e), num(f.bias), num(f.slope)),
+                _ => format!("{} / {}", matlab::p(e), num(f.slope)),
+            };
+            let v = format!("{}({}, {}, {})", if q.saturate { "rt_limit" } else { "rt_wrap" }, whole(&v, rounding(q.round)), num(lo), num(hi));
+            return format!("{v} * {}{}", num(f.slope), if f.bias != 0.0 { format!(" + {}", num(f.bias)) } else { String::new() });
+        }
         match class {
-            Class::Single => format!("(real32_T)({e})"),
-            Class::Logical => format!("({e}) != 0.0"),
+            Class::Single => format!("(real32_T){}", matlab::p(e)),
+            Class::Logical => format!("{} != 0.0", matlab::p(e)),
             c if c.is_int() => {
                 let (sat, round) = fit.map_or((false, "floor"), |f| (f.saturate, rounding(f.round)));
-                let e = match round {
-                    "nearest" => format!("floor(({e}) + 0.5)"),
-                    "rt_even" => {
-                        self.helper("rt_even");
-                        format!("rt_even({e})")
-                    }
-                    r => format!("{r}({e})"),
-                };
-                let n = format!("rt_{}", c.name());
-                self.helper(&n);
+                let (e, n) = (whole(e, round), format!("rt_{}", c.name()));
                 if sat {
                     return format!("{n}({e})");
                 }
-                self.helper("rt_wrap");
                 let (lo, hi) = c.int_range().unwrap();
                 format!("{n}(rt_wrap({e}, {}, {}))", num(lo), num(hi))
             }
@@ -288,8 +311,8 @@ impl Gen<'_> {
             return None;
         }
         Some(a.iter().zip(&b).map(|(a, b)| {
-            let (x, y) = (Arr { name: format!("{to}{}", a.path), n: a.n }, Arr { name: format!("{from}{}", b.path), n: b.n });
-            let v = if a.class == b.class { y.at("i") } else {
+            let (x, y) = (Named { name: format!("{to}{}", a.path), n: a.n }, Named { name: format!("{from}{}", b.path), n: b.n });
+            let v = if a.class == b.class && (fit.is_none_or(|f| f.fix.is_none()) || tt.fix.is_some() && tt.fix == ft.fix) { y.at("i") } else {
                 let r = if b.class == Class::Double { y.at("i") } else { format!("(real_T){}", y.at("i")) };
                 self.convert(a.class, fit, &r)
             };
@@ -306,11 +329,12 @@ impl Gen<'_> {
         }
     }
     /// A parameter of a block.
-    pub fn par(&mut self, i: usize, n: &str, v: &[f64]) -> Arr {
+    pub fn par(&mut self, i: usize, n: &str, v: &[f64]) -> Named {
         self.typed(i, n, v, Class::Double)
     }
-    pub fn typed(&mut self, i: usize, n: &str, v: &[f64], c: Class) -> Arr {
-        let v = if v.len() > 1 && v.iter().all(|x| x.to_bits() == v[0].to_bits()) && c == Class::Double && n != "Value" { &v[..1] } else { v };
+    pub fn typed(&mut self, i: usize, n: &str, v: &[f64], c: Class) -> Named {
+        let (n, list) = (n.trim_end_matches('#'), n.ends_with('#'));
+        let v = if v.len() > 1 && v.iter().all(|x| x.to_bits() == v[0].to_bits()) && c == Class::Double && n != "Value" && !list { &v[..1] } else { v };
         let key = (i, n.to_string());
         if let Some(a) = self.params.get(&key).filter(|a| a.n == v.len()) {
             return a.clone();
@@ -320,16 +344,22 @@ impl Gen<'_> {
         let list: Vec<String> = v.iter().map(|x| constant(*x, c)).collect();
         let (d, init) = if v.len() == 1 { (format!("{} {f};", ctype(c)), list[0].clone()) } else { (format!("{} {f}[{}];", ctype(c), v.len()), format!("{{ {} }}", wrapped(&list))) };
         self.p.push((d, init, format!("{} of '{}'", n.replace('_', " "), quiet(&self.s.nodes[i].path))));
-        let a = Arr { name: format!("{}_P.{f}", self.m), n: v.len() };
+        let a = Named { name: format!("{}_P.{f}", self.m), n: v.len() };
         self.params.insert(key, a.clone());
         a
     }
+    /// A parameter that is read by position.
+    pub fn array(&mut self, i: usize, n: &str, v: &[f64]) -> Named {
+        // A single number is a list of one; `typed` keeps lists whose name ends like this.
+        let a = self.typed(i, &format!("{n}#"), v, Class::Double);
+        if v.len() == 1 { Named { n: 1, ..a } } else { a }
+    }
     /// A place in the memory of a block.
-    pub fn mem(&mut self, i: usize, n: &str, len: usize, t: &str) -> Arr {
+    pub fn mem(&mut self, i: usize, n: &str, len: usize, t: &str) -> Named {
         let f = format!("{}_{n}", self.name[i]);
         let f = self.unique(&f);
         self.dw.push(if len == 1 { format!("{t} {f};") } else { format!("{t} {f}[{len}];") });
-        Arr { name: format!("{}_DW.{f}", self.m), n: len }
+        Named { name: format!("{}_DW.{f}", self.m), n: len }
     }
     /// Memory for a copy of the signal `ty`, and code that sets it to `first`.
     pub fn kept(&mut self, i: usize, n: &str, ty: &Ty, first: &[f64]) -> (String, String) {
@@ -343,23 +373,23 @@ impl Gen<'_> {
             let what = if l.path.is_empty() { "InitialCondition".to_string() } else { format!("InitialCondition{}", l.path.replace('.', "_")) };
             let v = self.par(i, &what, part);
             let e = self.convert(l.class, self.s.nodes[i].fit.as_ref(), &v.at("i"));
-            o += &looped(l.n, "i", &format!("{} = {e};\n", Arr { name: format!("{name}{}", l.path), n: l.n }.at("i")));
+            o += &looped(l.n, "i", &format!("{} = {e};\n", Named { name: format!("{name}{}", l.path), n: l.n }.at("i")));
         }
         (name, o)
     }
     /// Continuous states of a block.
-    pub fn states(&mut self, i: usize) -> Arr {
+    pub fn states(&mut self, i: usize) -> Named {
         let n = self.s.nodes[i].x.len();
         let f = &self.name[i];
         let d = if n == 1 { format!("real_T {f};") } else { format!("real_T {f}[{n}];") };
         if !self.x.contains(&d) {
             self.x.push(d);
         }
-        Arr { name: format!("{}_X.{f}", self.m), n }
+        Named { name: format!("{}_X.{f}", self.m), n }
     }
     /// The same place in the slopes.
-    pub fn slopes(&self, i: usize) -> Arr {
-        Arr { name: format!("dx->{}", self.name[i]), n: self.s.nodes[i].x.len() }
+    pub fn slopes(&self, i: usize) -> Named {
+        Named { name: format!("dx->{}", self.name[i]), n: self.s.nodes[i].x.len() }
     }
     fn rate(&self, i: usize) -> Option<usize> {
         match self.s.nodes[i].rate {
@@ -399,12 +429,6 @@ impl Gen<'_> {
         }
     }
     pub fn edge(&mut self, e: Edge, a: &str, b: &str) -> String {
-        if e != Edge::Falling && e != Edge::Level {
-            self.helper("rt_rising");
-        }
-        if e == Edge::Falling || e == Edge::Either {
-            self.helper("rt_falling");
-        }
         match e {
             Edge::Rising => format!("rt_rising({a}, {b})"),
             Edge::Falling => format!("rt_falling({a}, {b})"),
@@ -461,11 +485,12 @@ impl Gen<'_> {
             let free = nd.gate.is_none() && nd.unit.is_none();
             self.at[i] = match &nd.op {
                 Op::Constant(v, t) if t.bus.is_none() && (free || !shown[i]) && self.rate(i).is_none() => {
-                    if nd.path.is_empty() || nd.src.as_ref().is_some_and(|s| s.0.kind == "Ground") {
+                    if nd.src.as_ref().is_none_or(|s| s.0.kind == "Ground") {
                         // An open input, or ground.
                         String::from("0.0")
                     } else {
-                        self.typed(i, "Value", v, t.class).name
+                        let v: Vec<f64> = v.iter().map(|v| nd.fit.as_ref().map_or(*v, |f| f.apply(*v))).collect();
+                        self.typed(i, "Value", &v, t.class).name
                     }
                 }
                 Op::External { .. } => {
@@ -594,7 +619,7 @@ impl Gen<'_> {
             let part: Vec<f64> = if v.len() == 1 { v.to_vec() } else { (l.off..l.off + l.n).map(|k| v.get(k).copied().unwrap_or(0.0)).collect() };
             let p = self.par(i, &format!("InitialOutput{}", l.path.replace('.', "_")), &part);
             let e = self.convert(l.class, None, &p.at("i"));
-            o += &looped(l.n, "i", &format!("{} = {e};\n", Arr { name: format!("{at}{}", l.path), n: l.n }.at("i")));
+            o += &looped(l.n, "i", &format!("{} = {e};\n", Named { name: format!("{at}{}", l.path), n: l.n }.at("i")));
         }
         o
     }
@@ -645,7 +670,6 @@ impl Gen<'_> {
                 (format!("(pass > 0 ? {on} != 0.0 : {first}){most}"), format!("{} = pass + 1.0;\n", self.at[count]))
             }
         };
-        self.helper("rt_fail");
         f += &format!("for (;;) {{\n{before}if (!({test})) {{\nbreak;\n}}\n{more}{name}_outputs();\nif (++pass > 10000000) {{\nrt_fail(\"The subsystem '{}' does not stop iterating.\");\nbreak;\n}}\n}}\n{idle} = pass == 0;\n}}\n", quiet(&q.path));
         self.fns.push(f);
         Ok(format!("{name}();\n"))
@@ -747,7 +771,7 @@ impl Gen<'_> {
     fn columns_of(&mut self, n: &str, at: &str, ty: &Ty) {
         for l in leaves(ty) {
             for k in 0..l.n {
-                let e = Arr { name: format!("{at}{}", l.path), n: l.n }.at(&k.to_string());
+                let e = Named { name: format!("{at}{}", l.path), n: l.n }.at(&k.to_string());
                 let head = format!("{n}{}{}", l.path, if l.n > 1 { format!("({})", k + 1) } else { String::new() });
                 self.columns.push((quiet(&head).replace(',', " "), if l.class == Class::Double { e } else { format!("(real_T){e}") }));
             }
@@ -766,8 +790,6 @@ pub struct Program {
     pub data: String,
     pub columns: Vec<(String, String)>,
     pub inputs: Vec<(String, usize)>,
-    pub h: f64,
-    pub t0: f64,
     pub tf: f64,
 }
 
@@ -806,10 +828,8 @@ pub fn generate(it: &mut Interp, s: &Sim, m: &str) -> R<Program> {
         let n = (r.0 / h).round() as u64;
         rates.push((n, (n - first.round() as u64 % n) % n));
     }
-    let mut g = Gen {
-        it, s, m: m.into(), used: Default::default(), at: vec![], name: vec![], p: vec![], params: Default::default(), b: vec![], u: vec![], y: vec![], x: vec![], dw: vec![], l: vec![], need: Default::default(), fns: vec![],
-        lasts: Default::default(), rates, t0, tf, h, done: Default::default(), columns: vec![],
-    };
+    let mut g = Gen::new(it, s, m);
+    (g.rates, g.t0, g.tf, g.h) = (rates, t0, tf, h);
     g.places()?;
     let mut codes = vec![];
     for i in 0..s.nodes.len() {
@@ -845,7 +865,15 @@ pub fn generate(it: &mut Interp, s: &Sim, m: &str) -> R<Program> {
             init += &format!("{m}_DW.{}_last = -(real_T)INFINITY;\n", g.name[i]);
         }
     }
-    let mut deriv = String::new();
+    init += &g.start.concat();
+    if let Some(x) = &s.x0 {
+        if x.len() != s.nx {
+            return err(format!("The model has {} states, but {} initial values are given.", s.nx, x.len()));
+        }
+        if s.nx > 0 {
+            init += &format!("{{\nstatic const real_T x[{}] = {{ {} }};\nmemcpy(&{m}_X, x, sizeof(x));\n}}\n", s.nx, wrapped(&x.iter().map(|v| num(*v)).collect::<Vec<_>>()));
+        }
+    }
     let mut v = vec![];
     for i in (0..s.nodes.len()).filter(|i| !s.nodes[*i].x.is_empty()) {
         let gate = s.nodes[i].gate;
@@ -854,7 +882,7 @@ pub fn generate(it: &mut Interp, s: &Sim, m: &str) -> R<Program> {
         }
         v.push(Piece { gate, hit: String::new(), on: g.note(i, &codes[i].deriv), off: String::new() });
     }
-    deriv += &g.join(v);
+    let deriv = g.join(v);
     Ok(g.finish(&solver, &out, &update, &minor, &deriv, &init))
 }
 
@@ -903,14 +931,7 @@ impl Gen<'_> {
             c += &format!("{d}\n");
         }
         c += &format!("RT_{m}_T {m}_M;\n\n");
-        if s.nx > 0 {
-            self.helper("rt_fail");
-        }
-        c += &super::runtime::parts(&self.need, &format!("{m}_M.error"));
-        for f in &self.fns {
-            c += f;
-            c.push('\n');
-        }
+        let head = std::mem::take(&mut c);
         let time = format!("{} + (real_T){m}_M.tick * {up}_STEP", if self.t0 == 0.0 { "0.0".to_string() } else { format!("{up}_START") }).replace("0.0 + ", "");
         c += &format!("/* Outputs of all blocks at the present time */\nstatic void {m}_outputs(void)\n{{\n{out}}}\n\n");
         if !update.is_empty() {
@@ -961,13 +982,29 @@ impl Gen<'_> {
             c += &format!("if (++{m}_M.count[{k}] >= {}U) {{\n{m}_M.count[{k}] = 0;\n}}\n", self.rates[k].0);
         }
         c += &format!("}}\n\nvoid {m}_terminate(void)\n{{\n}}\n");
+        let body = self.called(&c) + &c;
+        c = head + &super::runtime::parts(&body, &format!("{m}_M.error")) + &body;
         let data = if p.is_empty() { String::new() } else {
             let v: Vec<String> = self.p.iter().map(|p| format!("{}, /* {} */", p.1, p.2)).collect();
             format!("/*\n * {m}_data.c\n * Parameters of the model '{quoted}'.\n */\n#include \"{m}.h\"\n#include <math.h>\n\nP_{m}_T {m}_P = {{\n{}\n}};\n", v.join("\n"))
         };
         let inputs = s.nodes.iter().enumerate().filter_map(|(i, n)| if let Op::External { port } = n.op { Some((port, i)) } else { None }).collect::<std::collections::BTreeMap<_, _>>();
         let inputs = inputs.values().map(|i| (self.at[*i].clone(), self.len(*i))).collect();
-        Program { header: pretty(&header), code: pretty(&c), data: pretty(&data), columns: self.columns, inputs, h: self.h, t0: self.t0, tf: self.tf }
+        Program { header: pretty(&header), code: pretty(&c), data: pretty(&data), columns: self.columns, inputs, tf: self.tf }
+    }
+    /// The functions that something calls.
+    pub fn called(&mut self, c: &str) -> String {
+        let name = |f: &str| f.split_once("*/\nstatic ").and_then(|f| f.1.split_once('(')).map_or(String::new(), |f| f.0.rsplit([' ', '*']).next().unwrap().to_string());
+        let mut fns = std::mem::take(&mut self.fns);
+        loop {
+            let all = fns.concat() + c;
+            let old = fns.len();
+            fns.retain(|f| f.starts_with("/* One pass") || all.matches(&format!("{}(", name(f))).count() > 1);
+            if fns.len() == old {
+                break;
+            }
+        }
+        fns.iter().map(|f| format!("{f}\n")).collect()
     }
     /// One step of the solver, from the slopes at its start.
     fn solver(&self, name: &str, minor: bool) -> String {

@@ -210,7 +210,7 @@ pub(super) fn referenced(it: &mut Interp, name: &str) -> R<Model> {
     Ok(m)
 }
 /// Run one of the model's own pieces of code in the base workspace.
-fn callback(it: &mut Interp, m: &Model, n: &str) -> R<()> {
+pub(super) fn callback(it: &mut Interp, m: &Model, n: &str) -> R<()> {
     let code = m.get(n).unwrap_or("").trim().to_string();
     if code.is_empty() {
         return Ok(());
@@ -747,6 +747,7 @@ fn names(it: &Interp, path: &str, s: &System, depth: f64, o: &mut Vec<(String, u
 }
 
 pub fn register(t: &mut Table) {
+    codegen::register(t);
     def!(t, "new_system", 0, 2, |it, a, n| {
         let name = match a.first() {
             Some(v) => v.str()?,

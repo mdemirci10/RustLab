@@ -35,6 +35,28 @@ x += lo;
 }
 return x;
 }"),
+    ("rt_limit", &[], "/* A number kept in a range; NaN counts as zero. */
+static real_T rt_limit(real_T x, real_T lo, real_T hi)
+{
+return isnan(x) ? 0.0 : x < lo ? lo : x > hi ? hi : x;
+}"),
+    ("rt_look", &["rt_lookup", "rt_clamp", "rt_below"], "/* The value at u: 0 on lines through the points (x, y), 1 the same without going beyond
+* them, 2 the point below, 3 the point above, 4 the nearest point. */
+static real_T rt_look(const real_T *x, const real_T *y, int_T n, real_T u, int_T how)
+{
+int_T i;
+if (how < 2) {
+return rt_lookup(x, y, n, how == 1 ? rt_clamp(u, x[0], x[n - 1]) : u);
+}
+i = rt_below(x, n, u);
+if (how == 2) {
+return y[i > 0 ? i - 1 : 0];
+}
+if (how == 3) {
+return y[i > 0 && x[i - 1] == u ? i - 1 : i < n ? i : n - 1];
+}
+return y[i == 0 ? 0 : i >= n || u - x[i - 1] < x[i] - u ? i - 1 : i];
+}"),
     ("rt_floormod", &[], "static real_T rt_floormod(real_T a, real_T b)
 {
 return b == 0.0 ? a : a - floor(a / b) * b;
@@ -292,6 +314,68 @@ return u[q];
 }
 return u[p] + (u[q] - u[p]) * (at - t[p]) / (t[q] - t[p]);
 }"),
+    ("rt_step", &[], "/* Number k of a:s:b; the last one meets b exactly. */
+static real_T rt_step(real_T a, real_T s, real_T b, int_T k)
+{
+real_T v = a + (real_T)k * s;
+return fabs(v - b) <= 1e-10 * fabs(s) ? b : v;
+}"),
+    ("rt_whole", &["rt_fail"], "/* A number as a set of bits. */
+static uint64_T rt_whole(real_T x)
+{
+if (x >= 0.0 && x < 18446744073709551616.0 && x == floor(x)) {
+return (uint64_T)x;
+}
+rt_fail(\"Operations on bits need whole numbers that are not negative.\");
+return 0;
+}"),
+    ("rt_pick", &["rt_fail"], "/* Position of an element counted from 0; the numbers x begin at base. */
+static int_T rt_pick(real_T x, int_T base, int_T n)
+{
+if (x < (real_T)base + n && !isnan(x)) {
+int_T k = (x > 0.0 ? (int_T)x : 0) - base;
+if (k >= 0) {
+return k;
+}
+}
+rt_fail(\"An index is out of range.\");
+return 0;
+}"),
+    ("rt_bits", &[], "/* A number in two's complement. */
+static uint64_T rt_bits(real_T x)
+{
+return isnan(x) ? 0 : x >= 9223372036854775807.0 ? (uint64_T)INT64_MAX : x <= -9223372036854775808.0 ? (uint64_T)INT64_MIN : (uint64_T)(int64_T)x;
+}"),
+    ("rt_polyval", &[], "static real_T rt_polyval(const real_T *p, int_T n, real_T x)
+{
+real_T s = 0.0;
+int_T i;
+for (i = 0; i < n; i++) {
+s = s * x + p[i];
+}
+return s;
+}"),
+    ("rt_sort", &[], "/* Sort x and note in at where the numbers were; NaN counts as the largest. */
+static void rt_sort(real_T *x, real_T *at, int_T n, boolean_T down)
+{
+int_T i, k;
+for (i = 0; i < n; i++) {
+at[i] = i + 1.0;
+}
+for (i = 1; i < n; i++) {
+real_T v = x[i], w = at[i];
+for (k = i; k > 0; k--) {
+real_T a = down ? x[k - 1] : v, b = down ? v : x[k - 1];
+if (!(a < b || (isnan(b) && !isnan(a)))) {
+break;
+}
+x[k] = x[k - 1];
+at[k] = at[k - 1];
+}
+x[k] = v;
+at[k] = w;
+}
+}"),
     ("rt_solve", &["rt_fail"], "/* Solve a * x = b for m right sides by elimination; a is overwritten, b becomes x. */
 static void rt_solve(real_T *a, real_T *b, int_T n, int_T m)
 {
@@ -389,6 +473,8 @@ real_T r = c / d, q = c * r + d;
 }"),
 ];
 
+const INTS: [Class; 8] = [Class::Int8, Class::Int16, Class::Int32, Class::Int64, Class::UInt8, Class::UInt16, Class::UInt32, Class::UInt64];
+
 pub fn ctype(c: Class) -> &'static str {
     match c {
         Class::Single => "real32_T",
@@ -404,9 +490,10 @@ pub fn ctype(c: Class) -> &'static str {
         _ => "real_T",
     }
 }
-/// The parts named, with all they need, in an order the compiler accepts.
-pub fn parts(need: &std::collections::BTreeSet<String>, error: &str) -> String {
-    let mut all: Vec<String> = need.iter().cloned().collect();
+/// The parts that a text uses, with all they need, in an order the compiler accepts.
+pub fn parts(text: &str, error: &str) -> String {
+    let used = |n: &str| text.contains(&format!("{n}("));
+    let mut all: Vec<String> = PARTS.iter().map(|p| p.0.to_string()).chain(INTS.iter().map(|c| format!("rt_{}", c.name()))).filter(|n| used(n)).collect();
     let mut k = 0;
     while k < all.len() {
         if let Some(p) = PARTS.iter().find(|p| p.0 == all[k]) {
@@ -430,7 +517,7 @@ pub fn parts(need: &std::collections::BTreeSet<String>, error: &str) -> String {
         }
     }
     // Conversions that keep to the range of a type.
-    for c in [Class::Int8, Class::Int16, Class::Int32, Class::Int64, Class::UInt8, Class::UInt16, Class::UInt32, Class::UInt64] {
+    for c in INTS {
         if all.iter().any(|a| *a == format!("rt_{}", c.name())) {
             let (n, t) = (c.name(), ctype(c));
             let (lo, hi) = c.int_range().unwrap();

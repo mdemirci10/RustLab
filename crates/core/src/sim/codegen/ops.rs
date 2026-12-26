@@ -1,5 +1,5 @@
 //! C code of the blocks the engine computes itself.
-use super::gen::*;
+use super::program::*;
 use crate::sim::engine::*;
 use crate::sim::kernel::Edge;
 use crate::value::*;
@@ -43,7 +43,7 @@ impl Gen<'_> {
         self.s.nodes[i].src.as_ref().map_or(String::new(), |s| s.0.kind.clone())
     }
     /// `o = c * x + d * u` for matrices stored by columns; zero elements are left out.
-    fn affine(&mut self, i: usize, parts: &[(&Tensor, Arr, Vec<String>)], rows: usize, to: impl Fn(&str) -> String) -> String {
+    fn affine(&mut self, i: usize, parts: &[(&Tensor, Named, Vec<String>)], rows: usize, to: impl Fn(&str) -> String) -> String {
         let mut o = String::new();
         for r in 0..rows {
             let mut t = vec![];
@@ -60,21 +60,20 @@ impl Gen<'_> {
         let _ = i;
         o
     }
-    fn matrix(&mut self, i: usize, n: &str, t: &Tensor) -> Arr {
+    fn matrix(&mut self, i: usize, n: &str, t: &Tensor) -> Named {
         if t.re.iter().any(|v| *v != 0.0) {
             // All elements, also when they are equal: they are looked up one by one.
             self.whole(i, n, &t.re)
         } else {
-            Arr { name: "0.0".into(), n: 1 }
+            Named { name: "0.0".into(), n: 1 }
         }
     }
     /// A parameter that keeps its number of elements.
-    pub fn whole(&mut self, i: usize, n: &str, v: &[f64]) -> Arr {
+    pub fn whole(&mut self, i: usize, n: &str, v: &[f64]) -> Named {
         if v.len() > 1 && v.iter().all(|x| x.to_bits() == v[0].to_bits()) { self.typed(i, n, &v[..1], Class::Double) } else { self.par(i, n, v) }
     }
     /// A list that C code walks through by position.
     pub fn list(&mut self, i: usize, n: &str, v: &[f64]) -> String {
-        // `typed` folds equal numbers, which must not happen here.
         let a = self.array(i, n, v);
         if a.n == 1 { format!("&{}", a.name) } else { a.name }
     }
@@ -92,9 +91,10 @@ impl Gen<'_> {
                 // Those in a disabled subsystem show their value only once it has run.
                 if self.at[i].starts_with(&format!("{}_B.", self.m)) {
                     let at = self.at[i].clone();
+                    let v: Vec<f64> = v.iter().map(|v| nd.fit.as_ref().map_or(*v, |f| f.apply(*v))).collect();
                     for l in leaves(ty) {
                         let p = self.typed(i, &format!("Value{}", l.path.replace('.', "_")), &v[l.off..l.off + l.n], l.class);
-                        c.major += &looped(l.n, "i", &format!("{} = {};\n", Arr { name: format!("{at}{}", l.path), n: l.n }.at("i"), p.at("i")));
+                        c.major += &looped(l.n, "i", &format!("{} = {};\n", Named { name: format!("{at}{}", l.path), n: l.n }.at("i"), p.at("i")));
                     }
                 }
             }
@@ -124,7 +124,6 @@ impl Gen<'_> {
             }
             Op::Square { amp, freq } => {
                 let (a, f) = (self.par(i, "Amplitude", &[*amp]).name, self.par(i, "Frequency", &[*freq]).name);
-                self.helper("rt_floormod");
                 let e = self.put(i, "0", &format!("rt_floormod({t} * {f} + 1e-9, 1.0) < 0.5 ? {a} : -{a}"));
                 c.major = e;
             }
@@ -136,8 +135,6 @@ impl Gen<'_> {
             }
             Op::Repeat { t: ts, y } => {
                 let (x, y, l) = (self.list(i, "Times", ts), self.list(i, "Values", y), self.last(i));
-                self.helper("rt_lookup");
-                self.helper("rt_clamp");
                 let (n, end) = (ts.len(), num(ts[ts.len() - 1]));
                 let code = |g: &mut Self, at: &str| g.put(i, "0", &format!("rt_lookup({x}, {y}, {n}, rt_clamp(fmax({t} - floor({at} / {end} + 1e-9) * {end}, 0.0), 0.0, {end}))"));
                 c.major = code(self, &t);
@@ -156,14 +153,12 @@ impl Gen<'_> {
                 c.reset = String::new();
                 c.major = self.random(i, &a, &b, *normal, &d);
                 let f = if *normal { "rt_normal" } else { "rt_random" };
-                self.helper(f);
                 c.update = looped(n, "i", &format!("(void){f}(&{});\n", d.at("i")));
                 // Seeds are set once: a reset subsystem goes on with its numbers.
                 self.start.push(looped(n, "i", &format!("{} = {};\n", d.at("i"), p.at("i"))));
             }
             Op::Table { t: ts, y, width, after } => {
                 let (x, y) = (self.list(i, "Times", ts), self.list(i, "Values", y));
-                self.helper("rt_signal");
                 c.major = self.each(i, |_, k| format!("rt_signal({x}, {y}, {}, {width}, {k}, {after}, {t})", ts.len()));
             }
             Op::Integrator { x0, reset, ic, lim, .. } => {
@@ -219,12 +214,12 @@ impl Gen<'_> {
             Op::Linear(l) | Op::DiscreteLinear(l) => {
                 let cont = matches!(nd.op, Op::Linear(_));
                 let nx = l.a.rows();
-                let x = if nx == 0 { Arr { name: String::new(), n: 0 } } else if cont { self.states(i) } else { self.mem(i, "state", nx, "real_T") };
+                let x = if nx == 0 { Named { name: String::new(), n: 0 } } else if cont { self.states(i) } else { self.mem(i, "state", nx, "real_T") };
                 let (ma, mb, mc, md) = (self.matrix(i, "A", &l.a), self.matrix(i, "B", &l.b), self.matrix(i, "C", &l.c), self.matrix(i, "D", &l.d));
                 let xs: Vec<String> = (0..nx).map(|k| x.at(&k.to_string())).collect();
                 let us: Vec<String> = (0..self.un(i, 0)).map(|k| self.u(i, 0, &k.to_string())).collect();
                 let at = self.at[i].clone();
-                let o = Arr { name: at, n };
+                let o = Named { name: at, n };
                 c.major = self.affine(i, &[(&l.c, mc, xs.clone()), (&l.d, md, us.clone())], n, |k| o.at(k));
                 if nx > 0 {
                     let p = self.par(i, "InitialCondition", &l.x0);
@@ -281,7 +276,7 @@ impl Gen<'_> {
                 let b = self.set(i, "i", &q.at(&place));
                 c.major = looped(n, "i", &b);
                 let v = self.convert(class, nd.fit.as_ref(), &self.u(i, 0, "i"));
-                let v = if self.uty(i, 0).class == class { self.raw(nd.ins[0], "i") } else { v };
+                let v = if self.uty(i, 0).class == class && s.ty[i].fix == self.uty(i, 0).fix { self.raw(nd.ins[0], "i") } else { v };
                 c.update = looped(n, "i", &format!("{} = {v};\n", q.at(&place))) + &format!("{at} = ({at} + 1) % {d};\n");
             }
             Op::Accumulate { k: g, method, x0, lim } => {
@@ -327,7 +322,7 @@ impl Gen<'_> {
                     let e = self.put(i, "i", "sum");
                     c.major = format!("for (int_T i = 0; i < {n}; i++) {{\nreal_T sum = 0.0;\nfor (int_T j = 0; j < {}; j++) {{\nsum += ({l})[i + j * {}] * {};\n}}\n{e}}}\n", k.cols(), k.rows(), self.u(i, 0, "j"));
                 } else if s.ty[i].class == Class::Double {
-                    let o = Arr { name: self.at[i].clone(), n };
+                    let o = Named { name: self.at[i].clone(), n };
                     c.major = self.affine(i, &[(k, p, us)], n, |k| o.at(k));
                 } else {
                     let f = self.affine(i, &[(k, p, us)], n, |k| format!("y[{k}]"));
@@ -350,7 +345,6 @@ impl Gen<'_> {
             Op::Map(_) | Op::Jump(_) => {
                 let (kind, o) = (self.kind(i), self.setting(i, "Operator"));
                 if kind == "Signum" {
-                    self.helper("rt_sign");
                     c.major = self.each(i, |g, k| format!("rt_sign({})", g.u(i, 0, k)));
                 } else if let Some(_) = map1(&kind, &o, "u") {
                     c.major = self.each(i, |g, k| map1(&kind, &o, &g.u(i, 0, k)).unwrap());
@@ -360,9 +354,6 @@ impl Gen<'_> {
             }
             Op::Map2(_) => {
                 let o = self.setting(i, "Operator");
-                if o == "mod" {
-                    self.helper("rt_floormod");
-                }
                 c.major = self.each(i, |g, k| {
                     let (a, b) = (g.u(i, 0, k), g.u(i, 1, k));
                     match o.as_str() {
@@ -465,10 +456,6 @@ impl Gen<'_> {
             }
             Op::Lookup { x, y, clip } => {
                 let (px, py) = (self.list(i, "Breakpoints", x), self.list(i, "Table", y));
-                self.helper("rt_lookup");
-                if *clip {
-                    self.helper("rt_clamp");
-                }
                 let (lo, hi) = (num(x[0]), num(x[x.len() - 1]));
                 c.major = self.each(i, |g, k| {
                     let u = g.u(i, 0, k);
@@ -479,7 +466,7 @@ impl Gen<'_> {
             Op::Switch { criterion, threshold } => {
                 let q = nd.ins[1];
                 let w = self.len(q);
-                let p = if *criterion == 2 { Arr { name: "0.0".into(), n: 1 } } else { self.par(i, "Threshold", threshold) };
+                let p = if *criterion == 2 { Named { name: "0.0".into(), n: 1 } } else { self.par(i, "Threshold", threshold) };
                 let op = ["> =", ">", "!="][*criterion as usize].replace("> =", ">=");
                 let class = s.ty[q].class;
                 let choose = |g: &mut Self, c: &dyn Fn(&str) -> String| -> R<String> {
@@ -594,7 +581,7 @@ impl Gen<'_> {
         }
         Ok(c)
     }
-    fn random(&mut self, i: usize, a: &Arr, b: &Arr, normal: bool, d: &Arr) -> String {
+    fn random(&mut self, i: usize, a: &Named, b: &Named, normal: bool, d: &Named) -> String {
         // Drawn from a copy of the seed; the update moves the seed itself on.
         let e = if normal { format!("{} + {} * rt_normal(&seed)", a.at("i"), b.at("i")) } else { format!("{0} + ({1} - {0}) * rt_random(&seed)", a.at("i"), b.at("i")) };
         let p = self.put(i, "i", &e);
@@ -614,7 +601,7 @@ impl Gen<'_> {
         for j in 0..self.s.nodes[i].ins.len() {
             let w = self.un(i, j);
             let k = if w == 1 { at.to_string() } else if at == 0 { "i".into() } else { format!("{at} + i") };
-            let e = if self.uty(i, j).class == self.s.ty[i].class { self.raw(self.s.nodes[i].ins[j], "i") } else {
+            let e = if self.uty(i, j).class == self.s.ty[i].class && self.s.nodes[i].fit.as_ref().is_none_or(|f| f.fix.is_none()) { self.raw(self.s.nodes[i].ins[j], "i") } else {
                 let u = self.u(i, j, "i");
                 self.convert(self.s.ty[i].class, self.s.nodes[i].fit.as_ref(), &u)
             };
@@ -633,18 +620,16 @@ impl Gen<'_> {
     fn moves(&self, i: usize) -> bool {
         !self.s.nodes[i].held
     }
-    /// Memory for the past of a signal: arguments for reading and for writing it.
-    pub fn ring(&mut self, i: usize, n: &str, delay: f64) -> R<(String, String)> {
+    /// Memory for the past of a signal: arguments for reading and for writing it, and how to clear it.
+    pub fn ring(&mut self, i: usize, n: &str, delay: f64) -> R<(String, String, String)> {
         let size = (delay / self.h).ceil() + 4.0;
         if !(size < 1e7) {
             return self.fail(i, "the delay is too long for the fixed step.");
         }
         let size = size as usize;
-        self.helper("rt_push");
-        self.helper("rt_delayed");
         let (t, u) = (self.mem(i, &format!("times{n}"), size, "real_T").name, self.mem(i, &format!("values{n}"), size, "real_T").name);
         let (f, c) = (self.mem(i, &format!("first{n}"), 1, "int_T").name, self.mem(i, &format!("count{n}"), 1, "int_T").name);
-        Ok((format!("{t}, {u}, {size}, {f}, {c}"), format!("{t}, {u}, {size}, &{f}, &{c}")))
+        Ok((format!("{t}, {u}, {size}, {f}, {c}"), format!("{t}, {u}, {size}, &{f}, &{c}"), format!("{c} = 0;\n")))
     }
 }
 fn self_read(at: &str, w: usize, k: &str, class: Class) -> String {

@@ -554,7 +554,7 @@ fn works(p: &str) -> bool {
     }
     quiet(&mut c).output().is_ok_and(|o| ms || o.status.success())
 }
-fn quiet(c: &mut Command) -> &mut Command {
+pub(crate) fn quiet(c: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -578,6 +578,10 @@ fn compiler(plus: bool) -> R<Compiler> {
         Some(program) => Ok(Compiler { ms: program == "cl" || program.ends_with("cl.exe"), program }),
         None => err_id("MATLAB:mex:NoCompilerFound_link", format!("No C compiler was found. {ADVICE}")),
     }
+}
+/// The C compiler, and whether it is the one of Visual Studio.
+pub(crate) fn c_compiler() -> R<(String, bool)> {
+    compiler(false).map(|c| (c.program, c.ms))
 }
 fn build(it: &mut Interp, args: &[String]) -> R<()> {
     let (mut files, mut flags, mut link) = (vec![], vec![], vec![]);

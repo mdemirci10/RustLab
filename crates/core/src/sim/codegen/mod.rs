@@ -1,0 +1,231 @@
+//! C code from block diagrams and functions: `rtwbuild`, `slbuild` and `codegen`.
+//!
+//! `program` lays out a model's program, `ops` and `blocks` write the code of single
+//! blocks, `matlab` translates functions, `chart` state charts, and `runtime` holds the
+//! small helpers the code uses. The result is plain C99 and needs only the C library.
+mod blocks;
+pub(super) mod matlab;
+mod ops;
+pub(super) mod program;
+mod runtime;
+
+use self::program::*;
+use super::commands;
+use super::engine::{self, Node, Op, Sim};
+use super::kernel::Ty;
+use super::Model;
+use crate::builtins::{def, one, Table};
+use crate::interp::Interp;
+use crate::value::*;
+use std::path::{Path, PathBuf};
+
+/// What was made.
+pub struct Built {
+    pub model: String,
+    pub folder: PathBuf,
+    pub files: Vec<String>,
+    /// The finished program, if it was built.
+    pub program: Option<PathBuf>,
+    /// Why it was not, though it was asked for.
+    pub note: String,
+}
+fn write(folder: &Path, files: &[(String, String)]) -> R<()> {
+    let io = |e: std::io::Error| MError::new("RTW:buildProcess:fileError", format!("Unable to write to '{}': {e}", folder.display()));
+    std::fs::create_dir_all(folder).map_err(io)?;
+    files.iter().try_for_each(|(n, s)| std::fs::write(folder.join(n), s).map_err(io))
+}
+/// Compile C files into a program.
+fn compile(folder: &Path, files: &[String], to: &str) -> R<PathBuf> {
+    let (cc, ms) = crate::builtins::mex::c_compiler()?;
+    let out = folder.join(format!("{to}{}", std::env::consts::EXE_SUFFIX));
+    let mut c = std::process::Command::new(&cc);
+    c.current_dir(folder);
+    if ms {
+        c.args(["/nologo", "/O2"]).args(files).arg(format!("/Fe{}", out.display()));
+    } else {
+        // Joined multiplications and additions would round differently from the simulation.
+        c.args(["-std=c99", "-O2", "-ffp-contract=off"]).args(files).arg("-o").arg(&out).arg("-lm");
+    }
+    crate::builtins::mex::quiet(&mut c);
+    let o = c.output().map_err(|e| MError::new("RTW:makertw:compile", format!("Unable to run '{cc}': {e}")))?;
+    if !o.status.success() {
+        let said = String::from_utf8_lossy(if ms { &o.stdout } else { &o.stderr }).trim().to_string();
+        return err_id("RTW:makertw:compile", format!("The generated code could not be compiled.\n{said}"));
+    }
+    Ok(out)
+}
+/// The program that runs the model and prints a table of its outputs.
+fn main_file(p: &Program, m: &str, input: Option<&(Vec<f64>, Vec<f64>, usize)>) -> R<String> {
+    let up = m.to_uppercase();
+    let mut o = format!("/*\n * Runs the model and prints a table with its outputs: time, then one column for each signal.\n * An argument gives another stop time. On a device, call {m}_step from a timer instead.\n */\n#include \"{m}.h\"\n#include <math.h>\n#include <stdio.h>\n#include <stdlib.h>\n\n");
+    let mut feed = String::new();
+    if let (Some((t, y, w)), false) = (input, p.inputs.is_empty()) {
+        if y.len() > 2_000_000 {
+            return err("The external input is too long to become part of the program.");
+        }
+        let list = |v: &[f64]| wrapped(&v.iter().map(|v| num(*v)).collect::<Vec<_>>());
+        o += &format!("/* The external input: times, and the values for each time */\nstatic const real_T input_time[{}] = {{ {} }};\nstatic const real_T input_data[{}] = {{ {} }};\n\n", t.len(), list(t), y.len(), list(y));
+        let n = t.len();
+        if n > 1 {
+            o += &format!("static real_T input(real_T t, int_T column)\n{{\nint_T k = 1;\nconst real_T *y;\nwhile (k < {} && input_time[k] <= t) {{\nk++;\n}}\ny = input_data + (k - 1) * {w} + column;\nif (input_time[k] == input_time[k - 1]) {{\nreturn y[{w}];\n}}\nreturn y[0] + (y[{w}] - y[0]) * (t - input_time[k - 1]) / (input_time[k] - input_time[k - 1]);\n}}\n\n", n - 1);
+        }
+        let mut c = 0;
+        for (at, len) in &p.inputs {
+            for k in 0..*len {
+                if c < *w {
+                    let v = if n > 1 { format!("input(t, {c})") } else { format!("input_data[{c}]") };
+                    feed += &format!("{} = {v};\n", Named { name: at.clone(), n: *len }.at(&k.to_string()));
+                }
+                c += 1;
+            }
+        }
+    }
+    let head: String = p.columns.iter().map(|c| format!(",{}", c.0)).collect();
+    let rows: String = p.columns.iter().map(|c| format!("printf(\",%.17g\", {});\n", c.1)).collect();
+    let stop = if p.tf.is_finite() { format!("{up}_STOP") } else { "HUGE_VAL".into() };
+    o += &format!("int main(int argc, char **argv)\n{{\nconst real_T stop = argc > 1 ? atof(argv[1]) : {stop};\n{m}_initialize();\nputs(\"time{}\");\n", head);
+    o += &format!("for (;;) {{\nconst real_T t = {m}_M.t;\nif (t > stop + 1e-9 * {up}_STEP) {{\nbreak;\n}}\n{feed}{m}_step();\nprintf(\"%.17g\", t);\n{rows}putchar('\\n');\nif ({m}_M.error != NULL) {{\nfprintf(stderr, \"%s (time %g)\\n\", {m}_M.error, t);\nreturn 1;\n}}\nif ({m}_M.stop) {{\nbreak;\n}}\n}}\n{m}_terminate();\nreturn 0;\n}}\n");
+    Ok(pretty(&o))
+}
+/// Generate the code of a model into a folder below `dir`, and build the program.
+pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
+    let mut own = m.clone();
+    commands::settle(it, &mut own);
+    let m = &own;
+    commands::callback(it, m, "InitFcn")?;
+    let mut s = Sim::build(it, m, true)?;
+    for w in std::mem::take(&mut s.warnings) {
+        it.warn("Simulink:Engine:Warning", &w);
+    }
+    s.settings(it)?;
+    let given = |it: &mut Interp, n: &str| super::kernel::eval_in(it, &vec![], m.get(n).unwrap()).map_err(|e| MError::new("Simulink:Parameters:InvParamSetting", format!("Invalid setting for '{n}': {}", e.msg)));
+    let mut input = None;
+    if m.get("LoadExternalInput") == Some("on") {
+        input = engine::time_table(&given(it, "ExternalInput")?);
+        if input.is_none() {
+            return err("ExternalInput must be [time, values] with increasing times.");
+        }
+    }
+    if m.get("LoadInitialState") == Some("on") {
+        s.x0 = Some(given(it, "InitialState")?.tensor()?.re.clone());
+    }
+    let name = ident(&m.name);
+    let ert = m.get("SystemTargetFile") == Some("ert.tlc");
+    let p = generate(it, &s, &name)?;
+    let kind = if ert { "ert" } else { "grt" };
+    let folder = dir.join(format!("{name}_{kind}_rtw"));
+    let main = format!("{kind}_main.c");
+    let mut files = vec![(format!("{name}.h"), p.header.clone()), (format!("{name}.c"), p.code.clone())];
+    let data = !p.data.is_empty();
+    if data {
+        files.push((format!("{name}_data.c"), p.data.clone()));
+    }
+    files.push((main.clone(), main_file(&p, &name, input.as_ref())?));
+    files.push(("rtwtypes.h".into(), pretty(runtime::TYPES)));
+    let list: Vec<String> = files.iter().map(|f| f.0.clone()).filter(|f| f.ends_with(".c")).collect();
+    let src = list.join(" ");
+    let objects = src.replace(".c", ".o");
+    files.push(("Makefile".into(), format!("# Builds the program {name}. -ffp-contract=off keeps the numbers equal to those of the simulation.\nCC ?= cc\nCFLAGS ?= -O2\nCFLAGS += -std=c99 -Wall -Wextra -ffp-contract=off\n\n{name}: {objects}\n\t$(CC) $(CFLAGS) -o $@ {objects} -lm\n\n{objects}: {name}.h rtwtypes.h\n\nclean:\n\trm -f {name} {objects}\n\n.PHONY: clean\n")));
+    files.push(("CMakeLists.txt".into(), format!("cmake_minimum_required(VERSION 3.10)\nproject({name} C)\nset(CMAKE_C_STANDARD 99)\nadd_executable({name} {src})\nif(NOT MSVC)\n  target_compile_options({name} PRIVATE -ffp-contract=off)\n  target_link_libraries({name} m)\nendif()\n")));
+    write(&folder, &files)?;
+    let mut b = Built { model: m.name.clone(), folder: folder.clone(), files: files.into_iter().map(|f| f.0).collect(), program: None, note: String::new() };
+    if !only && m.get("GenCodeOnly") != Some("on") {
+        match compile(&folder, &list, &name) {
+            Ok(p) => b.program = Some(p),
+            Err(e) if e.id.contains("NoCompiler") => b.note = e.msg,
+            Err(e) => return Err(e),
+        }
+    }
+    it.rescan();
+    Ok(b)
+}
+impl Built {
+    pub fn text(&self) -> String {
+        let mut o = format!("### Generated code for '{}' in {}\n", self.model, self.folder.display());
+        for f in &self.files {
+            o += &format!("###   {f}\n");
+        }
+        if let Some(p) = &self.program {
+            o += &format!("### Built the program {}\n", p.display());
+        } else if !self.note.is_empty() {
+            o += &format!("### The program was not built. {}\n", self.note);
+        }
+        o
+    }
+}
+/// C source of a plain function for arguments of given types.
+fn function(it: &mut Interp, name: &str, args: &[Value]) -> R<Vec<(String, String)>> {
+    let Some(u) = it.declared(name)? else { return err_id("Coder:builtins:Explicit", format!("The function '{name}' was not found.")) };
+    let mut s = Sim::default();
+    s.nodes.push(Node::new(Op::Sink, name, 0));
+    s.ty.push(Ty::one());
+    let types = args.iter().map(Ty::of).collect::<R<Vec<_>>>()?;
+    let n = ident(name);
+    let (proto, code) = matlab::function(it, &s, &n, &u, &types)?;
+    let up = n.to_uppercase();
+    let header = format!("/*\n * {n}.h\n * Generated by RustLab from the function '{name}'.\n */\n#ifndef {up}_H\n#define {up}_H\n#include \"rtwtypes.h\"\n\n/* What went wrong, or NULL */\nextern const char_T *{n}_error;\n{proto}\n#endif\n");
+    Ok(vec![(format!("{n}.h"), pretty(&header)), (format!("{n}.c"), pretty(&code)), ("rtwtypes.h".into(), pretty(runtime::TYPES))])
+}
+
+pub(super) fn register(t: &mut Table) {
+    def!(t, "rtwbuild" | "slbuild", 1, 99, |it, a, n| {
+        let name = a[0].str()?;
+        let mut only = false;
+        for (k, q) in a[1..].chunks(2).enumerate() {
+            match (q[0].str()?.to_lowercase().as_str(), q.get(1)) {
+                ("generatecodeonly", Some(v)) => only = v.is_true()?,
+                ("forcetoplevelmodelbuild" | "openbuildstatusautomatically" | "obfuscatecode" | "includemodelreferencesimulationtargets", Some(_)) => {}
+                // The kinds of targets of slbuild that mean the same here.
+                ("standalonecodertarget" | "standalonertwtarget", _) if k == 0 => {}
+                (o, _) => return err_id("RTW:buildProcess:InvalidOption", format!("Unknown option '{o}'. Use 'GenerateCodeOnly'.")),
+            }
+        }
+        let name = commands::load(it, name.trim_end_matches(".slx").trim_end_matches(".mdl"))?;
+        let m = it.sim.models[&name].clone();
+        let b = build(it, &m, &std::env::current_dir().unwrap_or_default(), only)?;
+        it.out(&b.text());
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        let text = |p: &Path| Value::from(p.to_string_lossy().as_ref());
+        one(StructArr::from_pairs(vec![
+            ("Model", b.model.as_str().into()),
+            ("Folder", text(&b.folder)),
+            ("Files", Value::cell_row(b.files.iter().map(|f| f.as_str().into()).collect())),
+            ("Program", b.program.as_ref().map_or("".into(), |p| text(p))),
+        ]))
+    });
+    def!(t, "codegen", 1, 99, |it, a, n| {
+        let (mut name, mut args, mut dir) = (None, vec![], None);
+        let mut k = 0;
+        while k < a.len() {
+            let s = a[k].str()?;
+            let mut next = || {
+                k += 1;
+                a.get(k).cloned().ok_or_else(|| MError::new("Coder:common:MissingArgument", format!("A value is missing after '{s}'.")))
+            };
+            match s.as_str() {
+                "-args" => {
+                    let v = next()?;
+                    // As a command the types come as text.
+                    let v = if v.is_text() { it.call("evalin", vec!["caller".into(), v], 1)?.remove(0) } else { v };
+                    let Value::Cell(c) = v else { return err_id("Coder:common:InvalidArgs", "The value of -args must be a cell array of examples, such as {0, zeros(3,1)}.") };
+                    args = c.data.clone();
+                }
+                "-d" => dir = Some(next()?.str()?),
+                "-c" | "-config:lib" | "-config:dll" | "-config:exe" | "-lang:c" | "-std:c99" => {}
+                s if s.starts_with('-') => return err_id("Coder:common:InvalidOption", format!("The option '{s}' of codegen is not supported.")),
+                s if name.is_none() => name = Some(s.trim_end_matches(".m").to_string()),
+                s => return err_id("Coder:common:InvalidOption", format!("Only one function can be translated at a time; '{s}' is one too many.")),
+            }
+            k += 1;
+        }
+        let Some(name) = name else { return err_id("Coder:common:MissingArgument", "Specify a function: codegen fun -args {0}") };
+        let files = function(it, &name, &args)?;
+        let folder = std::env::current_dir().unwrap_or_default().join(dir.unwrap_or(format!("codegen/lib/{name}")));
+        write(&folder, &files)?;
+        it.rescan();
+        it.out(&format!("Code generation successful: {}\n", folder.display()));
+        if n == 0 { Ok(vec![]) } else { one(folder.to_string_lossy().as_ref()) }
+    });
+}

@@ -143,7 +143,7 @@ pub(super) struct Fit {
     pub stored: bool,
 }
 impl Fit {
-    fn apply(&self, v: f64) -> f64 {
+    pub fn apply(&self, v: f64) -> f64 {
         if let Some(f) = self.fix {
             let q = (self.round)(if self.stored { v } else { (v - f.bias) / f.slope });
             return self.within(if q.is_nan() { 0.0 } else { q }, f.range()) * f.slope + f.bias;

@@ -688,28 +688,8 @@ impl Builder<'_> {
                 Op::Kernel(Box::new(Disc::new(each(None), move |t, _| spread(&x0, t.len()), |_, u, d, o| (0..o.len()).for_each(|k| o[k] = u.at(0, k) - d[k]), |_, u, d, _| (0..d.len()).for_each(|k| d[k] = u.at(0, k)))))
             }
             "DiscreteTransferFcn" | "DiscreteFilter" | "DiscreteFir" | "DiscreteZeroPole" => {
-                let (num, den, x0) = match k {
-                    "DiscreteTransferFcn" => (a.vec("Numerator")?, a.vec("Denominator")?, vec![0.0]),
-                    "DiscreteZeroPole" => {
-                        let g = a.num("Gain")?;
-                        (poly(&a.tensor("Zeros")?).iter().map(|x| x * g).collect(), poly(&a.tensor("Poles")?), vec![0.0])
-                    }
-                    "DiscreteFir" => {
-                        let c = a.vec("Coefficients")?;
-                        let mut d = vec![0.0; c.len()];
-                        d[0] = 1.0;
-                        (c, d, a.vec("InitialStates")?)
-                    }
-                    _ => {
-                        // Powers of 1/z: fill the shorter one so both start at the same power of z.
-                        let (mut n, mut d) = (a.vec("Numerator")?, a.vec("Denominator")?);
-                        let m = n.len().max(d.len());
-                        n.resize(m, 0.0);
-                        d.resize(m, 0.0);
-                        (n, d, a.vec("InitialStates")?)
-                    }
-                };
-                Op::Kernel(Box::new(filter(realize(&num, &den, path)?, x0)))
+                let (l, x0) = filter_of(&mut a)?;
+                Op::Kernel(Box::new(filter(l, x0)))
             }
             "DiscreteStateSpace" => Op::DiscreteLinear(a.linear()?),
             "DiscreteIntegrator" => {
@@ -1080,8 +1060,8 @@ impl Builder<'_> {
         if matches!(&op, Op::Random { .. }) && k == "SignalGenerator" && rate == Rate::Inherit {
             rate = Rate::Every(0.1, 0.0);
         }
+        let src = self.s.keep.then(|| Rc::new((b.clone(), a.vars.clone())));
         let kind = self.data_type(b, &vars, path, if let Op::Constant(v, _) = &op { v } else { &[] })?;
-        let src = self.s.keep.then(|| Rc::new((b.clone(), (*vars).clone())));
         let n = self.node(op, path, ni, place);
         let nd = &mut self.s.nodes[n];
         (nd.rate, nd.formula) = (rate, formula);
@@ -1193,7 +1173,7 @@ pub(super) fn look(x: &[f64], y: &[f64], u: f64, how: &str) -> f64 {
         h => interp1(x, y, u, h != "Interpolation-Extrapolation"),
     }
 }
-fn pid(a: &mut Args) -> R<Pid> {
+pub(super) fn pid(a: &mut Args) -> R<Pid> {
     let b = a.b;
     let kind = b.get("Controller");
     let discrete = b.get("TimeDomain").starts_with("Discrete");
@@ -1261,6 +1241,31 @@ fn delay(n: usize, x0: Vec<f64>, port: bool, reset: Option<Edge>) -> Disc {
             *d.last_mut().unwrap() = u.at(at, 0);
         }
     })
+}
+/// Matrices and initial states of a discrete filter block.
+pub(super) fn filter_of(a: &mut Args) -> R<(Lin, Vec<f64>)> {
+    let (num, den, x0) = match a.b.kind.as_str() {
+        "DiscreteTransferFcn" => (a.vec("Numerator")?, a.vec("Denominator")?, vec![0.0]),
+        "DiscreteZeroPole" => {
+            let g = a.num("Gain")?;
+            (poly(&a.tensor("Zeros")?).iter().map(|x| x * g).collect(), poly(&a.tensor("Poles")?), vec![0.0])
+        }
+        "DiscreteFir" => {
+            let c = a.vec("Coefficients")?;
+            let mut d = vec![0.0; c.len()];
+            d[0] = 1.0;
+            (c, d, a.vec("InitialStates")?)
+        }
+        _ => {
+            // Powers of 1/z: fill the shorter one so both start at the same power of z.
+            let (mut n, mut d) = (a.vec("Numerator")?, a.vec("Denominator")?);
+            let m = n.len().max(d.len());
+            n.resize(m, 0.0);
+            d.resize(m, 0.0);
+            (n, d, a.vec("InitialStates")?)
+        }
+    };
+    Ok((realize(&num, &den, a.path)?, x0))
 }
 /// A discrete filter that treats each element of its input as a channel.
 fn filter(l: Lin, x0: Vec<f64>) -> Disc {
