@@ -95,6 +95,11 @@ a = CounterApp(5); ui_do_(a.Button, 'click'); ui_do_(a.Button, 'click');
 assert(a.Count == 7 && strcmp(a.Label.Text, 'Count: 7'))
 fig = a.UIFigure; delete(a); assert(~isvalid(fig))
 
+% an app in a file of App Designer, and controls in pictures
+fx = fullfile(getenv('CARGO_MANIFEST_DIR'), 'tests', 'fixtures'); addpath(fx); a = PackedApp(2); ui_do_(a.Button, 'click'); assert(a.Count == 3); delete(a); rmpath(fx)
+f = uifigure('Position', [1 1 300 200]); uibutton(f, 'Text', 'Press <me>', 'Position', [10 150 80 22]); uitable(f, 'Data', {1.5, 'cell'}, 'ColumnName', {'A', 'B'}, 'Position', [10 10 280 100]); uilabel(f, 'Text', 'hidden', 'Visible', 'off');
+n = [tempname '.svg']; exportapp(f, n); q = fileread(n); delete(n); delete(f); assert(contains(q, 'width="300"') && contains(q, 'Press &lt;me&gt;') && contains(q, 'cell') && ~contains(q, 'hidden'))
+
 % timers
 hits = {}; t = timer('ExecutionMode', 'fixedRate', 'Period', 0.01, 'TasksToExecute', 3, 'TimerFcn', @(s, e) log_('tick'));
 start(t); wait(t); assert(numel(hits) == 3 && t.TasksExecuted == 3 && strcmp(t.Running, 'off')); delete(t);
