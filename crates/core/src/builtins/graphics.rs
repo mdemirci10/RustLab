@@ -1565,7 +1565,7 @@ pub fn register(t: &mut Table) {
         let l = h.re.iter().map(|x| get(it, *x, &k)).collect::<R<Vec<_>>>()?;
         one(Arr::col(l))
     });
-    def!(t, "saveas" | "print" | "exportgraphics", 1, 9, |it, a, n| {
+    def!(t, "saveas" | "print" | "exportgraphics" | "exportapp", 1, 9, |it, a, n| {
         let k = a.first().filter(|v| !v.is_text()).map(|v| v.scalar()).transpose()?.filter(|k| *k <= 1000.0).map(|k| k as u32).unwrap_or(it.gfx.current);
         let Some(p) = a.iter().filter_map(|v| v.str_opt()).find(|s| !s.starts_with('-') && !matches!(s.as_str(), "svg" | "png" | "pdf" | "jpg" | "epsc")) else { return err("Specify an output file name.") };
         let Some(f) = it.gfx.figs.get(&k) else { return err("There is no figure to save.") };
@@ -1575,7 +1575,9 @@ pub fn register(t: &mut Table) {
             let f = a.iter().skip(1).filter_map(|v| v.str_opt()).map(|s| s.trim_start_matches("-d").to_string()).find(|s| matches!(s.as_str(), "svg" | "png"));
             path.set_extension(f.unwrap_or("png".into()));
         }
-        f.save(&path, 800.0, 600.0)?;
+        // Controls have places in pixels.
+        let (w, h) = if f.controls.is_empty() { (800.0, 600.0) } else { f.size };
+        f.save(&path, w, h)?;
         it.gfx.saved = true;
         Ok(vec![])
     });

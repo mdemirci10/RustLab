@@ -209,6 +209,20 @@ pub struct Interp {
 
 const MAX_DEPTH: usize = 500;
 
+/// The program in a file of App Designer (.mlapp): a package whose document holds it as text.
+pub fn app_code(b: &[u8]) -> R<String> {
+    let bad = |m: &str| MError::new("MATLAB:appdesigner:file", format!("the file {m}."));
+    let parts = crate::sim::zip::read(b).map_err(|_| bad("is damaged or is not an app"))?;
+    let d = parts.iter().find(|p| p.0 == "matlab/document.xml").ok_or_else(|| bad("has no program"))?;
+    let e = crate::sim::tree::xml(&d.1).map_err(|_| bad("is damaged"))?;
+    let mut o = String::new();
+    e.walk(&mut |x| {
+        if x.name == "t" || x.name.ends_with(":t") {
+            o.push_str(&x.text);
+        }
+    });
+    if o.contains("classdef") { Ok(o.replace("\r\n", "\n")) } else { Err(bad("has no program")) }
+}
 impl Interp {
     pub fn new(host: Box<dyn Host>) -> Self {
         let mut s = Interp {
@@ -298,7 +312,7 @@ impl Interp {
     }
     /// Collect the functions of a folder, its packages (`+name`) and class folders (`@name`).
     fn scan(&mut self, d: &Path, prefix: &str) {
-        let mut compiled = vec![];
+        let (mut compiled, mut apps) = (vec![], vec![]);
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let p = e.path();
             let Some(s) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
@@ -306,6 +320,8 @@ impl Interp {
                 let class = prefix.strip_suffix('.').and_then(|c| c.rsplit_once('@')).is_some_and(|c| c.1 == s);
                 let key = if class { prefix.trim_end_matches('.').replacen('@', "", 1) } else { format!("{prefix}{s}") };
                 self.dir_cache.insert(key, p);
+            } else if p.extension().is_some_and(|x| x == "mlapp") {
+                apps.push((format!("{prefix}{s}"), p));
             } else if p.extension().is_some_and(|x| x == builtins::mex::EXT) {
                 compiled.push((format!("{prefix}{s}"), p));
             } else if s.starts_with('+') && p.is_dir() {
@@ -316,6 +332,12 @@ impl Interp {
         }
         // A compiled function goes before a program file next to it.
         self.dir_cache.extend(compiled);
+        // An app of this folder goes before what other folders have.
+        for (k, p) in apps {
+            if self.dir_cache.get(&k).is_none_or(|q| q.parent() != p.parent()) {
+                self.dir_cache.insert(k, p);
+            }
+        }
     }
     pub(crate) fn load_class(&mut self, p: &Path) -> R<Option<Rc<crate::classes::ClassDef>>> {
         Ok(match &*self.load(p)? {
@@ -405,7 +427,8 @@ impl Interp {
             return Ok(Rc::new(FileKind::Mex));
         }
         let bytes = std::fs::read(path).map_err(|e| MError::new("MATLAB:fileread", format!("Unable to read file '{}': {e}", path.display())))?;
-        let src = String::from_utf8_lossy(&bytes);
+        let app = if path.extension().is_some_and(|x| x == "mlapp") { Some(app_code(&bytes).map_err(|e| MError::new(&e.id, format!("Unable to open the app '{}': {}", path.display(), e.msg)))?) } else { None };
+        let src = app.map_or_else(|| String::from_utf8_lossy(&bytes), |a| a.into());
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let prog = parse(&src).map_err(|mut e| {
             e.msg = e.msg.replacen("Error: Line:", &format!("Error: File: {} Line:", path.file_name().unwrap_or_default().to_string_lossy()), 1);
