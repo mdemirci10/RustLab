@@ -152,6 +152,9 @@ pub fn declare(ty: &Ty, name: &str) -> String {
         None => format!("{} {name}[{}];", ctype(ty.class), ty.len()),
     }
 }
+pub fn capital(s: &str) -> String {
+    s[..1].to_uppercase() + &s[1..]
+}
 /// Text that is safe inside a C comment or string.
 pub fn quiet(s: &str) -> String {
     s.chars().map(|c| if c.is_control() || c == '"' || c == '\\' { ' ' } else { c }).collect::<String>().replace("*/", "* /").replace("/*", "/ *").replace("??", "? ?")
@@ -162,8 +165,9 @@ pub fn pretty(src: &str) -> String {
     for l in src.lines() {
         let l = l.trim();
         // Neither comments nor linkage are blocks.
-        if l.starts_with('*') || l == "extern \"C\" {" {
-            o += if l.starts_with('*') { " " } else { "" };
+        let note = l.starts_with("* ") && !l.contains(" = ") || l.starts_with("*/") || l == "*";
+        if note || l == "extern \"C\" {" {
+            o += if note { " " } else { "" };
             o += l;
             o.push('\n');
             continue;
@@ -1003,7 +1007,7 @@ impl Gen<'_> {
         loop {
             let all = fns.concat() + c;
             let old = fns.len();
-            fns.retain(|f| f.starts_with("/* One pass") || all.matches(&format!("{}(", name(f))).count() > 1);
+            fns.retain(|f| f.starts_with("/* One pass") || f.starts_with("/*\n * The chart") || all.matches(&format!("{}(", name(f))).count() > 1);
             if fns.len() == old {
                 break;
             }

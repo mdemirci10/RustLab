@@ -167,6 +167,8 @@ pub struct Code {
     /// Outputs of its own, before the data.
     pub outs: usize,
     pub src: String,
+    /// What it asks of the chart: operations and the numbers they begin with.
+    pub asks: Vec<(String, usize)>,
 }
 pub struct Compiler<'a> {
     pub it: &'a mut Interp,
@@ -543,9 +545,10 @@ impl<'a> Compiler<'a> {
         let Value::Func(f) = function_from(&format!("function [{}] = {name}{body}", outs.join(",")))? else { return err("not a function.") };
         let crate::value::FuncValue::Named(_, Some(u)) = &*f else { return err("not a function.") };
         let name = |s: &Self, d: &usize| (Rc::from(s.var(*d)), *d);
+        let asks = body.split("chart_('").skip(1).filter_map(|p| p.split_once("',")).filter_map(|(op, n)| Some((op.to_string(), n.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?))).collect();
         let data: Vec<(Rc<str>, usize)> = self.used.iter().map(|d| name(self, d)).collect();
         let sets: Vec<(Rc<str>, usize)> = self.set.iter().map(|d| name(self, d)).collect();
-        Ok(Rc::new(Code { f: u.clone(), data, sets, fixed: std::mem::take(&mut self.fixed), time: self.time, value, outs: if value { 0 } else { own }, src: src.trim().into() }))
+        Ok(Rc::new(Code { f: u.clone(), data, sets, fixed: std::mem::take(&mut self.fixed), time: self.time, value, outs: if value { 0 } else { own }, src: src.trim().into(), asks }))
     }
     /// The text of a MATLAB function; it sees the data of the chart, too.
     pub fn function(&mut self, i: usize) -> R<Rc<Code>> {

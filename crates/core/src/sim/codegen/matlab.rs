@@ -29,7 +29,7 @@ struct Affine {
     count: i64,
 }
 #[derive(Clone)]
-pub(super) struct Num {
+pub(in crate::sim) struct Num {
     pub dims: Vec<usize>,
     pub class: Class,
     konst: Option<Rc<Tensor>>,
@@ -45,14 +45,14 @@ pub(super) struct Num {
     base: Option<(String, String)>,
 }
 #[derive(Clone)]
-pub(super) enum V {
+pub(in crate::sim) enum V {
     Num(Num),
     Str(Rc<str>),
     Struct(Vec<(Rc<str>, V)>),
     Fun(Rc<Lambda>),
     Colon,
 }
-pub(super) enum Lambda {
+pub(in crate::sim) enum Lambda {
     Named(Rc<str>, Option<Rc<UserFunc>>),
     Anon(Vec<Rc<str>>, Rc<Expr>, Vec<(Rc<str>, V)>),
 }
@@ -91,14 +91,16 @@ struct Frame {
     /// Not a C function of its own.
     inline: bool,
     line: u32,
+    /// Data of a chart, and whether values are converted for them.
+    data: HashMap<Rc<str>, Option<bool>>,
 }
 /// A function that has been translated.
 #[derive(Clone)]
 pub struct Made {
-    name: String,
-    outs: Vec<Ty>,
+    pub name: String,
+    pub outs: Vec<Ty>,
 }
-pub(super) struct Tr<'g, 'a> {
+pub(in crate::sim) struct Tr<'g, 'a> {
     pub g: &'g mut Gen<'a>,
     i: usize,
     f: Frame,
@@ -110,6 +112,32 @@ pub(super) struct Tr<'g, 'a> {
     own: bool,
     pub reset: String,
     sort_index: String,
+    pub host: Option<Rc<dyn Host>>,
+}
+
+/// Variables of a chart that a piece of its code sees.
+pub(in crate::sim) enum Var {
+    /// A place outside of the function. Values are brought into its class (if so, C style or not).
+    Data(String, Ty, Option<bool>),
+    Fixed(Value),
+    Text(String),
+}
+/// How a piece of a chart becomes a C function.
+pub(in crate::sim) struct Piece {
+    pub name: String,
+    pub note: String,
+    pub vars: Vec<(Rc<str>, Var)>,
+    /// How many outputs it has itself.
+    pub outs: usize,
+}
+/// The chart that code belongs to.
+pub(in crate::sim) trait Host {
+    /// Set if the function whose definition has this address is a piece of the chart.
+    fn piece(&self, id: usize) -> Option<Piece>;
+    /// Answer a call of `chart_`.
+    fn ask(&self, t: &mut Tr, args: Vec<V>, nout: usize) -> R<Vec<V>>;
+    /// Calls may change data, so values are taken when they are read.
+    fn moving(&self) -> bool;
 }
 
 /// Whether something must stand in brackets as an operand.
@@ -554,6 +582,10 @@ impl Tr<'_, '_> {
         let ty = ty_of(&v);
         let old = self.f.env.get(n).cloned();
         if let Some(Slot { home: Some(h), ty: want, .. }) = old {
+            let v = match self.f.data.get(n).copied() {
+                Some(how) => self.shape(&v, &want, how, n)?,
+                None => v,
+            };
             return self.set_home(n, h, want, v);
         }
         let slot = match &v {
@@ -636,7 +668,100 @@ impl Tr<'_, '_> {
         if s.ty.dims.is_empty() {
             return self.fail(&format!("the type of the persistent variable '{n}' is not known. Give it a value the first time the function runs."));
         }
+        if let (Some(_), true, V::Num(n)) = (&s.home, self.host.as_ref().is_some_and(|h| h.moving()), &s.v) {
+            return Ok(Some(V::Num(self.tmp(n))));
+        }
         Ok(Some(s.v))
+    }
+
+    // ---- charts ----
+
+    /// Bring a value into the size and, if `how` is given, the class of a data item; true cuts off fractions as C does.
+    pub(in crate::sim) fn shape(&mut self, v: &V, want: &Ty, how: Option<bool>, name: &str) -> R<V> {
+        let V::Num(n) = v else {
+            return if ty_of(v) == *want { Ok(v.clone()) } else { self.fail(&format!("'{name}' cannot hold this value in generated code.")) };
+        };
+        let (len, dims) = (want.numel(), full(&want.dims));
+        if want.bus.is_some() || n.im.is_some() || n.len() != len && !(n.len() == 1 && how == Some(true)) {
+            return self.fail(&format!("the size of '{name}' changes: it is {}, not {}.", ty_text(want), ty_text(&ty_of(v))));
+        }
+        let c = want.class;
+        if n.class != c && how.is_none() && !(c == Class::Double && n.class == Class::Logical) {
+            return self.fail(&format!("'{name}' is {} and would become {}. Declare its type.", ty_text(want), ty_text(&ty_of(v))));
+        }
+        if n.class == c && n.len() == len {
+            return Ok(V::Num(Num { dims, ..n.clone() }));
+        }
+        let (n, one) = (n.clone(), n.len() == 1);
+        let cut = if how == Some(true) { "trunc" } else { "round" };
+        let whole = n.class.is_int() || n.class == Class::Logical;
+        let same = n.class == c;
+        let f = el(move |k| {
+            let k = if one { "0" } else { k };
+            if same {
+                return (n.re)(k);
+            }
+            let x = n.d(k);
+            match c {
+                Class::Logical => format!("{} != 0.0", p(&x)),
+                Class::Double => x,
+                Class::Single => format!("(real_T)(real32_T){}", p(&x)),
+                c if whole => format!("(real_T)rt_{}({x})", c.name()),
+                c => format!("(real_T)rt_{}({cut}({x}))", c.name()),
+            }
+        });
+        Ok(V::Num(Num::new(dims, c, f)))
+    }
+    pub(in crate::sim) fn logical(&mut self, t: String) -> V {
+        let n = Num::new(vec![1, 1], Class::Logical, el(move |_| t.clone()));
+        V::Num(if self.host.as_ref().is_some_and(|h| h.moving()) { self.tmp(&n) } else { n })
+    }
+    pub(in crate::sim) fn double(&mut self, t: String) -> V {
+        let n = Num::new(vec![1, 1], Class::Double, el(move |_| t.clone()));
+        V::Num(if self.host.as_ref().is_some_and(|h| h.moving()) { self.tmp(&n) } else { n })
+    }
+    /// A whole number that is known.
+    pub(in crate::sim) fn whole(&self, v: &V) -> Option<usize> {
+        if let V::Num(n) = v { n.value().filter(|v| *v >= 0.0).map(|v| v as usize) } else { None }
+    }
+    pub(in crate::sim) fn text(&self, v: &V) -> Option<String> {
+        if let V::Str(s) = v { Some(s.to_string()) } else { None }
+    }
+    /// Text of a scalar as a number of type double.
+    pub(in crate::sim) fn scalar_text(&mut self, v: &V) -> R<String> {
+        match v {
+            V::Num(n) if n.len() == 1 && n.im.is_none() => Ok(self.once(n).d("0")),
+            _ => self.fail("a real scalar is needed here."),
+        }
+    }
+    /// Write a value to a place; it has been shaped for it.
+    pub(in crate::sim) fn store(&mut self, at: &str, ty: &Ty, v: &V) -> R<()> {
+        self.save("", &Some((at.into(), String::new())), ty, v)
+    }
+    pub(in crate::sim) fn type_of(&self, v: &V) -> Ty {
+        ty_of(v)
+    }
+    pub(in crate::sim) fn fixed(&mut self, v: &Value) -> R<V> {
+        self.from_value(v)
+    }
+    pub(in crate::sim) fn error<T>(&self, m: &str) -> R<T> {
+        self.fail(m)
+    }
+    pub(in crate::sim) fn say(&mut self, s: &str) {
+        self.emit(s);
+    }
+    pub(in crate::sim) fn copied(&mut self, v: V) -> V {
+        if let V::Num(n) = &v { V::Num(self.tmp(n)) } else { v }
+    }
+    pub(in crate::sim) fn same(&mut self, a: V, b: V) -> R<String> {
+        match self.call("isequal", vec![a, b], 1)?.into_iter().next() {
+            Some(V::Num(n)) => Ok((n.re)("0")),
+            _ => self.fail("these values cannot be compared."),
+        }
+    }
+    /// Make the C function of a piece.
+    pub(in crate::sim) fn made(&mut self, u: &Rc<UserFunc>, args: &[V], nout: usize) -> R<Made> {
+        self.translate(u, Rc::as_ptr(&u.def) as usize, args, nout)
     }
 
     // ---- expressions ----
@@ -1546,6 +1671,9 @@ impl Tr<'_, '_> {
         }
     }
     fn call(&mut self, n: &str, args: Vec<V>, nout: usize) -> R<Vec<V>> {
+        if let Some(h) = self.host.clone().filter(|_| n == "chart_") {
+            return h.ask(self, args, nout);
+        }
         if n == "nargin" || n == "nargout" {
             let v = if n == "nargin" { self.f.counts.0 } else { self.f.counts.1 };
             return Ok(vec![self.scalar(v as f64)]);
@@ -1684,15 +1812,32 @@ impl Tr<'_, '_> {
     /// Write a C function for these types of arguments.
     fn translate(&mut self, u: &Rc<UserFunc>, id: usize, args: &[V], nout: usize) -> R<Made> {
         let d = u.def.clone();
-        let base = if self.f.name.is_empty() { format!("{}_{}", self.g.name[self.i], d.name) } else { d.name.to_string() };
+        let piece = self.host.as_ref().and_then(|h| h.piece(id));
+        let base = if let Some(p) = &piece { p.name.clone() } else if self.f.name.is_empty() { format!("{}_{}", self.g.name[self.i], d.name) } else { d.name.to_string() };
         let name = self.g.unique(&base);
         let mut f = Frame { live: true, ctx: Some(u.ctx.clone()), counts: (args.len(), nout), func: id, name: d.name.to_string(), ..Default::default() };
-        f.outs = d.outs.iter().take(nout.max(1)).cloned().collect();
+        f.outs = d.outs.iter().take(piece.as_ref().map_or(nout.max(1), |p| p.outs)).cloned().collect();
         let old = std::mem::replace(&mut self.f, f);
         let ends = std::mem::take(&mut self.ends);
         self.stack.push(id);
         self.g.alive.push(u.def.clone());
         self.f.names.insert(self.g.m.clone());
+        let note = piece.as_ref().map(|p| p.note.clone());
+        for (n, v) in piece.map_or(vec![], |p| p.vars) {
+            let slot = match v {
+                Var::Fixed(v) => {
+                    let v = self.from_value(&v)?;
+                    Slot { ty: ty_of(&v), v, def: 2, lazy: true, home: None }
+                }
+                Var::Text(t) => Slot { v: V::Num(Num { plain: true, ..Num::new(vec![1, 1], Class::Double, el(move |_| t.clone())) }), ty: Ty { dims: vec![1, 1], ..Ty::one() }, def: 2, lazy: true, home: None },
+                Var::Data(at, ty, how) => {
+                    self.f.data.insert(n.clone(), how);
+                    let (home, ty) = (Some((at, String::new())), deep(&ty));
+                    Slot { v: self.refer(&n, &home, &mut vec![], &ty), ty, def: 2, lazy: false, home }
+                }
+            };
+            self.f.env.insert(n, slot);
+        }
         let mut list = vec![];
         let mut given = vec![];
         for (n, a) in d.params.iter().zip(args) {
@@ -1754,7 +1899,8 @@ impl Tr<'_, '_> {
         let body = body.strip_suffix("return;\n").unwrap_or(&body);
         let ret = if value { ctype(outs[0].class) } else { "void" };
         let of = quiet(&self.g.s.nodes[self.i].path);
-        let text = format!("/* Function {} of '{of}' */\nstatic {ret} {name}({})\n{{\n{decls}{unused}{body}}}\n", d.name, if list.is_empty() { "void".to_string() } else { list.join(", ") });
+        let head = note.map_or(format!("Function {} of '{of}'", d.name), |n| quiet(&n));
+        let text = format!("/* {head} */\nstatic {ret} {name}({})\n{{\n{decls}{unused}{body}}}\n", if list.is_empty() { "void".to_string() } else { list.join(", ") });
         self.g.fns.push(text);
         Ok(Made { name, outs })
     }
@@ -2460,7 +2606,7 @@ pub(super) fn block(g: &mut Gen, i: usize, c: &Calls) -> R<Code> {
 impl<'g, 'a> Tr<'g, 'a> {
     pub fn new(g: &'g mut Gen<'a>, i: usize, keeps: bool, own: bool) -> Tr<'g, 'a> {
         let f = Frame { live: true, inline: true, ..Default::default() };
-        Tr { g, i, f, stack: vec![], ends: vec![], keeps, own, reset: String::new(), sort_index: String::new() }
+        Tr { g, i, f, stack: vec![], ends: vec![], keeps, own, reset: String::new(), sort_index: String::new(), host: None }
     }
     /// The statements so far, with the variables they need.
     pub fn finish(&mut self) -> String {

@@ -8,7 +8,7 @@ pub(super) mod matlab;
 mod more;
 mod ops;
 pub(super) mod program;
-mod runtime;
+pub(super) mod runtime;
 
 use self::program::*;
 use super::commands;
