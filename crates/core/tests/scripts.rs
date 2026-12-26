@@ -25,6 +25,6 @@ scripts!(classes, sparse, tables, dates);
 scripts!(symbolic);
 scripts!(images, matfiles);
 scripts!(control, signal, stats, optim, imaging);
-scripts!(slx, blocks);
+scripts!(slx, blocks, types, addons);
 scripts!(charts);
 scripts!(ui, mex);

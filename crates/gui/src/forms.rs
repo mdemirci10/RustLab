@@ -27,7 +27,20 @@ const PAGES: [(&str, &[&str]); 4] = [
 /// A field for one setting: a text, a check box or a list.
 fn field(ui: &mut Ui, id: &str, label: &str, choices: &[&str], v: &mut String) {
     let on = choices.len() == 2 && choices.contains(&"on") && choices.contains(&"off");
-    if choices.is_empty() {
+    if id == "OutDataTypeStr" {
+        // Any expression may name a type; the list only suggests some.
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(v).desired_width(190.0)).accessible_name(label);
+            ui.menu_button("…", |ui| {
+                for c in choices {
+                    if ui.button(*c).clicked() {
+                        *v = c.to_string();
+                        ui.close();
+                    }
+                }
+            });
+        });
+    } else if choices.is_empty() {
         if v.contains('\n') {
             ui.add(egui::TextEdit::multiline(v).code_editor().desired_rows(3).desired_width(220.0)).accessible_name(label);
         } else {
