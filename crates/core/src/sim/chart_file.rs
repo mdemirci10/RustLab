@@ -597,7 +597,7 @@ impl Writer<'_> {
             if new {
                 put(p, "complexity", "SF_COMPLEX_NO");
             }
-            if new && !d.init.is_empty() || changed(|d| &d.init) {
+            if if new { !d.init.is_empty() } else { changed(|d| &d.init) } {
                 drop_init(&mut e);
                 put(part(&mut e, "props"), "initialValue", &d.init);
             }
@@ -902,6 +902,21 @@ mod tests {
             run(&mut it, &g.with_file_name("old.mdl"), &format!("save_system(m, '{}'); close_system(bdroot); load_system('{}'); m = bdroot", g.display(), g.display()), u, y);
             it.run("close_system(m, 0)").unwrap();
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// The blocks inside tell the order of the ports, whatever that of the data is.
+    #[test]
+    fn order_of_ports() {
+        let dir = std::env::temp_dir().join(format!("rustlab_ports_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.slx");
+        let mut it = Interp::new(Box::new(Quiet));
+        it.run(&format!("new_system('p'); add_block('built-in/Chart', 'p/c', 'Chart', sprintf('input a\\ninput b\\noutput y = 0\\nstate A\\n en, du: y = a - 2*b;\\nend\\n-> A\\n')); add_block('built-in/Constant', 'p/one'); add_block('built-in/Constant', 'p/ten', 'Value', '10'); add_block('built-in/Outport', 'p/y'); add_line('p', {{'one/1', 'ten/1', 'c/1'}}, {{'c/1', 'c/2', 'y/1'}}); save_system('p', '{}'); close_system('p');", f.display())).unwrap();
+        let mut v = zip::read(&std::fs::read(&f).unwrap()).unwrap();
+        let x = &mut v.iter_mut().find(|p| p.0 == slx::MACHINE).unwrap().1;
+        *x = String::from_utf8(x.clone()).unwrap().replace("name=\"a\"", "name=\"_\"").replace("name=\"b\"", "name=\"a\"").replace("name=\"_\"", "name=\"b\"").into_bytes();
+        std::fs::write(&f, zip::write(&v)).unwrap();
+        run(&mut it, &f, "", "0 0 0 0 0 0", "-19*ones(size(o.yout'))");
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// Damaged trees give a chart or an error, and what can be read can be written.

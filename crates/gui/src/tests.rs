@@ -859,3 +859,81 @@ fn model_example_with_a_chart() {
     click_at(&mut h, c, 2);
     shot(&mut h, "heating-chart");
 }
+#[test]
+fn model_charts_with_parallel_states() {
+    let mut h = start();
+    console(&mut h, "new_system('par'); add_block('built-in/Chart','par/c','Chart',sprintf('option initialize\\noutput y = 0\\nparallel\\nstate P @ 40 30 200 150\\n state P1 @ 20 40 80 30\\n end\\n state P2 @ 20 100 80 30\\n end\\n history H @ 150 60\\n -> P1\\n P1 -> P2 [y > 5]\\n P1 -> P2 after(2, sec)\\nend\\nstate Q @ 300 30 160 150\\n en: y = f(1);\\n state R @ 20 60 100 40\\n end\\n -> R\\nend\\nmatlab r = f(x) @ 40 220 160 60\\n | function r = f(x)\\n | r = 2*x;\\n | end\\nend\\ntable r = g(x) @ 230 220 160 80\\n | x > 0 : T F\\n | actions : 1 2\\n | 1 : r = 1;\\n | 2 : r = 2;\\nend\\nstate S @ 420 220 100 60\\n subchart\\n state S1 @ 40 40 100 50\\n end\\n -> S1\\nend\\n')); open_system('par');");
+    let c = spot(&h, "c", None);
+    click_at(&mut h, c, 2);
+    let chart = |h: &H| { let r = root(h); r.blocks[&r.find("c").unwrap()].get("Chart").to_string() };
+    let state = |h: &H, n: &str| h.state().diagrams[0].chart_spot(n);
+    let open = |h: &H| rustlab_core::sim::chart::Chart::parse(&chart(h)).unwrap();
+    // The order of parallel states and of transitions.
+    let right = |h: &mut H, p: egui::Pos2| {
+        h.hover_at(p);
+        h.run_steps(30);
+        for on in [true, false] {
+            h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed: on, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(3);
+    };
+    let q = state(&h, "Q").left_bottom() + egui::vec2(30.0, -14.0);
+    right(&mut h, q);
+    shot(&mut h, "chart-parallel-menu");
+    click(&mut h, "Run earlier");
+    assert!(chart(&h).find("state Q") < chart(&h).find("state P"), "{}", chart(&h));
+    // The middle of a transition can be moved, and its order changed.
+    let m = h.state().diagrams[0].chart_middle(1);
+    drag(&mut h, m, m + egui::vec2(40.0, 5.0));
+    assert!(open(&h).trans.iter().filter(|t| t.pts.is_some()).count() == 1, "{}", chart(&h));
+    let first = |h: &H| { let c = open(h); c.trans.iter().find(|t| t.from.is_some()).unwrap().label.clone() };
+    assert_eq!(first(&h), "[y > 5]");
+    let k = open(&h).trans.iter().position(|t| t.label == "[y > 5]").unwrap();
+    let m = h.state().diagrams[0].chart_middle(k);
+    right(&mut h, m);
+    click(&mut h, "Try later");
+    assert_eq!(first(&h), "after(2, sec)", "{}", chart(&h));
+    // An arrow from the border of a state to a state inside it starts at the inside.
+    let (a, b) = (state(&h, "Q"), state(&h, "Q.R"));
+    drag(&mut h, a.right_center() + egui::vec2(-1.0, 20.0), b.center());
+    h.event(egui::Event::Text("[y < 0]".into()));
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    let c = open(&h);
+    assert!(c.trans.iter().enumerate().any(|(k, t)| t.label == "[y < 0]" && c.inner(k)), "{}", chart(&h));
+    // A function edited as text, and one more added.
+    let f = state(&h, "f").center();
+    click_at(&mut h, f, 2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Text("r = f(x)\nfunction r = f(x)\nr = 3*x;\nend".into()));
+    h.run_steps(2);
+    click(&mut h, "OK");
+    assert!(chart(&h).contains("| r = 3*x;"), "{}", chart(&h));
+    click(&mut h, "Add Other");
+    click(&mut h, "Add history junction");
+    assert_eq!(chart(&h).matches("history ").count(), 2, "{}", chart(&h));
+    let p = state(&h, "H1").center();
+    click_at(&mut h, p, 1);
+    h.key_press(Key::Delete);
+    h.run_steps(3);
+    assert_eq!(chart(&h).matches("history ").count(), 1, "{}", chart(&h));
+    // Inside the subchart.
+    let s = state(&h, "S").center();
+    click_at(&mut h, s, 2);
+    shot(&mut h, "chart-subchart");
+    let at = h.get_by_label("Chart").rect().center() + egui::vec2(0.0, 120.0);
+    click_at(&mut h, at, 2);
+    assert!(open(&h).states.iter().any(|x| x.name == "State1" && x.parent.is_some()), "{}", chart(&h));
+    click(&mut h, "Go Up");
+    // Run it: both sides are active.
+    console(&mut h, "set_param('par','StopTime','1');");
+    h.get_all_by_label("Run").last().unwrap().click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    let mut on = h.state().engine.control.values.lock().unwrap().1["par/c"].clone();
+    on.sort();
+    assert_eq!(on, ["P", "P.P1", "Q", "Q.R", "S", "S.S1"]);
+    shot(&mut h, "chart-parallel");
+}

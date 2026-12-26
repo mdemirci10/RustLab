@@ -115,6 +115,8 @@ add_transition('m/c', '', 'A'); add_chart_data('m/c', 'c', 'Constant', 3); add_c
 t = get_param('m/c', 'Chart'); assert(contains(t, 'parallel') && contains(t, 'constant c = 3') && contains(t, 'event e local') && contains(t, 'history J') && contains(t, '| r = x;'), '%s', t);
 bad(@() add_transition('m/c', 'A', 'nobody'), 'nobody'); bad(@() add_state('m/c', 'A'), 'already'); close_system('m', 0);
 
+sfnew('-C', 'fresh'); add_state('fresh/Chart', 'A'); assert(startsWith(get_param('fresh/Chart', 'Chart'), 'option C')); close_system('fresh', 0); bad(@() sfnew('-Perl'), '-Perl');
+
 rmdir(d, 's');
 
 function s = order(chart, u)

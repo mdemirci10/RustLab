@@ -205,7 +205,7 @@ impl View {
             Kind::Table => (format!("y = {name}(u)"), "u > 0 : T F\nactions : 1 2\n1 : y = 1;\n2 : y = 0;\n".into()),
             _ => Default::default(),
         };
-        let size = if kind == Kind::State { [110.0, 60.0] } else { [150.0, 80.0] };
+        let size = if kind == Kind::State { [110.0, 60.0] } else if kind.round() { [14.0, 14.0] } else { [150.0, 80.0] };
         self.chart.states.push(State { name, parent: up, kind, head, code, pos: Some([at.x as f64 - o[0], at.y as f64 - o[1], size[0], size[1]].map(f64::round)), ..Default::default() });
         let i = self.chart.states.len() - 1;
         self.chart.complete(i);

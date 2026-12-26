@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 /// Our own part, for charts; other programs skip it.
 const CHARTS: &str = "rustlab/charts.xml";
+/// Names of the ports of a chart in their order, while a file is being read.
+pub const PORTS: &str = "Ports_";
 /// The part that holds charts and functions.
 pub const MACHINE: &str = "simulink/stateflow.xml";
 const REL: &str = "http://schemas.mathworks.com/simulink/2010/relationships/";
@@ -62,9 +64,7 @@ pub fn read(bytes: &[u8]) -> R<(Model, Notes)> {
         }
     }
     let (mut o, notes) = store::model(m, &config.iter().collect::<Vec<_>>(), &fetch)?;
-    if let Some(s) = stateflow(&parts, &info) {
-        charts(&mut o, &s);
-    }
+    charts(&mut o, &stateflow(&parts, &info).unwrap_or(Elem::new("Stateflow")));
     if let Some(Ok(c)) = parts.tree(CHARTS) {
         for c in c.all("Chart") {
             each(&mut o.root, &mut |b, _| {
@@ -179,6 +179,7 @@ pub fn charts(m: &mut Model, s: &Elem) {
         if !matches!(b.kind.as_str(), "MATLABFunction" | "Chart") {
             return;
         }
+        let ports = b.params.iter().position(|p| p.0 == PORTS).map(|i| b.params.remove(i).1).unwrap_or_default();
         let Some(c) = find(path) else { return };
         let mut data = vec![];
         c.walk(&mut |e| {
@@ -191,7 +192,9 @@ pub fn charts(m: &mut Model, s: &Elem) {
             (b.kind, b.params, b.given) = ("MATLABFunction".into(), vec![], None);
         }
         if b.kind == "Chart" {
-            b.set("Chart", &chart::import(c).to_text());
+            let mut c2 = chart::import(c);
+            c2.sort_ports(&ports.split(',').collect::<Vec<_>>());
+            b.set("Chart", &c2.to_text());
             if let Some(t) = c.get("sampleTime").filter(|t| !t.trim().is_empty() && c.get("updateMethod").is_some_and(|u| u.contains("DISCRETE"))) {
                 b.set("SampleTime", t);
             }
@@ -233,7 +236,11 @@ pub fn machine(m: &Model, old: Option<Elem>, blocks: &[(String, String, Block)])
             let period = Some(b.get("SampleTime").trim()).filter(|t| !["", "-1", "0"].contains(t));
             let was = e.as_ref().filter(|e| e.get("updateMethod").is_some_and(|u| u.contains("DISCRETE"))).and_then(|e| e.get("sampleTime")).map(str::trim).filter(|t| !t.is_empty());
             // A chart that came with the file goes back as it was unless it changed.
-            let (e, j) = match e.as_ref().filter(|e| was == period && chart::Chart::parse(&chart::import(e).to_text()).is_ok_and(|o| o == c)) {
+            let (e, j) = match e.as_ref().filter(|e| was == period && chart::Chart::parse(&chart::import(e).to_text()).is_ok_and(|mut o| {
+                let names: Vec<&str> = c.data.iter().filter(|d| d.owner.is_none()).map(|d| d.name.as_str()).collect();
+                o.sort_ports(&names);
+                o == c
+            })) {
                 Some(e) => (e.clone(), vec![]),
                 None => chart::export(&c, e.as_ref().filter(|e| !e.get("type").is_some_and(|t| t.starts_with("EML"))), &path, ids.next().unwrap(), period),
             };
@@ -317,7 +324,7 @@ fn header_name(s: &str) -> String {
     l.split('(').next().unwrap_or("").trim().into()
 }
 /// Blocks Simulink expects inside a function or chart block.
-pub fn inside(b: &Block, k: usize) -> System {
+pub fn inside(b: &Block, k: usize, sid: &str) -> System {
     let mut s = System::default();
     let (ins, outs) = if b.kind == "Chart" { chart::names(b.get("Chart")) } else { header(b.get("Script")) };
     let params: Vec<&str> = b.get("ParameterNames").split([',', ' ']).collect();
@@ -366,6 +373,10 @@ pub fn inside(b: &Block, k: usize) -> System {
         }
         s.lines.extend(i.iter().enumerate().map(|(k, id)| Line { from: (*id, 0), to: (f, k) }));
         s.lines.extend(o[..data].iter().enumerate().map(|(k, id)| Line { from: (f, k + 1), to: (*id, 0) }));
+    }
+    // Numbers inside start with the number of the block.
+    for (k, b) in s.blocks.values_mut().enumerate() {
+        b.sid = Some(format!("{sid}::{}", k + 1));
     }
     s
 }
@@ -420,8 +431,7 @@ pub fn write(m: &Model) -> Vec<u8> {
                 Some(i) => Some(b.kids.remove(i)),
                 None => blocks.iter().find(|c| c.0 == sid).map(|c| {
                     *charts += 1;
-                    let mut x = w.system(&inside(&c.2, *charts), "", "");
-                    // Numbers inside a function start with the number of its block.
+                    let mut x = w.system(&inside(&c.2, *charts, &sid), "", "");
                     x.kids.iter_mut().filter(|k| k.name == "Block").for_each(|k| k.attrs.retain(|a| a.0 != "Name" || !a.1.is_empty()));
                     x
                 }),

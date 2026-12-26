@@ -72,8 +72,8 @@ impl Reading<'_> {
             }
         }
         n.name = name;
-        if let Some(x) = nested.filter(|_| func.is_none()) {
-            n.sub = Some(self.system(&x, depth + 1)?);
+        if let Some(x) = nested.as_ref().filter(|_| func.is_none()) {
+            n.sub = Some(self.system(x, depth + 1)?);
         }
         if let [l, t, r, d] = numbers(get("Position").unwrap_or(""))[..] {
             // A picture needs some size.
@@ -139,6 +139,12 @@ impl Reading<'_> {
         }
         n.mask = mask.filter(|_| n.kind != "Chart" || get("MaskType") != Some("Stateflow")).map(Box::new);
         n.extra = b.kids.iter().filter(|k| !["P", "InstanceData", "System", "Mask", "PortProperties", "PortCounts"].contains(&k.name.as_str())).cloned().collect();
+        if let (Some("Chart"), Some(x)) = (func, &nested) {
+            // The blocks inside tell which port belongs to which name.
+            let mut v: Vec<(f64, &str)> = x.all("Block").filter(|b| matches!(b.get("BlockType"), Some("Inport" | "Outport"))).map(|b| (b.get("Port").and_then(|p| p.trim().parse().ok()).unwrap_or(1.0), b.get("Name").unwrap_or(""))).collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            n.set(slx::PORTS, &v.iter().map(|v| v.1).collect::<Vec<_>>().join(","));
+        }
         // Older files put a function's or chart's text in a part of its own; `slx` and `mdl` fill it in.
         Ok(n)
     }
@@ -453,9 +459,7 @@ impl Writing {
             e.kids.push(self.system(s, &b.name, path));
         } else if func && !self.slx {
             let n = self.charts.len();
-            // Numbers inside belong to the block alone.
-            let mut w = Writing::new(false);
-            e.kids.push(w.system(&slx::inside(b, n), &b.name, path));
+            e.kids.push(self.system(&slx::inside(b, n, sid), &b.name, path));
         }
         e
     }

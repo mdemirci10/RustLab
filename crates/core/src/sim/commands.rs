@@ -1218,6 +1218,25 @@ pub fn register(t: &mut Table) {
         Ok(r.into_iter().map(|v| if v.is_empty() { Value::empty() } else { Tensor::col(v).into() }).collect())
     });
     def!(t, "chart_", 1, 99, |it, a, n| super::chart_run::builtin(it, a, n));
+    // A new model with one empty chart: sfnew, sfnew('-MATLAB', 'name'), sfnew('-C', 'name').
+    def!(t, "sfnew", 0, 2, |it, a, n| {
+        let (mut name, mut text) = (String::new(), "");
+        for v in a {
+            match v.str()?.as_str() {
+                "-MATLAB" => text = "",
+                "-C" => text = "option C\n",
+                o if o.starts_with('-') => return err(format!("Unknown option '{o}'. Use -MATLAB or -C.")),
+                n => name = n.into(),
+            }
+        }
+        if name.is_empty() {
+            name = (0..).map(|k| if k == 0 { "untitled".to_string() } else { format!("untitled{k}") }).find(|n| !it.sim.models.contains_key(n)).unwrap();
+        }
+        it.call("new_system", vec![name.as_str().into()], 0)?;
+        it.call("add_block", vec!["built-in/Chart".into(), format!("{name}/Chart").as_str().into(), "Chart".into(), text.into()], 0)?;
+        it.call("open_system", vec![name.as_str().into()], 0)?;
+        Ok(vec![])
+    });
     def!(t, "add_state", 2, 99, |it, a, n| {
         let mut st = chart::State { name: a[1].str()?, ..Default::default() };
         let mut set = |st: &mut chart::State, k: &str, v: &Value| -> R<()> {

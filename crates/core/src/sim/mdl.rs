@@ -13,6 +13,8 @@ pub fn read(text: &str) -> R<(Model, Notes)> {
         slx::charts(&mut o, &s);
         // Kept for saving, as if it came from the other format.
         o.parts = std::sync::Arc::new(vec![(slx::MACHINE.into(), tree::to_xml(&s).into_bytes())]);
+    } else {
+        slx::charts(&mut o, &Elem::new("Stateflow"));
     }
     Ok((o, notes))
 }

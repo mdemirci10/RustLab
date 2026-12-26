@@ -689,6 +689,15 @@ impl Chart {
         self.data.extend(new);
         Ok(())
     }
+    /// Put inputs, outputs and output events in the order of `names`.
+    pub fn sort_ports(&mut self, names: &[&str]) {
+        for scope in [Scope::Input, Scope::Output, Scope::EventOut] {
+            let at: Vec<usize> = (0..self.data.len()).filter(|i| self.data[*i].owner.is_none() && self.data[*i].scope == scope).collect();
+            let mut v: Vec<Data> = at.iter().map(|i| self.data[*i].clone()).collect();
+            v.sort_by_key(|d| names.iter().position(|n| *n == d.name).unwrap_or(names.len()));
+            at.into_iter().zip(v).for_each(|(i, d)| self.data[i] = d);
+        }
+    }
     /// The subchart whose sheet shows what lies in `up`.
     pub fn sheet(&self, up: Option<usize>) -> Option<usize> {
         let i = up?;
