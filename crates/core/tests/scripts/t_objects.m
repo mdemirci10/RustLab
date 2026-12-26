@@ -6,7 +6,8 @@ f = fopen(F('Savedcolor.m'), 'w'); fprintf(f, 'classdef Savedcolor\nenumeration\
 f = fopen(F('Savedother.m'), 'w'); fprintf(f, 'classdef Savedother\nproperties\nv = 0\nend\nmethods\nfunction s = saveobj(o), s = struct(''packed'', o.v * 10); end\nend\nmethods (Static)\nfunction o = loadobj(s), o = Savedother; if isstruct(s), o.v = s.packed / 10; end, end\nend\nend\n'); fclose(f);
 addpath(d);
 % --- values of every kind, in every format
-v = struct(); v.s = "metin şğ 😀"; v.sa = ["a" "bcdefg"; "" missing]; v.se = strings(0, 3); v.dt = datetime(2024, 2, 29, 12, 30, [15.25; 16]); v.dz = datetime(2024, 7, 1, 'TimeZone', 'Europe/Istanbul', 'Format', 'yyyy-MM-dd HH:mm z');
+zone = 'Europe/Istanbul'; if ~exist(['/usr/share/zoneinfo/' zone], 'file'), zone = '+03:00'; end % Windows has no names of zones
+v = struct(); v.s = "metin şğ 😀"; v.sa = ["a" "bcdefg"; "" missing]; v.se = strings(0, 3); v.dt = datetime(2024, 2, 29, 12, 30, [15.25; 16]); v.dz = datetime(2024, 7, 1, 'TimeZone', zone, 'Format', 'yyyy-MM-dd HH:mm z');
 v.du = hours([1 2.5]); v.cd = calmonths(3) + caldays(2); v.ct = categorical({'b', 'a', '', 'b'}); v.co = categorical([1 3 2], 1:3, {'low', 'mid', 'high'}, 'Ordinal', true);
 T = table([1; 2], ["x"; "y"], {3; 'z'}, datetime(2020, 1, [1; 2]), 'VariableNames', {'num', 'str', 'any', 'when'}, 'RowNames', {'r1', 'r2'}); T.Properties.Description = 'about'; T.Properties.VariableUnits = {'m', '', '', ''}; v.tb = T;
 v.tt = timetable(seconds([1; 2; 3]), [4; 5; 6], 'VariableNames', {'v'}); v.p = Savedpoint(7); v.pa = [Savedpoint(1), Savedpoint(2); Savedpoint(3), Savedpoint(4)]; v.e = Savedcolor.Green; v.ea = [Savedcolor.Blue, Savedcolor.Red, Savedcolor.Blue]; v.o = Savedother; v.o.v = 4;
@@ -16,7 +17,7 @@ for f = {'-v7.3', '-v7'}
     assert(isequal(sort(fieldnames(w)), sort(fieldnames(v))))
     for k = setdiff(fieldnames(v), {'sa', 'ct', 'tf'})', a = v.(k{1}); b = w.(k{1}); assert(strcmp(class(a), class(b)) && isequal(size(a), size(b)) && isequal(a, b), [f{1} ' ' k{1}]), end
     assert(isequaln(w.sa, v.sa) && isequal(ismissing(w.sa), [0 0; 0 1]) && isequal(categories(w.ct), {'a'; 'b'}) && isequal(isundefined(w.ct), logical([0 0 1 0])) && isordinal(w.co) && w.co(1) < w.co(2))
-    assert(strcmp(char(w.dz), char(v.dz)) && strcmp(w.dz.TimeZone, 'Europe/Istanbul') && isequal(w.tb.Properties.RowNames, {'r1'; 'r2'}) && strcmp(w.tb.Properties.Description, 'about') && isequal(w.tb.Properties.VariableUnits, {'m', '', '', ''}))
+    assert(strcmp(char(w.dz), char(v.dz)) && strcmp(w.dz.TimeZone, zone) && isequal(w.tb.Properties.RowNames, {'r1'; 'r2'}) && strcmp(w.tb.Properties.Description, 'about') && isequal(w.tb.Properties.VariableUnits, {'m', '', '', ''}))
     assert(isequal(w.tt.v, [4; 5; 6]) && isequal(w.tt.Properties.RowTimes, seconds([1; 2; 3])) && w.p.twice == 14 && isequal([w.pa.x], [1 3 2 4]) && w.ea(3) == Savedcolor.Blue && w.o.v == 4 && dcgain(w.tf) == 0.5)
 end
 % --- handles stay one object, even in a ring

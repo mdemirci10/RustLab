@@ -148,7 +148,7 @@ fn compile(folder: &Path, files: &[String], to: &Path, kind: Kind) -> R<()> {
     if ms {
         c.args(["/nologo", "/O2"]).args(match kind { Kind::Library => &["/LD"][..], Kind::Program => &["/DRL_PROGRAM"], Kind::Server => &[] }).args(files).arg(format!("/Fe{}", to.display()));
     } else {
-        c.args(["-std=c99", "-O2", "-ffp-contract=off", "-w"]).args(match kind { Kind::Library => &["-shared", "-fPIC"][..], Kind::Program => &["-DRL_PROGRAM"], Kind::Server => &[] }).args(files).arg("-o").arg(to).arg("-lm");
+        c.args(["-std=c99", "-O2", "-ffp-contract=off", "-w"]).args(match kind { Kind::Library => &["-shared", "-fPIC"][..], Kind::Program => &["-DRL_PROGRAM"], Kind::Server => &[] }).args(files).arg("-o").arg(to).arg("-lm").args(super::SOCKETS);
     }
     crate::builtins::mex::quiet(&mut c);
     let o = c.output().map_err(|e| MError::new("RTW:makertw:compile", format!("Unable to run '{cc}': {e}")))?;

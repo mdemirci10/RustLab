@@ -45,6 +45,8 @@ fn write(folder: &Path, files: &[(String, String)]) -> R<()> {
         std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(to, s)).map_err(io)
     })
 }
+/// What programs of external mode need besides on Windows; visual C++ reads it from the source.
+const SOCKETS: &[&str] = if cfg!(windows) { &["-lws2_32"] } else { &[] };
 /// Compile C files into a program.
 fn compile(folder: &Path, files: &[String], to: &str) -> R<PathBuf> {
     let (cc, ms) = crate::builtins::mex::c_compiler()?;
@@ -55,7 +57,7 @@ fn compile(folder: &Path, files: &[String], to: &str) -> R<PathBuf> {
         c.args(["/nologo", "/O2"]).args(files).arg(format!("/Fe{}", out.display()));
     } else {
         // Joined multiplications and additions would round differently from the simulation.
-        c.args(["-std=c99", "-O2", "-ffp-contract=off"]).args(files).arg("-o").arg(&out).arg("-lm");
+        c.args(["-std=c99", "-O2", "-ffp-contract=off"]).args(files).arg("-o").arg(&out).arg("-lm").args(SOCKETS);
     }
     crate::builtins::mex::quiet(&mut c);
     let o = c.output().map_err(|e| MError::new("RTW:makertw:compile", format!("Unable to run '{cc}': {e}")))?;
@@ -221,8 +223,11 @@ pub(super) fn sources(p: &Program, name: &str, m: &Model, input: Option<&Input>,
     list.extend(parts);
     let src = list.join(" ");
     let objects = src.replace(".c", ".o");
-    files.push(("Makefile".into(), format!("# Builds the program {name}. -ffp-contract=off keeps the numbers equal to those of the simulation.\nCC ?= cc\nCFLAGS ?= -O2\nCFLAGS += -std=c99 -Wall -Wextra -ffp-contract=off\n\n{name}: {objects}\n\t$(CC) $(CFLAGS) -o $@ {objects} -lm\n\n{objects}: {name}.h rtwtypes.h\n\nclean:\n\trm -f {name} {objects}\n\n.PHONY: clean\n")));
-    files.push(("CMakeLists.txt".into(), format!("cmake_minimum_required(VERSION 3.10)\nproject({name} C)\nset(CMAKE_C_STANDARD 99)\nadd_executable({name} {src})\nif(NOT MSVC)\n  target_compile_options({name} PRIVATE -ffp-contract=off)\n  target_link_libraries({name} m)\nendif()\n")));
+    let (make, cmake) = if external { ("ifeq ($(OS),Windows_NT)\nLDLIBS += -lws2_32\nendif\n", "if(WIN32)\n  target_link_libraries(NAME ws2_32)\nendif()\n") } else { ("", "") };
+    let cmake = cmake.replace("NAME", name);
+    let libs = if external { " $(LDLIBS)" } else { "" };
+    files.push(("Makefile".into(), format!("# Builds the program {name}. -ffp-contract=off keeps the numbers equal to those of the simulation.\nCC ?= cc\nCFLAGS ?= -O2\nCFLAGS += -std=c99 -Wall -Wextra -ffp-contract=off\n{make}\n{name}: {objects}\n\t$(CC) $(CFLAGS) -o $@ {objects} -lm{libs}\n\n{objects}: {name}.h rtwtypes.h\n\nclean:\n\trm -f {name} {objects}\n\n.PHONY: clean\n")));
+    files.push(("CMakeLists.txt".into(), format!("cmake_minimum_required(VERSION 3.10)\nproject({name} C)\nset(CMAKE_C_STANDARD 99)\nadd_executable({name} {src})\nif(NOT MSVC)\n  target_compile_options({name} PRIVATE -ffp-contract=off)\n  target_link_libraries({name} m)\nendif()\n{cmake}")));
     Ok((files, list))
 }
 fn finished(it: &mut Interp, m: &Model, folder: PathBuf, files: Vec<String>, program: R<Option<PathBuf>>) -> R<Built> {

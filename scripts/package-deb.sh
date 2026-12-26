@@ -56,7 +56,7 @@ Architecture: amd64
 Maintainer: Murat Demirci <mdemirci10@users.noreply.github.com>
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: $linked, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1, libgl1-mesa-dri
-Recommends: libvulkan1, mesa-vulkan-drivers, xdg-desktop-portal, zenity
+Recommends: tzdata, libvulkan1, mesa-vulkan-drivers, xdg-desktop-portal, zenity
 Suggests: build-essential
 Section: math
 Priority: optional

@@ -233,6 +233,7 @@ Its limits:
 - **MEX**: files compiled for MATLAB cannot be loaded, so the C or C++ source is needed. Fortran and
   MATLAB's BLAS and LAPACK libraries are missing, and `mex.hpp` has no asynchronous calls.
 - **Files**: old Excel files (`.xls`), and objects in MAT-files whose class RustLab does not know
+- **Time zones** by name, such as `Europe/Istanbul`, on Windows; offsets such as `+03:00` work
 - The limits of block diagrams listed above
 
 Objects in MAT-files, Excel files, `.mlapp` and `.slx` files follow public descriptions of the

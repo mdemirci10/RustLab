@@ -580,8 +580,7 @@ pub fn register(t: &mut Table) {
     });
     def!(t, "system" | "unix", 1, 1, |it, a, n| {
         let c = a[0].str()?;
-        let o = if cfg!(windows) { std::process::Command::new("cmd").args(["/C", &c]).output() } else { std::process::Command::new("sh").args(["-c", &c]).output() };
-        let o = o.map_err(|e| MError::new("", e.to_string()))?;
+        let o = shell(&c).output().map_err(|e| MError::new("", e.to_string()))?;
         let s = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
         if n < 2 {
             it.out(&s);
@@ -609,6 +608,22 @@ thread_local! {
     static START: std::time::Instant = std::time::Instant::now();
     /// Local offset from UTC in seconds, asked from the system once.
     static OFFSET: f64 = system_offset().unwrap_or(0.0);
+}
+/// The command shell of the system with a command for it.
+#[cfg(windows)]
+fn shell(c: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    // cmd has rules of its own for quotes: with /S it takes off the outer two and keeps the rest.
+    let mut p = std::process::Command::new("cmd");
+    p.raw_arg(format!("/S /C \"{c}\""));
+    crate::builtins::mex::quiet(&mut p);
+    p
+}
+#[cfg(not(windows))]
+fn shell(c: &str) -> std::process::Command {
+    let mut p = std::process::Command::new("sh");
+    p.args(["-c", c]);
+    p
 }
 #[cfg(windows)]
 fn system_offset() -> Option<f64> {

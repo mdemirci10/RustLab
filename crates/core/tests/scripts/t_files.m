@@ -32,3 +32,6 @@ delete('t.mat'); assert(~isfile('t.mat'))
 writelines(["a b"; "50% \n"], 'l.txt', 'LineEnding', '\n'); writelines('last', 'l.txt', 'WriteMode', 'append', 'LineEnding', "\n");
 assert(isequal(fileread('l.txt'), sprintf('a b\n50%% \\n\nlast\n')) && isequal(readlines('l.txt'), ["a b"; "50% \n"; "last"; ""]))
 cd(old); rmdir(d, 's'); assert(~isfolder(d))
+% --- a program and its argument in quotes
+if ispc, c = ['"' getenv('SystemRoot') '\System32\cmd.exe" /C "echo one  two"']; else, c = '"/bin/echo" "one  two"'; end
+[q, t] = system(c); assert(q == 0 && strcmp(strtrim(t), 'one  two'), '%s', t);
