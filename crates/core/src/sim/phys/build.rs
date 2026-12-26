@@ -258,6 +258,9 @@ fn network(s: &mut Sim, found: Vec<Found>) -> R<()> {
     if found.iter().any(|f| f.part.kind == "SolverConfiguration" && f.text["DoDC"] == "on") {
         s.warnings.push(format!("'{path}': starting from steady state is not supported; the initial values of the blocks are used."));
     }
+    if found.iter().any(|f| f.part.kind == "SolverConfiguration" && f.text["UseLocalSolver"] == "on") {
+        s.warnings.push(format!("'{path}': local solvers are not supported; the solver of the model is used."));
+    }
     s.stiff.push((path.clone(), solver.speed(0.0, &vec![0.0; ins.len()])));
     // States that follow from others cannot start where they like.
     let kept: BTreeSet<usize> = solver.kept.iter().copied().collect();
@@ -398,7 +401,7 @@ impl Live {
         self.solver.at(self.t, &self.x, &self.u)
     }
     fn stuck<T>(&self) -> R<T> {
-        bad("NoConvergence", format!("The equations of the physical network could not be solved at time {}. {} take part. Look for a switch or controlled source that contradicts what controls it, or connects ideal sources.", self.t, list(self.solver.stuck().into_iter().map(|i| self.names[i].clone()))))
+        bad("NoConvergence", format!("The equations of the physical network could not be solved at time {}. Blocks involved: {}. Look for a switch or controlled source that contradicts what controls it, or connects ideal sources.", self.t, list(self.solver.stuck().into_iter().map(|i| self.names[i].clone()))))
     }
 }
 /// Holds the states of a network.

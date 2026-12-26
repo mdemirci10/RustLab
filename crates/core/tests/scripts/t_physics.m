@@ -268,6 +268,12 @@ m = r.log.M;
 k = numel(r.t);
 assert(abs(m.Converter.i.series.values(k) * 0.1 - 1e-3 * m.Bearing.w.series.values(k) - 1e-3 * (m.Rotor.w.series.values(k) - m.Rotor.w.series.values(k - 1)) / (r.t(k) - r.t(k - 1))) < 1e-4);
 
+%% the example: the motor carries half of the brake torque through the gear, and its friction
+o = sim(fullfile(fileparts(mfilename('fullpath')), '..', '..', '..', '..', 'examples', 'motor_speed.mdl'), 'StopTime', '6');
+i = o.simlog.Motor.Converter.i.series.values(end);
+w = o.simlog.Load.w.series.values(end);
+near([w i], [60, (0.25 + 1e-4 * 120) / 0.1], 1e-3);
+
 %% subsystems with Connection Ports, masks, files, and grouping
 new_system('deep');
 add_block('built-in/SubSystem', 'deep/RC');
@@ -329,6 +335,8 @@ fails('SolverConfiguration', @() net('e', [V('V', '1'); Rr; G], {'V+R+'; 'V-R-G'
 fails('NoReference', @() net('e', [V('V', '1'); Rr; S], {'V+R+'; 'V-R-S'}, {}, 1));
 fails('NoSolution', @() net('e', [V('V', '1'); V('W', '2'); Rr; G; S], {'V+W+R+'; 'V-W-R-GS'}, {}, 1));
 fails('NoSolution', @() net('e', [{[SRC 'DC Current Source'], 'V', {}}; {[SRC 'DC Current Source'], 'W', {}}; G; S], {'V+W-'; 'V-W+GS'}, {}, 1));
+% A switch opened by its own voltage has no state that fits.
+fails('NoConvergence', @() net('e', [V('V', '2'); {[E 'Resistor'], 'R1', {}; [E 'Switch'], 'K', {}; 'Voltage Sensor', 'M', {}}; G; S], {'V+R1+'; 'R1-K:L2 M:L1'; 'M:R1 K:L1'; 'K:R1 V-GS M:R2'}, {}, 1));
 fails('NoSolution', @() net('e', [V('V', '1'); G; S], {'V+V-GS'}, {}, 1));
 fails('Block', @() net('e', [V('V', '1'); {[E 'Capacitor'], 'R', {'C', '-1'}}; G; S], {'V+R+'; 'V-R-GS'}, {}, 1));
 fails('', @() net('e', [V('V', '1'); {[E 'Resistor'], 'R', {'R_unit', 'kg'}}; G; S], {'V+R+'; 'V-R-GS'}, {}, 1));
