@@ -5,7 +5,8 @@
 //! store A                      the Data Store Memory block called A
 //! output m childof S           name of the active state inside S, as an enumeration; leafof: of the innermost; . is the chart
 //! event E rising               also falling, either, call, local, output, output either
-//! option C                     C as action language; also: initialize, continuous, ports
+//! option C                     C as action language; also: initialize, continuous, ports,
+//!                              table (a state transition table), truth (one truth table that runs at every step)
 //! parallel                     the states inside are all active, in the order given
 //! state On @ 40 40 200 120 #7  position and number in the file are optional
 //!   local k = 0                data of the state
@@ -15,6 +16,7 @@
 //!   history H                  the state that was active last is entered again
 //!   -> Slow                    default transition
 //!   On -> Slow [u > 1]         inside its own source: an inner transition
+//!   break                      the simulation is held when the state is entered; `A -> B !`: when that way is taken
 //! end
 //! state S                      also box: with the line `atomic` its inside is a chart of its own,
 //!   atomic                     found as the block S inside the chart's block; `map` tells what the
@@ -34,6 +36,7 @@ use crate::value::*;
 
 pub use super::chart_file::{export, import};
 pub use super::chart_run::Machine;
+pub use super::chart_table::{form, Form, Rules, Step};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scope {
@@ -172,6 +175,8 @@ pub struct State {
     pub atom: bool,
     /// What the names of its inputs, outputs and parameters stand for here; the same name if not told.
     pub map: Vec<(String, String)>,
+    /// Hold the simulation when it is entered.
+    pub stop: bool,
     pub pos: Option<[f64; 4]>,
     pub id: u32,
 }
@@ -182,6 +187,8 @@ pub struct Trans {
     /// The state (or chart) that holds it: of a default transition the one it leads into.
     pub parent: Option<usize>,
     pub label: String,
+    /// Hold the simulation when it is taken.
+    pub stop: bool,
     /// Start, middle and end of the curve, measured from the parent.
     pub pts: Option<[f64; 6]>,
     pub id: u32,
@@ -200,6 +207,7 @@ pub struct Chart {
     pub continuous: bool,
     /// Every input event has a port of its own, as files of version 0.2.0 have it.
     pub ports: bool,
+    pub form: Form,
 }
 
 /// Subsystems and charts inside the block of a chart follow its functions and atomic subcharts.
@@ -557,6 +565,9 @@ impl Chart {
                     ranks.push((later.len(), q[..e].parse::<usize>().unwrap_or(0)));
                     r = q[e..].trim();
                 }
+                if let Some(q) = r.strip_prefix('!') {
+                    (t.stop, r) = (true, q.trim());
+                }
                 t.label = r.into();
                 last = Last::Trans(later.len());
                 later.push((n + 1, a.trim().to_string(), b[..e].to_string(), up, t));
@@ -605,7 +616,9 @@ impl Chart {
                     "initialize" => o.initialize = true,
                     "continuous" => o.continuous = true,
                     "ports" => o.ports = true,
-                    _ => return Err(fail("an option is C, initialize, continuous or ports.")),
+                    "table" => o.form = Form::States,
+                    "truth" => o.form = Form::Truth,
+                    _ => return Err(fail("an option is C, initialize, continuous, ports, table or truth.")),
                 },
                 "parallel" if rest.is_empty() && plain && inside.is_none_or(|k| k == Kind::State) => match up {
                     Some(i) => o.states[i].parallel = true,
@@ -620,6 +633,7 @@ impl Chart {
                     }
                     m.push((a.into(), b.into()));
                 }
+                "break" if rest.is_empty() && plain && inside == Some(Kind::State) => o.states[up.unwrap()].stop = true,
                 "subchart" if rest.is_empty() && plain && up.is_some() => o.states[up.unwrap()].sub = true,
                 "state" | "junction" | "history" | "box" | "function" | "matlab" | "table" | "simulink" if !rest.is_empty() && (plain || word(placed(rest).0)) => {
                     let kind = Kind::new(first).unwrap();
@@ -690,11 +704,12 @@ impl Chart {
         for (n, d, s) in watch.into_iter().filter(|w| w.2 != ".") {
             o.data[d].active = Some(o.find(&s, None).ok_or_else(|| MError::new("Stateflow:parse", format!("Chart, line {n}: there is no state '{s}'.")))?);
         }
+        o.formed()?;
         Ok(o)
     }
     pub fn to_text(&self) -> String {
         let mut o = String::new();
-        for (on, w) in [(self.c, "C"), (self.initialize, "initialize"), (self.continuous, "continuous"), (self.ports, "ports")] {
+        for (on, w) in [(self.c, "C"), (self.initialize, "initialize"), (self.continuous, "continuous"), (self.ports, "ports"), (self.form != Form::Diagram, self.form.word())] {
             if on {
                 o += &format!("option {w}\n");
             }
@@ -823,7 +838,7 @@ impl Chart {
             if s.kind.round() {
                 continue;
             }
-            for (on, w) in [(s.parallel, "parallel"), (s.sub, "subchart"), (s.atom, "atomic")] {
+            for (on, w) in [(s.parallel, "parallel"), (s.sub, "subchart"), (s.atom, "atomic"), (s.stop, "break")] {
                 if on {
                     *o += &format!("{pad}  {w}\n");
                 }
@@ -866,7 +881,7 @@ impl Chart {
             let from = t.from.map_or(String::new(), |f| format!("{} ", self.path(f)));
             let p = t.pts.map_or(String::new(), |p| format!(" @ {}", p.map(short).join(" ")));
             let n = if ranks[k] > 0 { format!(" *{}", ranks[k]) } else { String::new() };
-            *o += format!("{pad}{from}-> {}{p}{}{n} {}", self.path(t.to), number(t.id), t.label.trim().replace('\n', &format!("\n{pad}  | "))).trim_end();
+            *o += format!("{pad}{from}-> {}{p}{}{n}{} {}", self.path(t.to), number(t.id), if t.stop { " !" } else { "" }, t.label.trim().replace('\n', &format!("\n{pad}  | "))).trim_end();
             o.push('\n');
         }
     }

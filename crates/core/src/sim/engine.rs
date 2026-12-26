@@ -1952,8 +1952,13 @@ impl Sim {
     /// Show progress to whoever watches, and wait while the simulation is paused.
     fn watch(&mut self, it: &mut Interp, t: f64, o: &Outcome, w: &mut Watch) -> R<()> {
         let c = it.sim.control.clone();
+        let halt = it.sim.halt.take();
         if !c.live.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if let Some(h) = halt {
+            *c.halted.lock().unwrap() = h;
+            c.pause.store(true, Ordering::Relaxed);
         }
         c.time.store(t.to_bits(), Ordering::Relaxed);
         let held = c.pause.load(Ordering::Relaxed);
@@ -1987,6 +1992,9 @@ impl Sim {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if held {
+            c.halted.lock().unwrap().clear();
         }
         Ok(())
     }

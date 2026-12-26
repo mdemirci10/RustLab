@@ -401,7 +401,9 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
         }
         let ty = Ty::of(&core.first[d])?;
         let ty = match &core.shapes[d].dims { Some(q) if ty.bus.is_none() => Ty { dims: q.clone(), ..ty }, _ => ty };
-        let at = if x.owner.is_none() { s.keep(&mut t, &x.name, &ty) } else { s.keep(&mut t, &format!("{}_{}", c.states[x.owner.unwrap()].name, x.name), &ty) };
+        // Two states may have data of the same name.
+        let own = x.owner.map_or(x.name.clone(), |o| format!("{}_{}", c.states[o].name, x.name));
+        let at = s.keep(&mut t, &own, &ty);
         if ty.bus.is_some() {
             return t.error(&format!("the structure '{}' in a chart is not supported in generated code.", x.name));
         }
@@ -409,9 +411,9 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
         if v.im.is_some() {
             return t.error(&format!("the chart data '{}' are complex.", x.name));
         }
-        let p = if x.scope.event() { Named { name: "0.0".into(), n: 1 } } else { t.g.typed(i, &x.name, &v.re, ty.class) };
+        let p = if x.scope.event() { Named { name: "0.0".into(), n: 1 } } else { t.g.typed(i, &own, &v.re, ty.class) };
         let set = looped(ty.numel(), "i", &format!("{} = {};\n", Named { name: at.clone(), n: ty.numel() }.at("i"), p.at("i")));
-        if x.scope == Scope::Temp && x.owner.is_none() {
+        if x.scope == Scope::Temp && !func {
             wakes += &set;
         }
         reset += &set;

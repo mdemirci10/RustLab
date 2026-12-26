@@ -2,7 +2,7 @@
 //! transitions, data and events, in XML (.slx) or as a flat list (.mdl).
 //!
 //! There was no Simulink to compare with: names and values follow what is known of such files.
-use super::chart::{label, word, Chart, Data, Kind, Scope, State, Tells, Trans};
+use super::chart::{label, Form, word, Chart, Data, Kind, Scope, State, Tells, Trans};
 use super::chart_code::{tokens, Tok, T};
 use super::store::numbers;
 use super::tree::Elem;
@@ -98,6 +98,10 @@ impl<'a> Reader<'a> {
                     s.atom = !s.kind.func() && k.first("simulink").is_some_and(|e| yes(e, "isComponent"));
                     if s.atom {
                         s.map = k.first("simulink").and_then(|e| e.get("mappingInfo")).map(maps).unwrap_or_default();
+                    }
+                    if s.kind == Kind::State && !s.atom && k.first("simulink").and_then(|e| e.get("blockName")).is_some_and(|n| !n.trim().is_empty()) {
+                        // Refused when it is entered; the file keeps what it has.
+                        s.entry = "error('Stateflow:simulinkState', 'States that hold a Simulink diagram are not supported.');".into();
                     }
                     s.name = self.free(up, s.name);
                     if let [x, y, w, h] = numbers(k.get("position").unwrap_or(""))[..] {
@@ -236,7 +240,7 @@ pub fn import(c: &Elem) -> Chart {
             _ => None,
         };
         let l = e.get("labelString").unwrap_or("").trim();
-        r.o.trans.push(Trans { from, to, parent, label: if l == "?" { String::new() } else { l.into() }, pts, id: number(e).parse().unwrap_or(0) });
+        r.o.trans.push(Trans { from, to, parent, label: if l == "?" { String::new() } else { l.into() }, pts, id: number(e).parse().unwrap_or(0), stop: false });
     }
     for (d, s) in std::mem::take(&mut r.active) {
         r.o.data[d].active = r.find(s);
@@ -256,6 +260,15 @@ pub fn import(c: &Elem) -> Chart {
         if let Some(p) = &mut o.trans[k].pts {
             p.iter_mut().enumerate().for_each(|(i, v)| *v -= z[i % 2]);
         }
+    }
+    o.form = match c.get("type").unwrap_or("") {
+        t if t.contains("TRUTH_TABLE") => Form::Truth,
+        t if t.contains("TRANSITION_TABLE") || c.get("tag") == Some(Form::States.block()) => Form::States,
+        _ => Form::Diagram,
+    };
+    if Chart::parse(&o.to_text()).is_err() {
+        // What does not fit into a table is shown as a chart.
+        o.form = Form::Diagram;
     }
     o
 }
@@ -354,7 +367,7 @@ fn list(v: &[f64]) -> String {
     format!("[{}]", v.iter().map(f).collect::<Vec<_>>().join(" "))
 }
 /// The name and actions of a state in one text.
-fn label_of(s: &State) -> String {
+pub(super) fn label_of(s: &State) -> String {
     if s.kind.func() {
         return s.head.clone();
     }
@@ -382,7 +395,7 @@ pub fn export(c: &Chart, old: Option<&Elem>, name: &str, id: usize, period: Opti
         w.layout();
         w
     });
-    let was = was.unwrap_or_default();
+    let (mut c, was) = (c.bare(), was.unwrap_or_default().bare());
     let mut known: BTreeMap<(&str, &str), &Elem> = BTreeMap::new();
     let mut top = 0u32;
     if let Some(o) = old {
@@ -422,6 +435,13 @@ pub fn export(c: &Chart, old: Option<&Elem>, name: &str, id: usize, period: Opti
     if old.is_none() || c.c != was.c {
         // C is the older language and needs no mark.
         if c.c { drop(&mut e, "actionLanguage") } else { put(&mut e, "actionLanguage", "2") }
+    }
+    match c.form {
+        Form::Truth => put(&mut e, "type", "TRUTH_TABLE_CHART"),
+        // To others it is a chart: how files mark such a table is not known.
+        Form::States if was.form != c.form => put(&mut e, "tag", c.form.block()),
+        Form::Diagram if was.form != c.form => ["type", "tag"].iter().for_each(|k| drop(&mut e, k)),
+        _ => {}
     }
     if c.initialize != was.initialize {
         put(&mut e, "executeAtInitialization", if c.initialize { "1" } else { "0" });
@@ -884,6 +904,16 @@ mod tests {
     const U: &str = "0 1 1 1 -1 0";
     /// By hand: 3n + 10n + 100 or 200, with n counting the times that On was entered.
     const Y: &str = "[0 113 113 113 213 213]";
+    #[test]
+    fn states_with_diagrams_are_refused() {
+        let x = r#"<chart id="1"><Children><state SSID="1"><P Name="labelString">A</P><P Name="type">OR_STATE</P><simulink><P Name="blockName">A</P><P Name="other">7</P></simulink></state></Children></chart>"#;
+        let e = tree::xml(x.as_bytes()).unwrap();
+        let c = import(&e);
+        assert!(c.states[0].entry.contains("not supported"));
+        // Written again, it is what it was.
+        let o = part_of(&export(&c, Some(&e), "c", 1, None).0, "1");
+        assert_eq!((o.get("labelString"), o.first("simulink").and_then(|s| s.get("other"))), (Some("A"), Some("7")));
+    }
     #[test]
     fn charts_of_slx_files() {
         let dir = std::env::temp_dir().join(format!("rustlab_charts_{}", std::process::id()));

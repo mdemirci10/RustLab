@@ -420,7 +420,13 @@ impl Run {
     /// Try a group of transitions. True when a state was left or the source is gone.
     fn take(&self, it: &mut Interp, ways: &[usize], at: usize) -> R<bool> {
         let c = self.core.clone();
-        let path = match self.flow(it, ways, at)? {
+        let path = self.flow(it, ways, at)?;
+        if let Path::State(p) | Path::Ends(p) = &path {
+            if let Some(t) = p.iter().map(|w| &c.c.trans[*w]).find(|t| t.stop) {
+                it.sim.halt = Some(format!("The transition {}-> {} was taken.", t.from.map_or(String::new(), |f| c.c.path(f) + " "), c.c.path(t.to)));
+            }
+        }
+        let path = match path {
             Path::None => return Ok(false),
             Path::Dead => return Ok(true),
             Path::Ends(p) => {
@@ -488,6 +494,9 @@ impl Run {
             for (k, _) in c.watches.iter().enumerate().filter(|w| !w.1.kind.edge() && w.1.from.contains(&i)) {
                 s.watch[k] = (0.0, self.t);
             }
+        }
+        if c.c.states[i].stop {
+            it.sim.halt = Some(format!("The state {} was entered.", c.c.path(i)));
         }
         if !self.act(it, &c.acts[i].entry, i, Guard::On(i))? {
             return Ok(false);

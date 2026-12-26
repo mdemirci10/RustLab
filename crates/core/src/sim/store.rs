@@ -38,7 +38,7 @@ impl Reading<'_> {
         };
         let func = match get("SFBlockType") {
             Some("MATLAB Function" | "Embedded MATLAB") => Some("MATLABFunction"),
-            Some("Chart") => Some("Chart"),
+            Some("Chart" | "State Transition Table" | "Truth Table") => Some("Chart"),
             // As older versions mark charts and functions; which one it is, the machine tells.
             _ if kind == "SubSystem" && get("MaskType") == Some("Stateflow") => Some("Chart"),
             _ => None,
@@ -422,7 +422,7 @@ impl Writing {
         let mine = |k: &str| own.iter().any(|p| p.name == k);
         let mut data = Elem::new("InstanceData");
         if func || self.slx && b.kind == "Chart" {
-            for (k, v) in [("ErrorFcn", "Stateflow.Translate.translate"), ("PermitHierarchicalResolution", "ExplicitOnly"), ("TreatAsAtomicUnit", "on"), ("RTWSystemCode", "Auto"), ("SFBlockType", if b.kind == "Chart" { "Chart" } else { "MATLAB Function" })] {
+            for (k, v) in [("ErrorFcn", "Stateflow.Translate.translate"), ("PermitHierarchicalResolution", "ExplicitOnly"), ("TreatAsAtomicUnit", "on"), ("RTWSystemCode", "Auto"), ("SFBlockType", if b.kind == "Chart" { super::chart::form(b.get("Chart")).block() } else { "MATLAB Function" })] {
                 e.put(k, v);
             }
             self.charts.push((sid.into(), path.into(), b.clone()));

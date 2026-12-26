@@ -1178,4 +1178,62 @@ fn model_charts_with_blocks_inside() {
     let mut on = h.state().engine.control.values.lock().unwrap().1["at/c"].clone();
     on.sort();
     assert_eq!(on, ["S", "S.Low"]);
+    // Held where a state is entered.
+    click(&mut h, "Diagram c");
+    console(&mut h, "add_transition('at/c','S','T','after(3,tick)'); set_param('at','StopTime','8','Solver','FixedStepDiscrete','FixedStep','1');");
+    let t = state(&h, "T").center();
+    right(&mut h, t);
+    click(&mut h, "Break on entry");
+    h.get_all_by_label("Run").last().unwrap().click();
+    wait(&mut h, "a hold", |a| a.engine.control.pause.load(Ordering::Relaxed));
+    let c = h.state().engine.control.clone();
+    assert_eq!((c.halted.lock().unwrap().as_str(), f64::from_bits(c.time.load(Ordering::Relaxed))), ("The state T was entered.", 2.0));
+    shot(&mut h, "chart-break");
+    h.get_by_label("Continue").click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+}
+#[test]
+fn model_charts_as_tables() {
+    let mut h = start();
+    console(&mut h, "new_system('tab'); add_block('simulink/User-Defined Functions/State Transition Table', 'tab/s'); add_block('simulink/User-Defined Functions/Truth Table', 'tab/t', 'Position', [300 60 390 120]); open_system('tab');");
+    shot(&mut h, "chart-table-blocks");
+    let c = spot(&h, "s", None);
+    click_at(&mut h, c, 2);
+    let text_of = |h: &H, n: &str| { let r = root(h); r.blocks[&r.find(n).unwrap()].get("Chart").to_string() };
+    let leave = |h: &mut H, cell: &str, t: &str, other: &str| {
+        h.get_by_label(cell).focus();
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.event(egui::Event::Text(t.into()));
+        h.run_steps(2);
+        h.get_by_label(other).focus();
+        h.run_steps(3);
+    };
+    leave(&mut h, "Condition 1 of Off", "u > 2", "Action 1 of Off");
+    leave(&mut h, "Action 1 of Off", "y = 3;", "Condition 1 of Off");
+    assert!(text_of(&h, "s").contains("Off -> On [u > 2]{y = 3;}"), "{}", text_of(&h, "s"));
+    // What cannot be read is not taken.
+    leave(&mut h, "Condition 1 of Off", "(u", "Action 1 of Off");
+    leave(&mut h, "State On", "Up\nentry: y = 5;", "Action 1 of Off");
+    assert!(text_of(&h, "s").contains("Off -> Up [u > 2]") && text_of(&h, "s").contains("entry: y = 5;"), "{}", text_of(&h, "s"));
+    click(&mut h, "Add State");
+    h.get_by_label("New way out of State1").click();
+    h.run_steps(3);
+    click(&mut h, "$PREV$");
+    assert!(text_of(&h, "s").contains("State1 -> Up"), "{}", text_of(&h, "s"));
+    shot(&mut h, "chart-state-table");
+    click(&mut h, "As chart");
+    assert!(h.query_by_label("Condition 1 of Off").is_none());
+    click(&mut h, "Diagram tab");
+    let c = spot(&h, "t", None);
+    click_at(&mut h, c, 2);
+    click(&mut h, "Add decision");
+    click(&mut h, "Answer 3 of condition 1");
+    click(&mut h, "Answer 3 of condition 1");
+    leave(&mut h, "Action 2", "y = 8;", "Condition 1");
+    let t = text_of(&h, "t");
+    assert!(t.contains("u > 0 : T - F") && t.contains("actions : 1 2 1") && t.contains("2 : y = 8;"), "{t}");
+    shot(&mut h, "chart-truth-table");
 }

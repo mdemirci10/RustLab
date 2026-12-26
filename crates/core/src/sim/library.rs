@@ -400,6 +400,8 @@ pub static PRESETS: &[Preset] = &[
     q(SUB, "Triggered Subsystem", "SubSystem", &[("#", "TriggerPort")]),
     q(SUB, "Enabled and Triggered Subsystem", "SubSystem", &[("#", "EnablePort TriggerPort")]),
     q(SUB, "Function-Call Subsystem", "SubSystem", &[("#", "TriggerPort call")]),
+    q(USR, "State Transition Table", "Chart", &[("Chart", super::chart_table::STATES)]),
+    q(USR, "Truth Table", "Chart", &[("Chart", super::chart_table::TRUTH)]),
     q(USR, "Simulink Function", "SubSystem", &[("#", "serve")]),
     q(SUB, "Resettable Subsystem", "SubSystem", &[("#", "ResetPort")]),
     q(SUB, "If Action Subsystem", "SubSystem", &[("#", "ActionPort")]),

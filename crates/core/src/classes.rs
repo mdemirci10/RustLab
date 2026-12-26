@@ -345,7 +345,31 @@ fn super_calls(b: &Block, out: &str, v: &mut Vec<Rc<str>>) {
 }
 
 /// Classes provided by the program itself: name and definition.
+/// The classes of things in a chart differ in their names only.
+macro_rules! sf {
+    ($n:literal) => {
+        (concat!("Stateflow.", $n), concat!("classdef ", $n, " < Stateflow.Object\nmethods\nfunction o = ", $n, "(varargin)\no@Stateflow.Object('", $n, "', varargin{:});\nend\nend\nend\n"))
+    };
+}
 const LIB: &[(&str, &str)] = &[
+    ("Stateflow.Object", include_str!("builtins/classes/SfObject.m")),
+    ("Simulink.Root", include_str!("builtins/classes/SfRoot.m")),
+    ("Simulink.BlockDiagram", include_str!("builtins/classes/SfModel.m")),
+    sf!("Chart"),
+    sf!("StateTransitionTableChart"),
+    sf!("TruthTableChart"),
+    sf!("State"),
+    sf!("AtomicSubchart"),
+    sf!("Box"),
+    sf!("AtomicBox"),
+    sf!("Junction"),
+    sf!("Function"),
+    sf!("EMFunction"),
+    sf!("TruthTable"),
+    sf!("SimulinkFunction"),
+    sf!("Transition"),
+    sf!("Data"),
+    sf!("Event"),
     ("onCleanup", include_str!("builtins/classes/onCleanup.m")),
     ("matlab.System", include_str!("builtins/classes/System.m")),
     ("Simulink.NumericType", include_str!("builtins/classes/NumericType.m")),
@@ -1265,6 +1289,11 @@ impl Interp {
         let text = |i: usize| args.get(i).ok_or_else(|| MError::new("MATLAB:minrhs", "Not enough input arguments.")).and_then(|v| v.str());
         Ok(Some(match n {
             "isvalid" if c.handle => vec![Value::logical(o.dims(), handles(o).iter().map(|h| h.valid.get()).collect())],
+            // Things in a chart go when they are deleted, not when a variable that names them does.
+            "delete" if c.methods.contains_key("erase_") => {
+                self.call("erase_", vec![args[0].clone()], 0)?;
+                vec![]
+            }
             "delete" if c.handle => {
                 self.delete_object(&args[0])?;
                 vec![]
@@ -1545,6 +1574,16 @@ impl Interp {
                     self.construct(&c, vec![v])?
                 }
             });
+        }
+        // Different things of a chart stand together as what they have in common; each still knows its class.
+        if o.cls.is_a("Stateflow.Object") && list.iter().any(|v| matches!(v, Value::Obj(x) if x.cls.name != o.cls.name)) {
+            for v in &mut list {
+                if let Value::Obj(x) = v {
+                    if let Some(c) = x.cls.ancestor("Stateflow.Object") {
+                        Rc::make_mut(x).cls = c;
+                    }
+                }
+            }
         }
         index::concat(dim, list)
     }

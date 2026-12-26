@@ -12,6 +12,8 @@ use std::sync::{Arc, OnceLock};
 
 #[path = "chart.rs"]
 mod chart;
+#[path = "chart_table.rs"]
+mod chart_table;
 #[path = "forms.rs"]
 mod forms;
 #[path = "generated.rs"]
@@ -636,6 +638,10 @@ impl Diagram {
                 });
             }
             ui.horizontal(|ui| {
+                let why = self.control.halted.lock().unwrap().clone();
+                if self.paused() && !why.is_empty() {
+                    ui.weak(why);
+                }
                 ui.weak(if self.paused() { "Paused" } else if self.running { "Running…" } else if busy { "Waiting for the command window…" } else { "Ready" });
                 if self.running {
                     ui.weak(format!("T = {}", blocks::number(f64::from_bits(self.control.time.load(Relaxed)))));

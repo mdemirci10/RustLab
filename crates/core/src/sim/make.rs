@@ -992,6 +992,7 @@ impl Builder<'_> {
                 rate = r;
                 Op::Kernel(f)
             }
+            "Chart" if a.it.sim.loose.iter().any(|l| l.block == path) => return a.fail("a transition of the chart has no destination."),
             "Chart" => Op::Kernel(Box::new(chart::Machine::new(a.it, a.vars, b.get("Chart"), path, &Around { sub: b.sub.as_ref(), like: &self.like, servers: &self.servers }).map_err(|e| from(path, e))?)),
             "BusCreator" => {
                 // Elements are named after the lines that lead here.

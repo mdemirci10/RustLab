@@ -9,6 +9,8 @@ mod chart_code;
 mod chart_file;
 mod chart_run;
 mod chart_type;
+mod chart_table;
+mod chart_object;
 mod chart_atom;
 pub mod codegen;
 pub mod commands;
@@ -772,6 +774,8 @@ pub struct Control {
     /// End the simulation at the next step.
     pub stop: std::sync::atomic::AtomicBool,
     pub running: std::sync::atomic::AtomicBool,
+    /// What held the simulation, if a chart did.
+    pub halted: std::sync::Mutex<String>,
     /// Steps to take although paused.
     pub steps: std::sync::atomic::AtomicU32,
     /// The present time, as bits of an f64.
@@ -808,6 +812,10 @@ pub struct Space {
     pub handles: Vec<String>,
     /// Functions that the model at work offers as blocks, and its time.
     servers: Vec<chart_atom::Shared>,
+    /// Transitions made by programs that have no destination yet.
+    loose: Vec<chart_object::Loose>,
+    /// Why a chart asks to hold the simulation.
+    halt: Option<String>,
     now: f64,
 }
 

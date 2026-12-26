@@ -1733,6 +1733,7 @@ const LIBS: &[&str] = &[
     include_str!("builtins/lib/stats.m"),
     include_str!("builtins/lib/optim.m"),
     include_str!("builtins/lib/simtypes.m"),
+    include_str!("builtins/lib/charts.m"),
     include_str!("builtins/lib/comm.m"),
     include_str!("builtins/lib/dialogs.m"),
 ];

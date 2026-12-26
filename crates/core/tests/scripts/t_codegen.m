@@ -82,6 +82,14 @@ c = sprintf(['input u\noutput y = 0\noutput n = 0\noutput a active Work.Fast\nlo
 mk('m', {s1; {'c', 'User-Defined Functions/Chart', 'Chart', c}}, {'s/1', 'c/1'}, {'c/1', 'c/2', 'c/3'}); set_param('m', 'StopTime', '8'); y = cg('m'); assert(numel(unique(y(:, 2))) > 5 && any(y(:, 4)) && ~all(y(:, 4)))
 c = sprintf('option C\ninput u\noutput y (2) = 0\nevent up rising\nevent go output\nstate A\n on up: y[0]++; go;\nend\nstate B\n en: y[1] += 1;\nend\n-> A\nA -> B after(2, up)\nB -> A up\n');
 mk('m', {s1; s2; {'c', 'User-Defined Functions/Chart', 'Chart', c}; {'t', 'Ports & Subsystems/Function-Call Subsystem'}}, {'s/1', 'c/1'; 'v/1', 'c/Trigger'; 'c/2', 't/Trigger'; 'c/1', 't/1'}, {'c/1', 't/1'}); set_param('m', 'StopTime', '20'); cg('m');
+% Atomic subcharts, state transition tables and truth tables; what charts have that C code has not is named.
+c = sprintf('input u\noutput y = 0\noutput z = 0\nlocal k = 100\nstate Off\n du: k = k + 1;\nend\nstate On\n atomic\n map v = 2*u\n map w = y\n map p = 3\n en: z = k;\nend\n-> Off\nOff -> On after(3, tick)\nOn -> Off after(5, tick)\n');
+mk('m', {s1; {'c', 'User-Defined Functions/Chart', 'Chart', c}}, {'s/1', 'c/1'}, {'c/1', 'c/2'}); set_param('m/c/On', 'Chart', sprintf('input v\noutput w\nlocal k = 0\nparameter p\nstate A\n du: k = k + 1; w = v + p*k;\nend\nstate B\n en: w = -k;\nend\n-> A\nA -> B [k == 2]\n')); y = cg('m'); assert(max(y(:, 3)) > 105 && any(y(:, 2) < 0));
+mk('m', {s1; {'c', 'User-Defined Functions/State Transition Table'}; {'t', 'User-Defined Functions/Truth Table'}}, {'s/1', 'c/1'; 's/1', 't/1'}, {'c/1', 't/1'}); y = cg('m'); assert(any(y(:, 2)) && ~all(y(:, 3)));
+for x = {'count(u > 0) > 2', 'count'; 'rising(u)', 'rising'}'
+  mk('m', {s1; {'c', 'User-Defined Functions/Chart', 'Chart', sprintf('input u\noutput y = 0\nstate A\n du: y = y + 1;\nend\nstate B\nend\n-> A\nA -> B [%s]\n', x{1})}}, {'s/1', 'c/1'}, {'c/1'}); bad(@() make('m'), 'not supported in generated code');
+end
+mk('m', {s1; {'f', 'User-Defined Functions/Simulink Function'}; {'c', 'User-Defined Functions/Function Caller'}}, {'s/1', 'c/1'}, {'c/1'}); bad(@() make('m'), 'm/c');
 
 % --- the examples ---
 for x = {'bouncing_ball.mdl', 'pid_control.mdl', 'heating.slx', 'crossing.mdl'; {'Height/1', 'Velocity/1'}, {'Plant/1', 'Actuator/1'}, {'Room/1', 'Controller/1'}, {'Crossing/1', 'Crossing/2'}}
