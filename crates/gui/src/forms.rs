@@ -17,10 +17,11 @@ pub struct MaskForm {
     mask: Mask,
 }
 /// The pages of the settings dialog, and the settings on each.
-const PAGES: [(&str, &[&str]); 4] = [
+const PAGES: [(&str, &[&str]); 5] = [
     ("Solver", &["StartTime", "StopTime", "Solver", "FixedStep", "MaxStep", "InitialStep", "RelTol", "AbsTol", "MaxOrder", "ExtrapolationOrder", "ZeroCrossControl"]),
     ("Data Import/Export", &["SimscapeLogType", "SimscapeLogName", "LoadExternalInput", "ExternalInput", "LoadInitialState", "InitialState", "SaveState", "SaveFormat", "SignalLogging", "SignalLoggingName"]),
     ("Diagnostics", &["AlgebraicLoopMsg", "UnconnectedInputMsg"]),
+    ("Code Generation", &["SystemTargetFile", "GenCodeOnly"]),
     ("Callbacks", &["PreLoadFcn", "PostLoadFcn", "InitFcn", "StartFcn", "StopFcn", "CloseFcn", "Description"]),
 ];
 
@@ -104,6 +105,9 @@ impl Diagram {
         }
         if let Some(v) = self.settings.take() {
             self.settings = self.settings_form(&ctx, v);
+        }
+        if let Some(m) = self.made.take() {
+            self.made = self.made_window(&ctx, m);
         }
         if self.ask {
             egui::Modal::new(egui::Id::unique(("model_unsaved", self.uid))).show(&ctx, |ui| {

@@ -51,6 +51,7 @@ pub enum Icon {
     Fit,
     Arrange,
     Subsystem,
+    Code,
 }
 
 const BLUE: Color32 = Color32::from_rgb(0x1f, 0x77, 0xc4);
@@ -200,6 +201,12 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, dark: bool) {
             d.cross(18.0, 18.0);
         }
         Icon::Run => d.play(4.5, 1.5, 21.0),
+        Icon::Code => {
+            d.sheet(4.0, 1.5, 16.0, 21.0);
+            d.path(&[(9.6, 10.0), (6.8, 13.5), (9.6, 17.0)], 1.5, BLUE);
+            d.path(&[(14.4, 10.0), (17.2, 13.5), (14.4, 17.0)], 1.5, BLUE);
+            d.path(&[(13.0, 9.0), (11.0, 18.0)], 1.3, ORANGE);
+        }
         Icon::RunSection => {
             d.sheet(2.0, 1.5, 14.0, 20.0);
             d.rect(2.6, 8.0, 12.8, 7.0, YELLOW.gamma_multiply(0.7));

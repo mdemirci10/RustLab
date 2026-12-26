@@ -279,7 +279,14 @@ impl App {
                 Event::Models { models, displays, show, stamp } => self.sync(models, displays, show, stamp),
                 Event::Done { incomplete, vars, names } => {
                     self.busy = false;
-                    self.simulating = None;
+                    // An error has taken the name away.
+                    let n = self.simulating.take();
+                    let dir = std::env::current_dir().unwrap_or_default();
+                    for d in self.diagrams.iter_mut() {
+                        if std::mem::take(&mut d.making) && Some(&d.known) == n.as_ref() {
+                            d.generated(&dir);
+                        }
+                    }
                     self.diagrams.iter_mut().for_each(|d| d.running = false);
                     self.prompt = None;
                     if !incomplete {
@@ -990,6 +997,16 @@ impl App {
                         self.stop();
                     }
                 }
+                Act::Generate if !self.busy => {
+                    let d = &mut self.diagrams[i];
+                    d.error.clear();
+                    d.making = true;
+                    self.busy = true;
+                    self.simulating = Some(d.known.clone());
+                    let s = format!("rtwbuild('{}');", d.known.replace('\'', "''"));
+                    self.engine.run(s);
+                }
+                Act::Generate => {}
                 Act::Command(s) if !self.busy => {
                     self.busy = true;
                     self.simulating = Some(self.diagrams[i].known.clone());

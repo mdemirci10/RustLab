@@ -14,6 +14,8 @@ use std::sync::{Arc, OnceLock};
 mod chart;
 #[path = "forms.rs"]
 mod forms;
+#[path = "generated.rs"]
+mod generated;
 use chart::View;
 use forms::{Form, MaskForm};
 
@@ -31,6 +33,8 @@ pub enum Act {
     Save(bool),
     /// Close the window, saving first if `true`.
     Close(bool),
+    /// Generate C code.
+    Generate,
     /// Run a command.
     Command(String),
 }
@@ -128,6 +132,10 @@ pub struct Diagram {
     form: Option<Form>,
     mask_form: Option<MaskForm>,
     settings: Option<Vec<String>>,
+    /// Generated code that is shown.
+    made: Option<generated::Made>,
+    /// Its code is being generated.
+    pub making: bool,
     page: usize,
     /// The chart being shown instead of the diagram.
     chart: Option<View>,
@@ -190,6 +198,8 @@ impl Diagram {
             form: None,
             mask_form: None,
             settings: None,
+            made: None,
+            making: false,
             page: 0,
             chart: None,
             noted: BTreeSet::new(),
@@ -822,6 +832,11 @@ impl Diagram {
         group(ui, "REVIEW RESULTS", |ui| {
             if big(ui, Icon::Scope, "Open|Scopes", !busy && !scopes.is_empty(), "Show the signals of every scope from the last run") {
                 self.acts.extend(scopes.into_iter().map(Act::Scope));
+            }
+        });
+        group(ui, "GENERATE CODE", |ui| {
+            if big(ui, Icon::Code, "Generate|C Code", !busy, "Generate C code from the model into the current folder, build it if there is a compiler, and show it") {
+                self.generate();
             }
         });
     }

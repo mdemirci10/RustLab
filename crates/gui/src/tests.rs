@@ -195,8 +195,12 @@ fn toolstrip() {
     shot(&mut h, "narrow");
 }
 
+/// Held by tests that change the folder of the process.
+static FOLDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn folder_history() {
+    let _turn = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = start();
     let first = h.state().cwd.clone();
     click(&mut h, "Go to the parent folder");
@@ -856,6 +860,36 @@ fn model_scopes_follow_the_run() {
     h.run_steps(2);
     idle(&mut h);
 }
+#[test]
+fn model_c_code() {
+    let _turn = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = start();
+    let back = h.state().cwd.clone();
+    let dir = std::env::temp_dir().join(format!("rl_code_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    console(&mut h, &format!("cd('{}')", dir.display()));
+    console(&mut h, LOOP);
+    // A solver with a variable step cannot be used on a device; the window says so.
+    h.get_all_by_label_contains("C Code").last().unwrap().click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.contains("fixed-step"), "{}", h.state().diagrams[0].error);
+    console(&mut h, "set_param('servo', 'Solver', 'ode4', 'FixedStep', '0.01', 'GenCodeOnly', 'on')");
+    h.get_all_by_label_contains("C Code").last().unwrap().click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    h.run_steps(3);
+    let shown = |h: &H| h.get_by_label("Generated code").value().unwrap_or_default();
+    assert!(shown(&h).contains("void servo_step(void)"), "{}", shown(&h));
+    shot(&mut h, "model-code");
+    click(&mut h, "servo.h");
+    h.run_steps(2);
+    assert!(shown(&h).contains("#ifndef"));
+    console(&mut h, &format!("cd('{}')", back.display()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn model_links_and_files() {
     let mut h = start();

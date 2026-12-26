@@ -88,6 +88,10 @@ fn main_file(p: &Program, m: &str, input: Option<&(Vec<f64>, Vec<f64>, usize)>) 
     o += &format!("for (;;) {{\nconst real_T t = {m}_M.t;\nif (t > stop + 1e-9 * {up}_STEP) {{\nbreak;\n}}\n{feed}{m}_step();\nprintf(\"%.17g\", t);\n{rows}putchar('\\n');\nif ({m}_M.error != NULL) {{\nfprintf(stderr, \"%s (time %g)\\n\", {m}_M.error, t);\nreturn 1;\n}}\nif ({m}_M.stop) {{\nbreak;\n}}\n}}\n{m}_terminate();\nreturn 0;\n}}\n");
     Ok(pretty(&o))
 }
+/// The folder that the code of a model goes to.
+pub fn folder(m: &Model) -> String {
+    format!("{}_{}_rtw", ident(&m.name), if m.get("SystemTargetFile") == Some("ert.tlc") { "ert" } else { "grt" })
+}
 /// Generate the code of a model into a folder below `dir`, and build the program.
 pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
     let mut own = m.clone();
@@ -118,7 +122,7 @@ pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
         it.warn("RTW:buildProcess:stopTime", "The stop time is not a multiple of the fixed step; the program ends at the last step before it.");
     }
     let kind = if ert { "ert" } else { "grt" };
-    let folder = dir.join(format!("{name}_{kind}_rtw"));
+    let folder = dir.join(folder(m));
     let main = format!("{kind}_main.c");
     let mut files = vec![(format!("{name}.h"), p.header.clone()), (format!("{name}.c"), p.code.clone())];
     let data = !p.data.is_empty();
