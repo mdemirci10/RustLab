@@ -870,12 +870,12 @@ fn model_c_code() {
     console(&mut h, &format!("cd('{}')", dir.display()));
     console(&mut h, LOOP);
     // A solver with a variable step cannot be used on a device; the window says so.
-    h.get_all_by_label_contains("C Code").last().unwrap().click();
+    h.get_all_by_label("C Code").last().unwrap().click();
     h.run_steps(2);
     idle(&mut h);
     assert!(h.state().diagrams[0].error.contains("fixed-step"), "{}", h.state().diagrams[0].error);
     console(&mut h, "set_param('servo', 'Solver', 'ode4', 'FixedStep', '0.01', 'GenCodeOnly', 'on')");
-    h.get_all_by_label_contains("C Code").last().unwrap().click();
+    h.get_all_by_label("C Code").last().unwrap().click();
     h.run_steps(2);
     idle(&mut h);
     assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);

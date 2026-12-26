@@ -99,9 +99,9 @@ saved one or shows an example. Opening a `.slx` or `.mdl` file, such as
   explorer, and scopes and displays that follow a running simulation
 - **About 260 signal blocks**: sources, sinks, continuous and discrete systems, PID, maths,
   matrices, logic, lookup tables, buses, data types with fixed-point numbers (`fixdt`), signal
-  routing, MATLAB functions, System objects, S-functions, and subsystems that are enabled,
-  triggered, called or iterated; and from the add-on libraries, blocks for control systems,
-  signal processing, communications and flip-flops
+  routing, MATLAB functions, System objects, S-functions in MATLAB, C and C++, and subsystems
+  that are enabled, triggered, called or iterated; and from the add-on libraries, blocks for
+  control systems, signal processing, communications and flip-flops
 - **Physical networks** in the style of Simscape: about 80 electrical, mechanical, thermal and
   hydraulic parts with units, connected by lines without a direction and solved together with
   the signals; see [motor_speed.mdl](examples/motor_speed.mdl)
@@ -109,6 +109,10 @@ saved one or shows an example. Opening a `.slx` or `.mdl` file, such as
   events, timing (`after`, `every`, `temporalCount`), flow-chart and MATLAB functions, truth
   tables and subcharts, in an editor of their own that shows the active states; see
   [crossing.mdl](examples/crossing.mdl)
+- **C code**: `rtwbuild`, `slbuild` or the **C Code** button turn a model with a fixed step
+  (`ode1` to `ode5` or discrete) into readable C99 with a Makefile, and `codegen` does so for a function; see
+  [code_generation.m](examples/code_generation.m) and, for blocks written in C,
+  [s_function.m](examples/s_function.m)
 - **Reuse**: masks, libraries of your own with linked blocks, and model references
 - **Simulation**: variable-step (`ode45`, `ode23`, `ode113`, `ode15s`, `ode23s`, `ode23t`,
   `ode23tb`), fixed-step (`ode1` to `ode5`, `ode8`, `ode14x`) and discrete solvers, several
@@ -135,6 +139,10 @@ Its limits:
   circuits need `ode15s`, `ode23t` or `ode23s`.
 - Of the add-on libraries only the most used blocks exist. Aerospace, vehicle, radar, vision and
   other blocksets are missing.
+- C code cannot be made from models with other solvers, physical networks, S-functions, System
+  objects, algebraic loops, and blocks that change the sample rate, such as Downsample or
+  Buffer; nor from functions with cell arrays, `try` or arrays that grow. An error names what
+  stands in the way. The code was tried with clang on a Mac, not on embedded targets.
 - Scopes have no triggers. Accelerator and external modes and model workspaces are missing.
 
 ## What does not work yet

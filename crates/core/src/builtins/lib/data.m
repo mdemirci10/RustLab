@@ -430,3 +430,22 @@ function varargout = category_plot_(name, varargin)
     if strcmp(name, 'barh') || (k == 2 && ~strcmp(name, 'bar')), yticks(1:numel(n)); yticklabels(n); else, xticks(1:numel(n)); xticklabels(n); end
 end
 function o = first_object_(a), o = a{find(cellfun(@isobject, a), 1)}; end
+function writelines(lines, file, varargin)
+if ~ischar(lines) && ~isstring(lines) && ~iscellstr(lines), error('MATLAB:writelines:InvalidLines', 'The first argument must be text: a string array, a character vector, or a cell array of them.'); end
+mode = 'w'; e = "\n"; if ispc, e = "\r\n"; end
+if mod(numel(varargin), 2), error('MATLAB:writelines:NameValue', 'Options must come as names with values.'); end
+for k = 1:2:numel(varargin)
+    v = varargin{k+1};
+    switch lower(char(varargin{k}))
+        case 'writemode', mode = char(extractBefore(string(validatestring(v, {'overwrite', 'append'})), 2)); if mode == 'o', mode = 'w'; end
+        case 'lineending', e = string(v);
+        case 'encoding'
+        otherwise, error('MATLAB:writelines:UnknownOption', 'Unknown option ''%s''. Use WriteMode, LineEnding or Encoding.', char(varargin{k}));
+    end
+end
+f = fopen(char(file), mode);
+if f < 0, error('MATLAB:writelines:FileOpen', 'Unable to open file ''%s'' for writing.', char(file)); end
+s = string(lines); s = s(:);
+for k = 1:numel(s), fprintf(f, '%s', char(s(k)), sprintf(char(e))); end
+fclose(f);
+end

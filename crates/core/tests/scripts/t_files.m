@@ -29,4 +29,6 @@ assert(strcmp(fullfile('a/', '/b'), 'a/b') && strcmp(fileparts('/a'), '/'))
 [p, nme, x] = fileparts('/a/b/c.txt'); assert(strcmp(p, '/a/b') && strcmp(nme, 'c') && strcmp(x, '.txt') && strcmp(fullfile('a', 'b.m'), ['a' filesep 'b.m']))
 assert(isfile('t.mat') && isfolder(d) && numel(dir('*.mat')) == 2)
 delete('t.mat'); assert(~isfile('t.mat'))
+writelines(["a b"; "50% \n"], 'l.txt', 'LineEnding', '\n'); writelines('last', 'l.txt', 'WriteMode', 'append', 'LineEnding', "\n");
+assert(isequal(fileread('l.txt'), sprintf('a b\n50%% \\n\nlast\n')) && isequal(readlines('l.txt'), ["a b"; "50% \n"; "last"; ""]))
 cd(old); rmdir(d, 's'); assert(~isfolder(d))

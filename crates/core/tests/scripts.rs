@@ -16,7 +16,11 @@ fn script(name: &str) {
         .spawn(move || {
             let mut s = common::Session::new();
             s.it.path.push(p.parent().unwrap().join("classes"));
-            if let Err(e) = s.it.run_script(&p) {
+            let r = s.it.run_script(&p);
+            if alone {
+                std::env::set_current_dir(env!("CARGO_MANIFEST_DIR")).unwrap();
+            }
+            if let Err(e) = r {
                 panic!("{name}: {}", e.report());
             }
         })

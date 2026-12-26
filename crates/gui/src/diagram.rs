@@ -829,13 +829,13 @@ impl Diagram {
         });
         let mut scopes = vec![];
         collect_scopes(&self.model.name, &self.model.root, &mut scopes);
-        group(ui, "REVIEW RESULTS", |ui| {
+        group(ui, "RESULTS", |ui| {
             if big(ui, Icon::Scope, "Open|Scopes", !busy && !scopes.is_empty(), "Show the signals of every scope from the last run") {
                 self.acts.extend(scopes.into_iter().map(Act::Scope));
             }
         });
-        group(ui, "GENERATE CODE", |ui| {
-            if big(ui, Icon::Code, "Generate|C Code", !busy, "Generate C code from the model into the current folder, build it if there is a compiler, and show it") {
+        group(ui, "CODE", |ui| {
+            if big(ui, Icon::Code, "C|Code", !busy, "Generate C code from the model into the current folder, build it if there is a compiler, and show it") {
                 self.generate();
             }
         });
