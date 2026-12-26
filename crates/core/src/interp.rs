@@ -1549,6 +1549,9 @@ impl Interp {
         if self.frame().missing.iter().any(|p| **p == *n) {
             return err_id("MATLAB:minrhs", "Not enough input arguments.");
         }
+        if let Some(r) = crate::sim::serve(self, n, &args) {
+            return r;
+        }
         err_id("MATLAB:UndefinedFunction", format!("Unrecognized function or variable '{n}'."))
     }
     /// Call a function handle, or a function given by name.
@@ -1755,6 +1758,7 @@ const LIBS: &[&str] = &[
     include_str!("builtins/lib/stats.m"),
     include_str!("builtins/lib/optim.m"),
     include_str!("builtins/lib/simtypes.m"),
+    include_str!("builtins/lib/charts.m"),
     include_str!("builtins/lib/comm.m"),
     include_str!("builtins/lib/aero.m"),
     include_str!("builtins/lib/radar.m"),

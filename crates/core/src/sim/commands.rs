@@ -854,6 +854,7 @@ pub fn register(t: &mut Table) {
             callback(it, &m, "CloseFcn")?;
         }
         it.sim.models.remove(&name);
+        it.sim.loose.retain(|l| parts(&l.block)[0] != name);
         it.sim.current = it.sim.models.keys().last().cloned().unwrap_or_default();
         it.sim.dirty = true;
         Ok(vec![])
@@ -1086,7 +1087,7 @@ pub fn register(t: &mut Table) {
             "name" => one(&*b.name),
             "type" => one("block"),
             "blocktype" => one(if b.kind == "MATLABFunction" || b.kind == "Chart" { "SubSystem" } else { &b.kind }),
-            "sfblocktype" => one(match b.kind.as_str() { "MATLABFunction" => "MATLAB Function", "Chart" => "Chart", _ => "NONE" }),
+            "sfblocktype" => one(match b.kind.as_str() { "MATLABFunction" => "MATLAB Function", "Chart" => chart::form(b.get("Chart")).block(), _ => "NONE" }),
             "mask" => one("off"),
             "linkstatus" => one(if b.link.is_none() { "none" } else if b.sub.is_none() && spec(&b.kind).is_none() { "unresolved" } else { "resolved" }),
             "referenceblock" => one(b.link.as_deref().unwrap_or("")),
@@ -1281,7 +1282,9 @@ pub fn register(t: &mut Table) {
             match v.str()?.as_str() {
                 "-MATLAB" => text = "",
                 "-C" => text = "option C\n",
-                o if o.starts_with('-') => return err(format!("Unknown option '{o}'. Use -MATLAB or -C.")),
+                "-STT" => text = super::chart_table::STATES,
+                "-TT" => text = super::chart_table::TRUTH,
+                o if o.starts_with('-') => return err(format!("Unknown option '{o}'. Use -MATLAB, -C, -STT or -TT.")),
                 n => name = n.into(),
             }
         }
@@ -1289,9 +1292,55 @@ pub fn register(t: &mut Table) {
             name = (0..).map(|k| if k == 0 { "untitled".to_string() } else { format!("untitled{k}") }).find(|n| !it.sim.models.contains_key(n)).unwrap();
         }
         it.call("new_system", vec![name.as_str().into()], 0)?;
-        it.call("add_block", vec!["built-in/Chart".into(), format!("{name}/Chart").as_str().into(), "Chart".into(), text.into()], 0)?;
+        it.call("add_block", vec!["built-in/Chart".into(), format!("{name}/{}", chart::form(text).block()).as_str().into(), "Chart".into(), text.into()], 0)?;
         it.call("open_system", vec![name.as_str().into()], 0)?;
         Ok(vec![])
+    });
+    // The charts of the open models, or of one: sfobject_('charts', model); all else is about one of them.
+    def!(t, "sfobject_", 1, 99, |it, a, n| {
+        if a[0].str()? == "models" {
+            let mut v: Vec<&str> = it.sim.models.keys().map(|m| m.as_str()).collect();
+            v.sort();
+            return one(Value::from(Arr::col(v.into_iter().map(Value::from).collect::<Vec<_>>())));
+        }
+        if a[0].str()? == "charts" {
+            fn below(s: &System, path: &str, o: &mut Vec<Value>) {
+                for b in s.blocks.values() {
+                    let p = format!("{path}/{}", b.name.replace('/', "//"));
+                    if b.kind == "Chart" {
+                        o.push(p.as_str().into());
+                    }
+                    if let Some(s) = &b.sub {
+                        below(s, &p, o);
+                    }
+                }
+            }
+            let (mut o, only) = (vec![], a.get(1).map(|v| v.str()).transpose()?);
+            let mut names: Vec<&String> = it.sim.models.keys().filter(|m| only.as_ref().is_none_or(|o| o == *m)).collect();
+            names.sort();
+            names.into_iter().for_each(|m| below(&it.sim.models[m].root, m, &mut o));
+            return one(Value::from(Arr::col(o)));
+        }
+        let path = a.get(1).map_or(Ok(String::new()), |v| v.str())?;
+        let (m, at) = locate(it, &path)?;
+        let b = at.split_last().and_then(|(id, up)| it.sim.models[&m].system(up)?.blocks.get(id)).filter(|b| b.kind == "Chart");
+        let Some(b) = b else { return err(format!("'{path}' is not a Chart block.")) };
+        let mut c = chart::Chart::parse(b.get("Chart"))?;
+        c.layout();
+        let (r, new) = super::chart_object::call(it, &path, &mut c, &a)?;
+        if new {
+            // Numbers alone are no change that needs to be saved.
+            let quiet = !["set", "new", "delete"].contains(&a[0].str()?.as_str());
+            let was = (it.sim.models[&m].dirty, it.sim.dirty);
+            edit_chart(it, &path, |x| {
+                *x = c;
+                Ok(())
+            })?;
+            if quiet {
+                (it.sim.models.get_mut(&m).unwrap().dirty, it.sim.dirty) = was;
+            }
+        }
+        Ok(r)
     });
     def!(t, "add_state", 2, 99, |it, a, n| {
         let mut st = chart::State { name: a[1].str()?, ..Default::default() };
@@ -1313,6 +1362,17 @@ pub fn register(t: &mut Table) {
                     "box" => chart::Kind::Box,
                     t => return err(format!("Unknown type '{t}'. Use state, junction, history or box.")),
                 },
+                "atomic" => st.atom = v.is_true().unwrap_or(false) || v.str().is_ok_and(|s| s == "on"),
+                // Name inside and what it is outside, one pair in each row.
+                "map" => {
+                    let Value::Cell(c) = v else { return err("The map of an atomic subchart is a cell array with two columns.") };
+                    let w = v.str_list()?;
+                    if c.dims.get(1) != Some(&2) {
+                        return err("The map of an atomic subchart is a cell array with two columns.");
+                    }
+                    let n = w.len() / 2;
+                    st.map = (0..n).map(|k| (w[k].clone(), w[n + k].clone())).collect();
+                }
                 k => return err(format!("A state does not have a setting named '{k}'.")),
             }
             Ok(())
@@ -1346,6 +1406,10 @@ pub fn register(t: &mut Table) {
             Ok(())
         })
     });
+    def!(t, "Simulink.defineIntEnumType", 3, 99, |it, a, n| {
+        super::chart_type::int_enum(it, &a)?;
+        Ok(vec![])
+    });
     def!(t, "add_chart_data", 3, 4, |it, a, n| {
         let (name, scope) = (a[1].str()?, a[2].str()?);
         let init = a.get(3).map_or(Ok(String::new()), text)?;
@@ -1359,7 +1423,8 @@ pub fn register(t: &mut Table) {
             "constant" => chart::Scope::Constant,
             "parameter" => chart::Scope::Parameter,
             "temporary" => chart::Scope::Temp,
-            s => return err(format!("Unknown scope '{s}'. Use Input, Output, Local, Constant, Parameter, Temporary, Event, Local event or Call.")),
+            "data store memory" => chart::Scope::Store,
+            s => return err(format!("Unknown scope '{s}'. Use Input, Output, Local, Constant, Parameter, Temporary, Data Store Memory, Event, Local event or Call.")),
         };
         edit_chart(it, &a[0].str()?, |c| {
             if c.data.iter().any(|d| d.name == name) {
@@ -1381,9 +1446,13 @@ pub fn register(t: &mut Table) {
         let kind = match a.get(3).map_or(Ok("matlab".into()), |v| v.str())?.as_str() {
             "matlab" => chart::Kind::Matlab,
             "table" => chart::Kind::Table,
-            k => return err(format!("Unknown type '{k}'. Use matlab or table.")),
+            "simulink" => {
+                code.clear();
+                chart::Kind::Diagram
+            }
+            k => return err(format!("Unknown type '{k}'. Use matlab, table or simulink.")),
         };
-        if !code.ends_with('\n') {
+        if kind != chart::Kind::Diagram && !code.ends_with('\n') {
             code.push('\n');
         }
         edit_chart(it, &a[0].str()?, |c| {

@@ -13,6 +13,10 @@ pub mod chart;
 mod chart_code;
 mod chart_file;
 mod chart_run;
+mod chart_type;
+mod chart_table;
+mod chart_object;
+mod chart_atom;
 pub mod codegen;
 pub mod commands;
 pub mod engine;
@@ -110,6 +114,19 @@ impl Preset {
                             s.add(c);
                         }
                     }
+                    "serve" => {
+                        s.lines.clear();
+                        s.blocks.clear();
+                        let mut add = |k: &str, x: f64, y: f64, set: &[(&str, &str)]| {
+                            let mut c = Block::new(spec(k).unwrap());
+                            c.move_to(x, y);
+                            set.iter().for_each(|(k, v)| c.set(k, v));
+                            s.add(c)
+                        };
+                        add("TriggerPort", 220.0, 30.0, &[("TriggerType", "function-call"), ("IsSimulinkFunction", "on"), ("FunctionName", "f")]);
+                        let (i, o) = (add("ArgIn", 110.0, 103.0, &[]), add("ArgOut", 360.0, 103.0, &[]));
+                        s.lines.push(Line { from: (i, 0), to: (o, 0) });
+                    }
                     "call" => s.blocks.values_mut().filter(|b| b.kind == "TriggerPort").for_each(|b| b.set("TriggerType", "function-call")),
                     k => {
                         let mut c = Block::new(spec(k).unwrap());
@@ -198,6 +215,9 @@ impl Block {
         if known.is_none_or(|p| p.default != v) {
             self.params.push((n.into(), v.into()));
         }
+        if n == "Chart" && self.kind == "Chart" {
+            chart::sync(self);
+        }
     }
     pub fn on(&self, n: &str) -> bool {
         self.get(n) == "on"
@@ -270,6 +290,9 @@ impl Block {
             "SubSystem" => self.sub.as_ref().map_or(self.given.unwrap_or((0, 0)), |s| (s.count("Inport"), s.count("Outport"))),
             "EnablePort" | "TriggerPort" | "ResetPort" | "ActionPort" | "DataStoreMemory" | "GotoTagVisibility" => (0, 0),
             "If" => (n("NumInputs"), 1 + list("ElseIfExpressions") + on("ShowElse")),
+            "ArgIn" => (0, 1),
+            "ArgOut" => (1, 0),
+            "FunctionCaller" => chart::head(self.get("FunctionPrototype")).map_or((0, 0), |h| (h.1.len(), h.2.len())),
             "SwitchCase" => (1, split_top(self.get("CaseConditions").trim().trim_start_matches('{').trim_end_matches('}')).len() + on("ShowDefaultCase")),
             "ForIterator" => (is("IterationSource", "external"), 1),
             "WhileIterator" => (1 + is("WhileBlockType", "while"), 1),
@@ -288,7 +311,14 @@ impl Block {
             return if chart::triggered(self.get("Chart")) { vec!["Trigger"] } else { vec![] };
         }
         let Some(s) = &self.sub else { return vec![] };
+        if self.served().is_some() {
+            return vec![];
+        }
         [("EnablePort", "Enable"), ("TriggerPort", "Trigger"), ("ActionPort", "Ifaction"), ("ResetPort", "Reset")].into_iter().filter(|k| s.count(k.0) > 0).map(|k| k.1).collect()
+    }
+    /// The name of the function that a Simulink Function block is.
+    pub fn served(&self) -> Option<&str> {
+        self.sub.as_ref()?.blocks.values().find(|b| b.kind == "TriggerPort" && b.on("IsSimulinkFunction")).map(|b| b.get("FunctionName"))
     }
     pub fn inputs(&self) -> usize {
         self.ports().0 + self.controls().len()
@@ -760,6 +790,8 @@ pub struct Control {
     /// End the simulation at the next step.
     pub stop: std::sync::atomic::AtomicBool,
     pub running: std::sync::atomic::AtomicBool,
+    /// What held the simulation, if a chart did.
+    pub halted: std::sync::Mutex<String>,
     /// Steps to take although paused.
     pub steps: std::sync::atomic::AtomicU32,
     /// The present time, as bits of an f64.
@@ -794,6 +826,20 @@ pub struct Space {
     pub show: Option<String>,
     /// What handles given to programs stand for.
     pub handles: Vec<String>,
+    /// Functions that the model at work offers as blocks, and its time.
+    servers: Vec<chart_atom::Shared>,
+    /// Transitions made by programs that have no destination yet.
+    loose: Vec<chart_object::Loose>,
+    /// Why a chart asks to hold the simulation.
+    halt: Option<String>,
+    now: f64,
+}
+
+/// Call a Simulink Function block of the model at work.
+pub fn serve(it: &mut crate::interp::Interp, name: &str, args: &[crate::value::Value]) -> Option<crate::value::R<Vec<crate::value::Value>>> {
+    let s = it.sim.servers.iter().find(|s| s.try_borrow().is_ok_and(|s| s.name == name)).cloned()?;
+    let t = it.sim.now;
+    Some(chart_atom::Server::call(&s, it, t, args))
 }
 
 #[cfg(test)]
@@ -814,7 +860,7 @@ mod tests {
                 let (x, y) = b.in_at(k);
                 assert!(x >= b.pos[0] && y >= b.pos[1] && x <= b.pos[2] && y <= b.pos[3], "{}", s.kind);
             }
-            assert!(i + o > 0 || b.conns() != (0, 0) || ["EnablePort", "TriggerPort", "ResetPort", "ActionPort", "DataStoreMemory", "GotoTagVisibility"].contains(&s.kind), "{}", s.kind);
+            assert!(i + o > 0 || b.conns() != (0, 0) || ["EnablePort", "TriggerPort", "ResetPort", "ActionPort", "DataStoreMemory", "GotoTagVisibility", "FunctionCaller"].contains(&s.kind), "{}", s.kind);
         }
         for p in PRESETS {
             assert!(GROUPS.contains(&p.group) && spec(p.kind).is_some(), "{}", p.name);

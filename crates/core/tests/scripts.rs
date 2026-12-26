@@ -35,6 +35,6 @@ scripts!(symbolic, symcond);
 scripts!(images, matfiles);
 scripts!(control, signal, stats, optim, imaging);
 scripts!(slx, blocks, types, addons, physics);
-scripts!(charts, vision, excel, objects);
+scripts!(charts, charts2, charts3, charts4, vision, excel, objects);
 scripts!(ui, mex, sfun, codegen);
 scripts!(aero, radar);

@@ -2,8 +2,11 @@
 //!
 //! ```text
 //! input u                      output y (2,3) int32 = 0     local n = 0     constant c = 5
+//! store A                      the Data Store Memory block called A
+//! output m childof S           name of the active state inside S, as an enumeration; leafof: of the innermost; . is the chart
 //! event E rising               also falling, either, call, local, output, output either
-//! option C                     C as action language; also: initialize, continuous, ports
+//! option C                     C as action language; also: initialize, continuous, ports,
+//!                              table (a state transition table), truth (one truth table that runs at every step)
 //! parallel                     the states inside are all active, in the order given
 //! state On @ 40 40 200 120 #7  position and number in the file are optional
 //!   local k = 0                data of the state
@@ -13,7 +16,13 @@
 //!   history H                  the state that was active last is entered again
 //!   -> Slow                    default transition
 //!   On -> Slow [u > 1]         inside its own source: an inner transition
+//!   break                      the simulation is held when the state is entered; `A -> B !`: when that way is taken
 //! end
+//! state S                      also box: with the line `atomic` its inside is a chart of its own,
+//!   atomic                     found as the block S inside the chart's block; `map` tells what the
+//!   map a = x                  inputs, outputs and parameters of that chart are here
+//! end
+//! simulink y = f(x) ... end    a function that is the subsystem f inside the chart's block
 //! junction J
 //! On.Slow -> J  E[n > 2]{condition action}/transition action
 //! function y = f(x) ... end    a flow chart as a function
@@ -22,10 +31,12 @@
 //! ```
 //! Transitions of one source are tried in the order they are written, or in that of numbers: `A -> B *2 [u > 1]`.
 use super::store::numbers;
+use super::{Block, System};
 use crate::value::*;
 
 pub use super::chart_file::{export, import};
 pub use super::chart_run::Machine;
+pub use super::chart_table::{form, Form, Rules, Step};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scope {
@@ -36,6 +47,8 @@ pub enum Scope {
     Parameter,
     /// Lives as long as the function or action that uses it.
     Temp,
+    /// The Data Store Memory block with its name.
+    Store,
     /// Signal whose edges are events.
     EventIn,
     /// Sent and received inside the chart.
@@ -55,9 +68,21 @@ impl Scope {
             Scope::Constant => "constant",
             Scope::Parameter => "parameter",
             Scope::Temp => "temporary",
+            Scope::Store => "store",
             _ => "event",
         }
     }
+}
+/// What an output tells about the states.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Tells {
+    /// Whether one is active.
+    #[default]
+    Own,
+    /// The active state inside it, or in the chart.
+    Child,
+    /// The innermost active one.
+    Leaf,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Data {
@@ -75,12 +100,17 @@ pub struct Data {
     pub continuous: bool,
     /// The state whose activity this output tells.
     pub active: Option<usize>,
+    pub tells: Tells,
     /// Number in the file; 0 for new things.
     pub id: u32,
 }
 impl Data {
     pub fn new(name: &str, scope: Scope, init: &str) -> Data {
-        Data { name: name.into(), scope, init: init.into(), owner: None, size: String::new(), ty: String::new(), first: 0, continuous: false, active: None, id: 0 }
+        Data { name: name.into(), scope, init: init.into(), owner: None, size: String::new(), ty: String::new(), first: 0, continuous: false, active: None, tells: Tells::Own, id: 0 }
+    }
+    /// Its value follows from the active states.
+    pub fn told(&self) -> bool {
+        self.active.is_some() || self.tells != Tells::Own
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -95,6 +125,8 @@ pub enum Kind {
     Flow,
     Matlab,
     Table,
+    /// A subsystem that the chart calls. It lies inside the chart's block, under the path of the function.
+    Diagram,
 }
 impl Kind {
     pub fn word(self) -> &'static str {
@@ -106,16 +138,17 @@ impl Kind {
             Kind::Flow => "function",
             Kind::Matlab => "matlab",
             Kind::Table => "table",
+            Kind::Diagram => "simulink",
         }
     }
     fn new(s: &str) -> Option<Kind> {
-        [Kind::State, Kind::Junction, Kind::History, Kind::Box, Kind::Flow, Kind::Matlab, Kind::Table].into_iter().find(|k| k.word() == s)
+        [Kind::State, Kind::Junction, Kind::History, Kind::Box, Kind::Flow, Kind::Matlab, Kind::Table, Kind::Diagram].into_iter().find(|k| k.word() == s)
     }
     pub fn round(self) -> bool {
         matches!(self, Kind::Junction | Kind::History)
     }
     pub fn func(self) -> bool {
-        matches!(self, Kind::Flow | Kind::Matlab | Kind::Table)
+        matches!(self, Kind::Flow | Kind::Matlab | Kind::Table | Kind::Diagram)
     }
 }
 /// A state, or another thing with a place of its own.
@@ -138,6 +171,12 @@ pub struct State {
     pub head: String,
     /// Text of a MATLAB function or truth table.
     pub code: String,
+    /// Atomic: its inside is a chart of its own, a block inside the chart's block under the path of the state.
+    pub atom: bool,
+    /// What the names of its inputs, outputs and parameters stand for here; the same name if not told.
+    pub map: Vec<(String, String)>,
+    /// Hold the simulation when it is entered.
+    pub stop: bool,
     pub pos: Option<[f64; 4]>,
     pub id: u32,
 }
@@ -148,6 +187,8 @@ pub struct Trans {
     /// The state (or chart) that holds it: of a default transition the one it leads into.
     pub parent: Option<usize>,
     pub label: String,
+    /// Hold the simulation when it is taken.
+    pub stop: bool,
     /// Start, middle and end of the curve, measured from the parent.
     pub pts: Option<[f64; 6]>,
     pub id: u32,
@@ -166,8 +207,51 @@ pub struct Chart {
     pub continuous: bool,
     /// Every input event has a port of its own, as files of version 0.2.0 have it.
     pub ports: bool,
+    pub form: Form,
 }
 
+/// Subsystems and charts inside the block of a chart follow its functions and atomic subcharts.
+pub fn sync(b: &mut Block) {
+    let text = b.get("Chart");
+    if b.sub.is_none() && !text.lines().any(|l| l.trim() == "atomic" || l.trim_start().starts_with("simulink ")) {
+        return;
+    }
+    let Ok(c) = Chart::parse(text) else { return };
+    let mut s = b.sub.take().unwrap_or_default();
+    let kinds = |b: &Block, k: &str| b.link.is_some() || b.kind == k;
+    let want: Vec<(String, &str, &State)> = c.states.iter().enumerate().filter(|x| x.1.atom || x.1.kind == Kind::Diagram).map(|(i, x)| (c.path(i), if x.atom { "Chart" } else { "SubSystem" }, x)).collect();
+    let fits = |b: &Block, w: &(String, &str, &State)| b.name == w.0 && kinds(b, w.1);
+    let lost: Vec<_> = want.iter().filter(|w| !s.blocks.values().any(|b| fits(b, w))).collect();
+    let spare: Vec<u32> = s.blocks.iter().filter(|(_, b)| !want.iter().any(|w| fits(b, w))).map(|x| *x.0).collect();
+    match (&lost[..], &spare[..]) {
+        // One that has gone and one that came is a new name.
+        ([w], [k]) if kinds(&s.blocks[k], w.1) => s.blocks.get_mut(k).unwrap().name = w.0.clone(),
+        _ => {
+            spare.iter().for_each(|k| s.remove(*k));
+            for (name, kind, _) in lost {
+                let mut b = Block::new(super::spec(kind).unwrap());
+                b.name = name.clone();
+                if let Some(s) = &mut b.sub { *s = System::default() } else { b.set("Chart", "state A\nend\n") }
+                s.add(b);
+            }
+        }
+    }
+    // Functions get the ports that their heads name.
+    for (name, _, x) in want.iter().filter(|w| w.2.kind == Kind::Diagram) {
+        let (_, ins, outs) = head(&x.head).unwrap_or_default();
+        let Some(s) = s.blocks.values_mut().find(|b| b.name == *name && b.link.is_none()).and_then(|b| b.sub.as_mut()) else { continue };
+        for (names, kind, x) in [(&ins, "Inport", 60.0), (&outs, "Outport", 360.0)] {
+            for (i, n) in names.iter().enumerate().filter(|n| n.0 >= s.count(kind)).collect::<Vec<_>>() {
+                let mut p = Block::new(super::spec(kind).unwrap());
+                p.name = n.clone();
+                p.move_to(x, 60.0 + 60.0 * i as f64);
+                p.set("Port", &(i + 1).to_string());
+                s.add(p);
+            }
+        }
+    }
+    b.sub = (!s.blocks.is_empty()).then_some(s);
+}
 pub fn word(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
@@ -371,6 +455,8 @@ impl Chart {
                 return here;
             }
             match up {
+                // The inside of an atomic subchart does not see what is around it.
+                Some(i) if self.states[i].atom => return None,
                 Some(i) => up = self.states[i].parent,
                 None => break,
             }
@@ -479,6 +565,9 @@ impl Chart {
                     ranks.push((later.len(), q[..e].parse::<usize>().unwrap_or(0)));
                     r = q[e..].trim();
                 }
+                if let Some(q) = r.strip_prefix('!') {
+                    (t.stop, r) = (true, q.trim());
+                }
                 t.label = r.into();
                 last = Last::Trans(later.len());
                 later.push((n + 1, a.trim().to_string(), b[..e].to_string(), up, t));
@@ -508,7 +597,7 @@ impl Chart {
             let plain = !matches!(last, Last::Act(..));
             let inside = up.map(|i| o.states[i].kind);
             match first {
-                "input" | "output" | "local" | "constant" | "parameter" | "temporary" | "event" if plain => {
+                "input" | "output" | "local" | "constant" | "parameter" | "temporary" | "store" | "event" if plain => {
                     let mut d = declare(first, rest).map_err(|m| fail(&m))?;
                     if matches!(d.0.scope, Scope::Input | Scope::Output) && inside.is_some_and(|k| !k.func()) || d.0.scope == Scope::EventIn && up.is_some() {
                         return Err(fail("inputs and outputs belong to the chart or to a function."));
@@ -527,14 +616,26 @@ impl Chart {
                     "initialize" => o.initialize = true,
                     "continuous" => o.continuous = true,
                     "ports" => o.ports = true,
-                    _ => return Err(fail("an option is C, initialize, continuous or ports.")),
+                    "table" => o.form = Form::States,
+                    "truth" => o.form = Form::Truth,
+                    _ => return Err(fail("an option is C, initialize, continuous, ports, table or truth.")),
                 },
                 "parallel" if rest.is_empty() && plain && inside.is_none_or(|k| k == Kind::State) => match up {
                     Some(i) => o.states[i].parallel = true,
                     None => o.parallel = true,
                 },
+                "atomic" if rest.is_empty() && plain && inside.is_some_and(|k| matches!(k, Kind::State | Kind::Box)) => o.states[up.unwrap()].atom = true,
+                "map" if plain && up.is_some_and(|i| o.states[i].atom) => {
+                    let (a, b) = rest.split_once('=').map_or((rest, ""), |(a, b)| (a.trim(), b.trim()));
+                    let m = &mut o.states[up.unwrap()].map;
+                    if !word(a) || b.is_empty() || m.iter().any(|m| m.0 == a) {
+                        return Err(fail("a line such as 'map a = x' gives each name of the atomic subchart one meaning."));
+                    }
+                    m.push((a.into(), b.into()));
+                }
+                "break" if rest.is_empty() && plain && inside == Some(Kind::State) => o.states[up.unwrap()].stop = true,
                 "subchart" if rest.is_empty() && plain && up.is_some() => o.states[up.unwrap()].sub = true,
-                "state" | "junction" | "history" | "box" | "function" | "matlab" | "table" if !rest.is_empty() && (plain || word(placed(rest).0)) => {
+                "state" | "junction" | "history" | "box" | "function" | "matlab" | "table" | "simulink" if !rest.is_empty() && (plain || word(placed(rest).0)) => {
                     let kind = Kind::new(first).unwrap();
                     let (name, p, id) = placed(rest);
                     let h = if kind.func() { name.to_string() } else { String::new() };
@@ -560,6 +661,10 @@ impl Chart {
                     }
                 }
                 "end" if rest.is_empty() && !open.is_empty() => {
+                    let i = up.unwrap();
+                    if o.states[i].atom && (o.kids(up).next().is_some() || later.iter().any(|t| t.3 == up) || o.data.iter().any(|d| d.owner == up)) {
+                        return Err(fail(&format!("the atomic '{}' holds nothing here; its inside is a chart of its own.", o.states[i].name)));
+                    }
                     o.complete(open.pop().unwrap());
                     last = Last::None;
                 }
@@ -596,14 +701,15 @@ impl Chart {
                 at.into_iter().zip(v).for_each(|(j, t)| o.trans[j] = t);
             }
         }
-        for (n, d, s) in watch {
+        for (n, d, s) in watch.into_iter().filter(|w| w.2 != ".") {
             o.data[d].active = Some(o.find(&s, None).ok_or_else(|| MError::new("Stateflow:parse", format!("Chart, line {n}: there is no state '{s}'.")))?);
         }
+        o.formed()?;
         Ok(o)
     }
     pub fn to_text(&self) -> String {
         let mut o = String::new();
-        for (on, w) in [(self.c, "C"), (self.initialize, "initialize"), (self.continuous, "continuous"), (self.ports, "ports")] {
+        for (on, w) in [(self.c, "C"), (self.initialize, "initialize"), (self.continuous, "continuous"), (self.ports, "ports"), (self.form != Form::Diagram, self.form.word())] {
             if on {
                 o += &format!("option {w}\n");
             }
@@ -645,7 +751,7 @@ impl Chart {
         self.trans.retain(|t| !gone[t.to] && !lost(t.from) && !lost(t.parent));
         self.data.retain(|d| !lost(d.owner));
         for d in self.data.iter_mut().filter(|d| lost(d.active)) {
-            d.active = None;
+            (d.active, d.tells) = (None, Tells::Own);
         }
         let mut j = 0;
         self.states.retain(|_| { j += 1; !gone[j - 1] });
@@ -669,8 +775,8 @@ impl Chart {
         for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let bad = |m: &str| MError::new("Stateflow:parse", format!("'{l}': {m}"));
             let (k, rest) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
-            if !["input", "output", "local", "constant", "parameter", "temporary", "event"].contains(&k) {
-                return Err(bad("a line starts with input, output, local, constant, parameter, temporary or event."));
+            if !["input", "output", "local", "constant", "parameter", "temporary", "store", "event"].contains(&k) {
+                return Err(bad("a line starts with input, output, local, constant, parameter, temporary, store or event."));
             }
             let (mut d, a) = declare(k, rest.trim()).map_err(|m| bad(&m))?;
             if up.is_some() && matches!(d.scope, Scope::Input | Scope::Output | Scope::EventIn) {
@@ -679,7 +785,7 @@ impl Chart {
             if new.iter().any(|x| x.name == d.name) {
                 return Err(bad("the name is used twice."));
             }
-            if !a.is_empty() {
+            if !a.is_empty() && a != "." {
                 d.active = Some(self.find(&a, None).ok_or_else(|| bad("there is no such state."))?);
             }
             d.owner = up;
@@ -687,6 +793,18 @@ impl Chart {
         }
         self.data.retain(|d| d.owner != up);
         self.data.extend(new);
+        Ok(())
+    }
+    /// Take what the names inside an atomic state stand for, `a = x` on each line.
+    pub fn mapped(&mut self, i: usize, text: &str) -> R<()> {
+        let mut v = vec![];
+        for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            match l.split_once('=').map(|(a, b)| (a.trim(), b.trim())) {
+                Some((a, b)) if word(a) && !b.is_empty() => v.push((a.to_string(), b.to_string())),
+                _ => return err(format!("'{l}' must look like name = value.")),
+            }
+        }
+        self.states[i].map = v;
         Ok(())
     }
     /// Put inputs, outputs and output events in the order of `names`.
@@ -720,10 +838,13 @@ impl Chart {
             if s.kind.round() {
                 continue;
             }
-            for (on, w) in [(s.parallel, "parallel"), (s.sub, "subchart")] {
+            for (on, w) in [(s.parallel, "parallel"), (s.sub, "subchart"), (s.atom, "atomic"), (s.stop, "break")] {
                 if on {
                     *o += &format!("{pad}  {w}\n");
                 }
+            }
+            for (a, b) in &s.map {
+                *o += &format!("{pad}  map {a} = {b}\n");
             }
             for l in s.code.lines() {
                 *o += format!("{pad}  | {l}").trim_end();
@@ -760,7 +881,7 @@ impl Chart {
             let from = t.from.map_or(String::new(), |f| format!("{} ", self.path(f)));
             let p = t.pts.map_or(String::new(), |p| format!(" @ {}", p.map(short).join(" ")));
             let n = if ranks[k] > 0 { format!(" *{}", ranks[k]) } else { String::new() };
-            *o += format!("{pad}{from}-> {}{p}{}{n} {}", self.path(t.to), number(t.id), t.label.trim().replace('\n', &format!("\n{pad}  | "))).trim_end();
+            *o += format!("{pad}{from}-> {}{p}{}{n}{} {}", self.path(t.to), number(t.id), if t.stop { " !" } else { "" }, t.label.trim().replace('\n', &format!("\n{pad}  | "))).trim_end();
             o.push('\n');
         }
     }
@@ -781,8 +902,8 @@ impl Chart {
         if d.continuous {
             o += " continuous";
         }
-        if let Some(a) = d.active {
-            o += &format!(" active {}", self.path(a));
+        if d.told() {
+            o += &format!(" {} {}", ["active", "childof", "leafof"][d.tells as usize], d.active.map_or(".".into(), |a| self.path(a)));
         }
         if d.id > 0 {
             o += &format!(" #{}", d.id);
@@ -929,7 +1050,7 @@ fn declare(kind: &str, s: &str) -> Result<(Data, String), String> {
         }
         return Ok((Data { id, ..Data::new(name, scope, v) }, String::new()));
     }
-    let scope = [Scope::Input, Scope::Output, Scope::Local, Scope::Constant, Scope::Parameter, Scope::Temp].into_iter().find(|s| s.word() == kind).unwrap();
+    let scope = [Scope::Input, Scope::Output, Scope::Local, Scope::Constant, Scope::Parameter, Scope::Temp, Scope::Store].into_iter().find(|s| s.word() == kind).unwrap();
     // The value begins at the first `=` outside brackets and quotes.
     let (mut depth, mut quote, mut eq) = (0, false, None);
     for (i, c) in s.char_indices() {
@@ -976,7 +1097,15 @@ fn declare(kind: &str, s: &str) -> Result<(Data, String), String> {
                 d.first = next.parse().map_err(|_| "'first' needs a whole number.")?;
                 skip = next.len();
             }
-            "active" => {
+            "active" | "childof" | "leafof" => {
+                if next.is_empty() {
+                    return Err(format!("'{t}' needs the name of a state{}.", if t == "active" { "" } else { ", or a dot for the chart" }));
+                }
+                d.tells = match t.as_str() {
+                    "active" => Tells::Own,
+                    "childof" => Tells::Child,
+                    _ => Tells::Leaf,
+                };
                 skip = next.len();
                 active = next;
             }

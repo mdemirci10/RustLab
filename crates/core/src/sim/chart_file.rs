@@ -2,15 +2,16 @@
 //! transitions, data and events, in XML (.slx) or as a flat list (.mdl).
 //!
 //! There was no Simulink to compare with: names and values follow what is known of such files.
-use super::chart::{label, word, Chart, Data, Kind, Scope, State, Trans};
+use super::chart::{label, Form, word, Chart, Data, Kind, Scope, State, Tells, Trans};
 use super::chart_code::{tokens, Tok, T};
 use super::store::numbers;
 use super::tree::Elem;
 use std::collections::BTreeMap;
 
-const SCOPES: [(&str, Scope); 11] = [
+const SCOPES: [(&str, Scope); 12] = [
     ("INPUT_DATA", Scope::Input), ("OUTPUT_DATA", Scope::Output), ("LOCAL_DATA", Scope::Local), ("CONSTANT_DATA", Scope::Constant), ("PARAMETER_DATA", Scope::Parameter), ("TEMPORARY_DATA", Scope::Temp),
     ("FUNCTION_INPUT_DATA", Scope::Input), ("FUNCTION_OUTPUT_DATA", Scope::Output), ("INPUT_EVENT", Scope::EventIn), ("LOCAL_EVENT", Scope::EventLocal), ("OUTPUT_EVENT", Scope::EventOut),
+    ("DATA_STORE_MEMORY_DATA", Scope::Store),
 ];
 const EDGES: [(&str, &str); 4] = [("RISING_EDGE_EVENT", "rising"), ("FALLING_EDGE_EVENT", "falling"), ("EITHER_EDGE_EVENT", "either"), ("FUNCTION_CALL_EVENT", "call")];
 const TYPES: [(&str, &str); 9] = [("SF_DOUBLE_TYPE", "double"), ("SF_SINGLE_TYPE", "single"), ("SF_INT8_TYPE", "int8"), ("SF_INT16_TYPE", "int16"), ("SF_INT32_TYPE", "int32"), ("SF_UINT8_TYPE", "uint8"), ("SF_UINT16_TYPE", "uint16"), ("SF_UINT32_TYPE", "uint32"), ("SF_BOOLEAN_TYPE", "boolean")];
@@ -76,8 +77,8 @@ impl<'a> Reader<'a> {
                         s.kind = if table.is_some() { Kind::Table } else if eml.is_some() { Kind::Matlab } else { Kind::Flow };
                         let mut code = table.map(rules).or(eml.map(|e| e.get("script").unwrap_or("").to_string())).unwrap_or_default();
                         if k.first("simulink").is_some_and(|e| yes(e, "isSimulinkFcn")) {
-                            s.kind = Kind::Matlab;
-                            code = format!("function {}\nerror('Stateflow:simulinkFunction', 'Simulink functions inside charts are not supported.');\nend\n", s.head);
+                            s.kind = Kind::Diagram;
+                            code.clear();
                         }
                         if !code.is_empty() && !code.ends_with('\n') {
                             code.push('\n');
@@ -94,6 +95,14 @@ impl<'a> Reader<'a> {
                             s.read_actions(body);
                         }
                     }
+                    s.atom = !s.kind.func() && k.first("simulink").is_some_and(|e| yes(e, "isComponent"));
+                    if s.atom {
+                        s.map = k.first("simulink").and_then(|e| e.get("mappingInfo")).map(maps).unwrap_or_default();
+                    }
+                    if s.kind == Kind::State && !s.atom && k.first("simulink").and_then(|e| e.get("blockName")).is_some_and(|n| !n.trim().is_empty()) {
+                        // Refused when it is entered; the file keeps what it has.
+                        s.entry = "error('Stateflow:simulinkState', 'States that hold a Simulink diagram are not supported.');".into();
+                    }
                     s.name = self.free(up, s.name);
                     if let [x, y, w, h] = numbers(k.get("position").unwrap_or(""))[..] {
                         s.pos = Some([x, y, w.max(10.0), h.max(10.0)]);
@@ -101,7 +110,9 @@ impl<'a> Reader<'a> {
                     let i = self.o.states.len();
                     self.o.states.push(s);
                     self.ids.push((num, i));
-                    self.below(k, Some(i), depth + 1);
+                    if !self.o.states[i].atom {
+                        self.below(k, Some(i), depth + 1);
+                    }
                     self.o.complete(i);
                 }
                 "junction" => {
@@ -151,13 +162,16 @@ impl<'a> Reader<'a> {
                         Some(t) => t.trim().replace('\'', ""),
                         None => old.and_then(|o| TYPES.iter().find(|t| t.0 == o)).map_or(String::new(), |t| t.1.into()),
                     };
-                    if kind.starts_with("DATA_STORE") || kind.starts_with("IMPORTED") {
+                    if kind.starts_with("IMPORTED") {
                         // Refused with a clear message when the chart is built.
                         d.ty = kind.to_lowercase().trim_end_matches("_data").replace('_', " ");
                     }
                     d.continuous = has(k, "updateMethod", "CONTINUOUS");
-                    if let Some(s) = k.first("outputState").and_then(|s| s.get("SSID")) {
-                        self.active.push((self.o.data.len(), s));
+                    if let Some(s) = k.first("outputState") {
+                        d.tells = tells(s);
+                        if let Some(s) = s.get("SSID").filter(|s| *s != "0") {
+                            self.active.push((self.o.data.len(), s));
+                        }
                     }
                     self.o.data.push(d);
                 }
@@ -172,6 +186,15 @@ impl<'a> Reader<'a> {
     fn find(&self, n: &str) -> Option<usize> {
         self.ids.iter().find(|x| x.0 == n).map(|x| x.1)
     }
+}
+/// `a = x; b = y(2)`: what names inside an atomic subchart stand for.
+fn maps(s: &str) -> Vec<(String, String)> {
+    s.split(';').filter_map(|p| p.split_once('=')).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).filter(|(a, b)| word(a) && !b.is_empty()).collect()
+}
+/// What an output for the active state tells.
+fn tells(e: &Elem) -> Tells {
+    let m = e.get("monitoringMode").unwrap_or("").to_lowercase();
+    if m.contains("child") { Tells::Child } else if m.contains("leaf") { Tells::Leaf } else { Tells::Own }
 }
 /// A chart read from a Simulink file.
 pub fn import(c: &Elem) -> Chart {
@@ -217,7 +240,7 @@ pub fn import(c: &Elem) -> Chart {
             _ => None,
         };
         let l = e.get("labelString").unwrap_or("").trim();
-        r.o.trans.push(Trans { from, to, parent, label: if l == "?" { String::new() } else { l.into() }, pts, id: number(e).parse().unwrap_or(0) });
+        r.o.trans.push(Trans { from, to, parent, label: if l == "?" { String::new() } else { l.into() }, pts, id: number(e).parse().unwrap_or(0), stop: false });
     }
     for (d, s) in std::mem::take(&mut r.active) {
         r.o.data[d].active = r.find(s);
@@ -237,6 +260,15 @@ pub fn import(c: &Elem) -> Chart {
         if let Some(p) = &mut o.trans[k].pts {
             p.iter_mut().enumerate().for_each(|(i, v)| *v -= z[i % 2]);
         }
+    }
+    o.form = match c.get("type").unwrap_or("") {
+        t if t.contains("TRUTH_TABLE") => Form::Truth,
+        t if t.contains("TRANSITION_TABLE") || c.get("tag") == Some(Form::States.block()) => Form::States,
+        _ => Form::Diagram,
+    };
+    if Chart::parse(&o.to_text()).is_err() {
+        // What does not fit into a table is shown as a chart.
+        o.form = Form::Diagram;
     }
     o
 }
@@ -335,7 +367,7 @@ fn list(v: &[f64]) -> String {
     format!("[{}]", v.iter().map(f).collect::<Vec<_>>().join(" "))
 }
 /// The name and actions of a state in one text.
-fn label_of(s: &State) -> String {
+pub(super) fn label_of(s: &State) -> String {
     if s.kind.func() {
         return s.head.clone();
     }
@@ -363,7 +395,7 @@ pub fn export(c: &Chart, old: Option<&Elem>, name: &str, id: usize, period: Opti
         w.layout();
         w
     });
-    let was = was.unwrap_or_default();
+    let (mut c, was) = (c.bare(), was.unwrap_or_default().bare());
     let mut known: BTreeMap<(&str, &str), &Elem> = BTreeMap::new();
     let mut top = 0u32;
     if let Some(o) = old {
@@ -403,6 +435,13 @@ pub fn export(c: &Chart, old: Option<&Elem>, name: &str, id: usize, period: Opti
     if old.is_none() || c.c != was.c {
         // C is the older language and needs no mark.
         if c.c { drop(&mut e, "actionLanguage") } else { put(&mut e, "actionLanguage", "2") }
+    }
+    match c.form {
+        Form::Truth => put(&mut e, "type", "TRUTH_TABLE_CHART"),
+        // To others it is a chart: how files mark such a table is not known.
+        Form::States if was.form != c.form => put(&mut e, "tag", c.form.block()),
+        Form::Diagram if was.form != c.form => ["type", "tag"].iter().for_each(|k| drop(&mut e, k)),
+        _ => {}
     }
     if c.initialize != was.initialize {
         put(&mut e, "executeAtInitialization", if c.initialize { "1" } else { "0" });
@@ -509,6 +548,14 @@ impl Writer<'_> {
                 _ => {}
             }
         }
+        if s.atom || s.kind == Kind::Diagram {
+            let x = part(&mut e, "simulink");
+            put(x, if s.atom { "isComponent" } else { "isSimulinkFcn" }, "1");
+            put(x, "blockName", &self.c.path(i));
+            if before.map_or(!s.map.is_empty(), |b| b.map != s.map) {
+                put(x, "mappingInfo", &s.map.iter().map(|(a, b)| format!("{a} = {b}")).collect::<Vec<_>>().join("; "));
+            }
+        }
         self.children(&mut e, Some(i));
         e
     }
@@ -591,7 +638,13 @@ impl Writer<'_> {
             if new || changed(|d| &d.ty) {
                 let t = part(p, "type");
                 let known = TYPES.iter().find(|t| t.1 == d.ty);
-                put(t, "method", if d.ty.is_empty() { "SF_INHERITED_TYPE" } else { "SF_BUILT_IN_TYPE" });
+                put(t, "method", match d.ty.trim() {
+                    "" => "SF_INHERITED_TYPE",
+                    _ if known.is_some() => "SF_BUILT_IN_TYPE",
+                    t if t.starts_with("Enum:") => "SF_ENUM_TYPE",
+                    t if t.starts_with("Bus:") => "SF_STRUCT_TYPE",
+                    _ => "SF_FIXPT_TYPE",
+                });
                 put(t, "primitive", known.map_or("SF_DOUBLE_TYPE", |t| t.0));
             }
             if new {
@@ -608,8 +661,12 @@ impl Writer<'_> {
         if d.continuous != before.is_some_and(|b| b.continuous) {
             put(&mut e, "updateMethod", if d.continuous { "CONTINUOUS_UPDATE" } else { "DISCRETE_UPDATE" });
         }
-        if let Some(a) = d.active {
-            put(part(&mut e, "outputState"), "SSID", &self.c.states[a].id.to_string());
+        if d.told() {
+            let o = part(&mut e, "outputState");
+            put(o, "SSID", &d.active.map_or(0, |a| self.c.states[a].id).to_string());
+            if tells(o) != d.tells {
+                put(o, "monitoringMode", ["SelfActivity", "ChildActivity", "LeafStateActivity"][d.tells as usize]);
+            }
         }
         e
     }
@@ -847,6 +904,16 @@ mod tests {
     const U: &str = "0 1 1 1 -1 0";
     /// By hand: 3n + 10n + 100 or 200, with n counting the times that On was entered.
     const Y: &str = "[0 113 113 113 213 213]";
+    #[test]
+    fn states_with_diagrams_are_refused() {
+        let x = r#"<chart id="1"><Children><state SSID="1"><P Name="labelString">A</P><P Name="type">OR_STATE</P><simulink><P Name="blockName">A</P><P Name="other">7</P></simulink></state></Children></chart>"#;
+        let e = tree::xml(x.as_bytes()).unwrap();
+        let c = import(&e);
+        assert!(c.states[0].entry.contains("not supported"));
+        // Written again, it is what it was.
+        let o = part_of(&export(&c, Some(&e), "c", 1, None).0, "1");
+        assert_eq!((o.get("labelString"), o.first("simulink").and_then(|s| s.get("other"))), (Some("A"), Some("7")));
+    }
     #[test]
     fn charts_of_slx_files() {
         let dir = std::env::temp_dir().join(format!("rustlab_charts_{}", std::process::id()));

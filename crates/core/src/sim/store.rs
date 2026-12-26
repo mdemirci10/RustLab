@@ -38,7 +38,7 @@ impl Reading<'_> {
         };
         let func = match get("SFBlockType") {
             Some("MATLAB Function" | "Embedded MATLAB") => Some("MATLABFunction"),
-            Some("Chart") => Some("Chart"),
+            Some("Chart" | "State Transition Table" | "Truth Table") => Some("Chart"),
             // As older versions mark charts and functions; which one it is, the machine tells.
             _ if kind == "SubSystem" && get("MaskType") == Some("Stateflow") => Some("Chart"),
             _ => None,
@@ -148,6 +148,12 @@ impl Reading<'_> {
             // The blocks inside tell which port belongs to which name.
             let mut v: Vec<(f64, &str)> = x.all("Block").filter(|b| matches!(b.get("BlockType"), Some("Inport" | "Outport"))).map(|b| (b.get("Port").and_then(|p| p.trim().parse().ok()).unwrap_or(1.0), b.get("Name").unwrap_or(""))).collect();
             v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Subsystems that its functions call, and its atomic subcharts.
+            let mut s = self.system(x, depth + 1)?;
+            (s.lines, s.notes) = (vec![], vec![]);
+            s.blocks.retain(|_, b| ["SubSystem", "Chart"].contains(&b.kind.as_str()) || b.link.is_some());
+            s.clean();
+            n.sub = (!s.blocks.is_empty()).then_some(s);
             n.set(slx::PORTS, &v.iter().map(|v| v.1).collect::<Vec<_>>().join(","));
         }
         // Older files put a function's or chart's text in a part of its own; `slx` and `mdl` fill it in.
@@ -416,7 +422,7 @@ impl Writing {
         let mine = |k: &str| own.iter().any(|p| p.name == k);
         let mut data = Elem::new("InstanceData");
         if func || self.slx && b.kind == "Chart" {
-            for (k, v) in [("ErrorFcn", "Stateflow.Translate.translate"), ("PermitHierarchicalResolution", "ExplicitOnly"), ("TreatAsAtomicUnit", "on"), ("RTWSystemCode", "Auto"), ("SFBlockType", if b.kind == "Chart" { "Chart" } else { "MATLAB Function" })] {
+            for (k, v) in [("ErrorFcn", "Stateflow.Translate.translate"), ("PermitHierarchicalResolution", "ExplicitOnly"), ("TreatAsAtomicUnit", "on"), ("RTWSystemCode", "Auto"), ("SFBlockType", if b.kind == "Chart" { super::chart::form(b.get("Chart")).block() } else { "MATLAB Function" })] {
                 e.put(k, v);
             }
             self.charts.push((sid.into(), path.into(), b.clone()));
@@ -475,9 +481,9 @@ impl Writing {
             if self.slx { e.kids.push(p) } else { e.kids.extend(p.kids) }
         }
         e.kids.extend(b.extra.iter().filter(|x| self.slx || x.name != "Port").cloned());
-        if let Some(s) = b.sub.as_ref().filter(|_| b.link.is_none()) {
+        if let Some(s) = b.sub.as_ref().filter(|_| b.link.is_none() && b.kind != "Chart") {
             e.kids.push(self.system(s, &b.name, path));
-        } else if func && !self.slx {
+        } else if func && !self.slx || b.kind == "Chart" && b.sub.is_some() && b.link.is_none() {
             let n = self.charts.len();
             e.kids.push(self.system(&slx::inside(b, n, sid), &b.name, path));
         }

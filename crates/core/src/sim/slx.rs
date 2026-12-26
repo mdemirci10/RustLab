@@ -69,7 +69,10 @@ pub fn read(bytes: &[u8]) -> R<(Model, Notes)> {
         for c in c.all("Chart") {
             each(&mut o.root, &mut |b, _| {
                 if b.sid.is_some() && b.sid.as_deref() == c.attr("SID") {
-                    (b.kind, b.sub, b.params) = ("Chart".into(), None, vec![]);
+                    if b.kind != "Chart" {
+                        (b.kind, b.sub) = ("Chart".into(), None);
+                    }
+                    b.params.clear();
                     c.values().for_each(|(k, v)| b.set(k, v));
                     // Version 0.2.0 gave every event a port.
                     if chart::triggered(b.get("Chart")) {
@@ -194,6 +197,15 @@ pub fn charts(m: &mut Model, s: &Elem) {
         if b.kind == "Chart" {
             let mut c2 = chart::import(c);
             c2.sort_ports(&ports.split(',').collect::<Vec<_>>());
+            // The blocks of functions and atomic subcharts may go by other names in the file.
+            let mut called = vec![];
+            c.walk(&mut |e| if let (Some(i), Some(n)) = (e.get("SSID"), e.first("simulink").and_then(|x| x.get("blockName"))) { called.push((i, plain_name(n))) });
+            for (i, s) in c2.states.iter().enumerate().filter(|s| s.1.atom || s.1.kind == chart::Kind::Diagram) {
+                let Some((_, n)) = called.iter().find(|x| x.0 == s.id.to_string()) else { continue };
+                if let Some(x) = b.sub.as_mut().and_then(|x| x.blocks.values_mut().find(|x| plain_name(&x.name) == *n)) {
+                    x.name = c2.path(i);
+                }
+            }
             b.set("Chart", &c2.to_text());
             if let Some(t) = c.get("sampleTime").filter(|t| !t.trim().is_empty() && c.get("updateMethod").is_some_and(|u| u.contains("DISCRETE"))) {
                 b.set("SampleTime", t);
@@ -373,6 +385,13 @@ pub fn inside(b: &Block, k: usize, sid: &str) -> System {
         }
         s.lines.extend(i.iter().enumerate().map(|(k, id)| Line { from: (*id, 0), to: (f, k) }));
         s.lines.extend(o[..data].iter().enumerate().map(|(k, id)| Line { from: (f, k + 1), to: (*id, 0) }));
+    }
+    if let Some(x) = b.sub.as_ref().filter(|_| b.kind == "Chart") {
+        for (k, b) in x.blocks.values().enumerate() {
+            let mut b = b.clone();
+            b.move_to(600.0, 100.0 + 90.0 * k as f64);
+            s.add(b);
+        }
     }
     // Numbers inside start with the number of the block.
     for (k, b) in s.blocks.values_mut().enumerate() {

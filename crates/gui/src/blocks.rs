@@ -805,10 +805,19 @@ fn chart(d: &Ink, b: &Block) {
     let (i, o) = rustlab_core::sim::chart::names(b.get("Chart"));
     let k = d.k;
     let q = Rect::from_center_size(d.r.center(), d.r.size() * vec2(0.34, 0.6));
-    for (y, x) in [(0.0, 0.0), (0.62, 0.35)] {
-        d.p.rect_stroke(Rect::from_min_size(q.min + q.size() * vec2(x, y), q.size() * vec2(0.65, 0.38)), 2.5 * k, d.stroke(), StrokeKind::Middle);
+    if rustlab_core::sim::chart::form(b.get("Chart")) != Default::default() {
+        // A small table.
+        d.p.rect_stroke(q, 0.0, d.stroke(), StrokeKind::Middle);
+        for f in [0.25, 0.5, 0.75] {
+            d.p.hline(q.x_range(), q.min.y + q.height() * f, d.stroke());
+        }
+        d.p.vline(q.min.x + q.width() * 0.45, q.y_range(), d.stroke());
+    } else {
+        for (y, x) in [(0.0, 0.0), (0.62, 0.35)] {
+            d.p.rect_stroke(Rect::from_min_size(q.min + q.size() * vec2(x, y), q.size() * vec2(0.65, 0.38)), 2.5 * k, d.stroke(), StrokeKind::Middle);
+        }
+        d.p.arrow(q.min + q.size() * vec2(0.4, 0.38), q.size() * vec2(0.18, 0.22), d.stroke());
     }
-    d.p.arrow(q.min + q.size() * vec2(0.4, 0.38), q.size() * vec2(0.18, 0.22), d.stroke());
     for i in 0..b.controls().len() {
         let q = d.place(b, b.in_at(b.ports().0 + i));
         let q = q + (d.r.center() - q).normalized() * 8.0 * k;

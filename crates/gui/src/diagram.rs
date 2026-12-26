@@ -12,6 +12,8 @@ use std::sync::{Arc, OnceLock};
 
 #[path = "chart.rs"]
 mod chart;
+#[path = "chart_table.rs"]
+mod chart_table;
 #[path = "forms.rs"]
 mod forms;
 #[path = "generated.rs"]
@@ -269,6 +271,16 @@ impl Diagram {
         (self.wire, self.joint) = (None, None);
         self.drag = Drag::None;
         self.fit = true;
+        self.around();
+    }
+    /// What lies inside the block of a chart is shown by the chart.
+    fn around(&mut self) {
+        let Some((id, up)) = self.at.split_last() else { return };
+        if self.model.system(up).and_then(|s| s.blocks.get(id)).is_some_and(|b| b.kind == "Chart") {
+            let id = *id;
+            self.at.pop();
+            self.look_inside(id);
+        }
     }
     /// Forget anything that no longer exists.
     fn settle(&mut self) {
@@ -626,6 +638,10 @@ impl Diagram {
                 });
             }
             ui.horizontal(|ui| {
+                let why = self.control.halted.lock().unwrap().clone();
+                if self.paused() && !why.is_empty() {
+                    ui.weak(why);
+                }
                 ui.weak(if self.paused() { "Paused" } else if self.running { "Running…" } else if busy { "Waiting for the command window…" } else { "Ready" });
                 if self.running {
                     ui.weak(format!("T = {}", blocks::number(f64::from_bits(self.control.time.load(Relaxed)))));
@@ -677,10 +693,21 @@ impl Diagram {
     fn chart_ui(&mut self, ui: &mut Ui, mut c: View, busy: bool) {
         let Some(b) = self.sys().blocks.get(&c.id) else { return };
         let path = block_path(&self.path(), b);
-        let active = self.control.values.lock().unwrap().1.get(&path).cloned().unwrap_or_default();
+        // States of an atomic subchart are known to the chart around it.
+        let (mut p, mut pre) = (path.as_str(), String::new());
+        let active: Vec<String> = {
+            let v = self.control.values.lock().unwrap();
+            loop {
+                if let Some(a) = v.1.get(p) {
+                    break a.iter().filter_map(|s| s.strip_prefix(&pre)).map(String::from).collect();
+                }
+                let Some((a, b)) = p.rsplit_once('/') else { break vec![] };
+                (p, pre) = (a, format!("{b}.{pre}"));
+            }
+        };
         self.keys(ui, None, busy);
         let new = c.ui(ui, &active);
-        let id = c.id;
+        let (id, enter) = (c.id, c.enter.take());
         self.chart = Some(c);
         if let Some(t) = new {
             self.change(|s| {
@@ -689,6 +716,11 @@ impl Diagram {
                 }
                 s.tidy();
             });
+        }
+        let inner = enter.and_then(|n| self.sys().blocks.get(&id)?.sub.as_ref()?.blocks.iter().find(|x| x.1.name == n).map(|x| *x.0));
+        if let Some(i) = inner {
+            self.at.push(id);
+            self.look_inside(i);
         }
     }
     /// Ask before losing changes, or close at once.
@@ -885,6 +917,7 @@ impl Diagram {
         if go == Some(self.at.len()) {
             if let Some(c) = self.chart.take() {
                 self.picked = [c.id].into();
+                self.around();
             }
         } else if let Some(n) = go.filter(|n| *n < self.at.len()) {
             let from = self.at[n];

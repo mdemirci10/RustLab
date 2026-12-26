@@ -286,6 +286,8 @@ pub struct Sim {
     pub(super) past: super::solver::Past,
     /// Block, output and node of every signal, to tell what flows in the lines.
     pub(super) ports: Vec<(String, usize, usize)>,
+    /// Subsystems that run when they are called.
+    pub(super) servers: Vec<super::chart_atom::Shared>,
 }
 impl Node {
     pub fn new(op: Op, path: &str, ins: usize) -> Node {
@@ -908,7 +910,17 @@ impl Sim {
 
     // ---- evaluation ----
 
+    /// The first states.
+    pub(super) fn begin(&mut self) -> Vec<f64> {
+        self.start()
+    }
+    /// One step of a subsystem that was called.
+    pub(super) fn once(&mut self, it: &mut Interp, t: f64, x: &mut Vec<f64>) -> R<()> {
+        self.major(it, t, x, &[])?;
+        self.commit(it, t, &[], x)
+    }
     fn major(&mut self, it: &mut Interp, t: f64, x: &mut Vec<f64>, hit: &[bool]) -> R<()> {
+        it.sim.now = t;
         let order = std::mem::take(&mut self.order);
         let r = self.evaluate(it, &order, t, x, Some(hit));
         self.order = order;
@@ -1110,6 +1122,13 @@ impl Sim {
             let nd = &self.nodes[i];
             let mut c = self.ctx(it, nd, t, major, on);
             let r = k.output(&mut c, &In { y: &self.y, ty: &self.ty, ins: &nd.ins }, &mut x[nd.x.clone()], &mut o).map_err(|e| from(&nd.path, e));
+            if major && r.is_ok() {
+                for (n, v) in k.stored() {
+                    let s = self.nodes[i].ins[*n];
+                    let f = self.nodes[s].fit.clone();
+                    self.y[s].iter_mut().zip(v).for_each(|(o, v)| *o = f.as_ref().map_or(*v, |f| f.apply(*v)));
+                }
+            }
             self.nodes[i].op = Op::Kernel(k);
             r
         } else {
@@ -1695,6 +1714,7 @@ impl Sim {
 
     fn start(&mut self) -> Vec<f64> {
         let mut x = vec![0.0; self.nx];
+        self.servers.iter().for_each(|s| s.borrow_mut().reset());
         for i in 0..self.nodes.len() {
             self.reset(i, &mut x);
             self.nodes[i].last = f64::NEG_INFINITY;
@@ -1713,6 +1733,12 @@ impl Sim {
     }
     /// Run from the start to the stop time. `input` gives the model's inputs over time.
     pub fn run(&mut self, it: &mut Interp, input: Option<&(Vec<f64>, Vec<f64>, usize)>) -> R<Outcome> {
+        it.sim.servers = self.servers.clone();
+        let r = self.go(it, input);
+        it.sim.servers.clear();
+        r
+    }
+    fn go(&mut self, it: &mut Interp, input: Option<&(Vec<f64>, Vec<f64>, usize)>) -> R<Outcome> {
         self.settings(it)?;
         let get = |s: &Sim, n: &str| s.step_setting(n);
         let (t0, tf) = (get(self, "StartTime")?.unwrap_or(0.0), get(self, "StopTime")?.unwrap_or(10.0));
@@ -1926,8 +1952,13 @@ impl Sim {
     /// Show progress to whoever watches, and wait while the simulation is paused.
     fn watch(&mut self, it: &mut Interp, t: f64, o: &Outcome, w: &mut Watch) -> R<()> {
         let c = it.sim.control.clone();
+        let halt = it.sim.halt.take();
         if !c.live.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if let Some(h) = halt {
+            *c.halted.lock().unwrap() = h;
+            c.pause.store(true, Ordering::Relaxed);
         }
         c.time.store(t.to_bits(), Ordering::Relaxed);
         let held = c.pause.load(Ordering::Relaxed);
@@ -1961,6 +1992,9 @@ impl Sim {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if held {
+            c.halted.lock().unwrap().clear();
         }
         Ok(())
     }

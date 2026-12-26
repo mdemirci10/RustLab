@@ -67,7 +67,7 @@ chk(y, [6 1 4 2 5 3 6 1; 259 1 4 2 4 3 4 1; 259 1 5 2 5 3 5 1]); assert(isequal(
 bad(@() run(sprintf('constant c = 1\nstate A\n en: c = 2;\nend\n-> A\n'), 0), 'constant ''c'' cannot be changed');
 bad(@() run(sprintf('state A\n en: u = 2;\nend\n-> A\n'), 0), 'input ''u'' cannot be changed');
 bad(@() run(sprintf('parameter nowhere\nstate A\nend\n-> A\n'), 0), 'nowhere');
-bad(@() run(sprintf('local z ''fixdt(1,16,2)''\nstate A\nend\n-> A\n'), 0), 'fixdt(1,16,2)');
+bad(@() run(sprintf('local z ''fixdt(1,16;2)''\nstate A\nend\n-> A\n'), 0), 'fixdt(1,16;2)');
 bad(@() run(sprintf('local z (2) = 0\nstate A\n en: z = [1 2 3];\nend\n-> A\n'), 0), 'size of ''z'' changed');
 bad(@() run(sprintf('state A\n en: undefined_thing(3);\nend\n-> A\n'), 0), 'undefined_thing');
 
