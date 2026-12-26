@@ -127,6 +127,11 @@ set_param('m', 'SystemTargetFile', 'ert.tlc', 'GenCodeOnly', 'on'); r = make('m'
 mk('m', {s1; {['*// "x"' newline '%d\'], [M 'Gain'], 'Gain', '2'}; {'int', [M 'Bias'], 'Bias', '1'}; {'main', [M 'Abs']}; {'1 a', [C 'Integrator']}; {'m_step', [Z 'Memory']}; {char([287 252 351]), 'User-Defined Functions/MATLAB Function', 'Script', sprintf('function double = f(int)\ndouble = int + 1;\nend')}}, ...
   {'s/1', ['*// "x"' newline '%d\/1']; ['*// "x"' newline '%d\/1'], 'int/1'; 'int/1', 'main/1'; 'main/1', '1 a/1'; '1 a/1', 'm_step/1'; 'm_step/1', [char([287 252 351]) '/1']}, {'1 a/1', 'm_step/1', [char([287 252 351]) '/1']}); cg('m');
 
+% --- System objects: the state after 31 steps by hand, and the program ---
+mk('m', {{'s', 'Sources/Sine Wave', 'SampleTime', '0.1', 'Amplitude', '[1 2]'}; {'o', 'User-Defined Functions/MATLAB System', 'System', 'Recent', 'Gain', '3'}}, {'s/1', 'o/1'}, {'o/1', 'o/2'}); set_param('m', 'Solver', 'FixedStepDiscrete', 'FixedStep', '0.1', 'StopTime', '3', 'SaveFormat', 'Array');
+h = Recent; h.Gain = 3; y = []; for k = 1:31, [v, n] = step(h, sin(0.1*(k-1))*[1; 2]); y(k, :) = [v' n]; end
+a = sim('m'); assert(max(max(abs(a.yout - y))) < 1e-14); cg('m');
+
 % --- what is refused names the block ---
 set_param('m', 'Solver', 'ode45'); bad(@() rtwbuild('m'), 'fixed-step'); bad(@() rtwbuild('nobody'), 'nobody');
 mk('m', {s1; {'x y', 'User-Defined Functions/MATLAB Function', 'Script', sprintf('function y = f(u)\ny = rand + u;\nend')}}, {'s/1', 'x y/1'}, {'x y/1'}); bad(@() make('m'), 'm/x y');

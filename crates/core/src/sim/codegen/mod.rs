@@ -14,6 +14,7 @@ mod ops;
 pub(super) mod program;
 mod rates;
 pub(super) mod runtime;
+mod object;
 mod sfun;
 mod rust;
 

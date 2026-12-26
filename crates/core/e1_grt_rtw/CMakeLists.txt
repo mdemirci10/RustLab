@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.10)
+project(e1 C)
+set(CMAKE_C_STANDARD 99)
+add_executable(e1 e1.c e1_data.c grt_main.c)
+if(NOT MSVC)
+  target_compile_options(e1 PRIVATE -ffp-contract=off)
+  target_link_libraries(e1 m)
+endif()

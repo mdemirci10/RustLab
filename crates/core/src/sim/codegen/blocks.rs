@@ -3,7 +3,7 @@
 use super::program::*;
 use super::matlab;
 use super::ops::*;
-use crate::sim::kernel::{Edge, Kernel, Ty};
+use crate::sim::kernel::{Calls, Edge, Kernel, Ty};
 use crate::sim::make::{self, Args};
 use crate::sim::more::{self, Pick};
 use crate::value::*;
@@ -76,7 +76,12 @@ impl Gen<'_> {
             return self.fail(i, "physical networks are not supported in generated code. The block belongs to one; build the model from ordinary blocks instead.");
         }
         if kind == "MATLABSystem" {
-            return self.fail(i, "System objects are not supported in generated code. Use a MATLAB Function block.");
+            let c = k.calls()[0];
+            let u: Vec<Value> = nd.ins.iter().map(|k| s.ty[*k].value(&vec![0.0; s.ty[*k].len()])).collect();
+            let f = super::object::function(self.it, &c.fixed[0].1.str()?, &c.fixed[1].1, &u, c.outs).or_else(|e| self.fail(i, &e.msg))?;
+            let mut step = Calls::new(f, c.outs);
+            (step.keeps, step.ty) = (true, c.ty.clone());
+            return matlab::block(self, i, &step);
         }
         if let Some(m) = k.chart() {
             return crate::sim::chart_run::code::block(self, i, m);
