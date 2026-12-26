@@ -12,6 +12,7 @@ mod hdf5;
 mod images;
 pub mod io;
 mod lang;
+mod learn;
 pub(crate) mod matfile;
 mod math;
 pub mod mex;
@@ -78,6 +79,7 @@ pub fn table() -> Table {
     special::register(&mut t);
     toolbox::register(&mut t);
     vision::register(&mut t);
+    learn::register(&mut t);
     crate::sim::commands::register(&mut t);
     t
 }

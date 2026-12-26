@@ -1178,11 +1178,18 @@ function y = glmval(b, X, link, varargin)
 end
 function m = fitlm(X, varargin)
     % fitlm(X, y, model), fitlm(table) or fitlm(table, formula)
+    [X, y, names, yname, model, varargin] = lminput_(X, varargin{:});
+    o = testopts_(struct('varnames', {{}}, 'intercept', true, 'weights', [], 'exclude', [], 'robustopts', 'off'), varargin); if ~isempty(o.varnames), names = cellstr(o.varnames(1:end-1)); yname = char(o.varnames{end}); end
+    y = double(y(:)); if size(X, 1) ~= numel(y), error('stats:fitlm:InputSizeMismatch', 'The predictors and the response must have the same number of observations.'); end
+    m = LinearModel(X, y, lmterms_(model, names, o.intercept), names, yname, o);
+end
+function [X, y, names, yname, model, rest] = lminput_(X, varargin)
+    % (X, y, model), (table) or (table, formula), then options
     names = {}; model = 'linear'; y = []; cat_ = {}; formula = '';
     if isnumeric(X) || islogical(X)
         if isempty(varargin), error('MATLAB:minrhs', 'Not enough input arguments.'); end
         y = varargin{1}; varargin(1) = []; if isrow(X) && ~isscalar(X), X = X.'; end, yname = 'y'; names = arrayfun(@(k) sprintf('x%d', k), 1:size(X, 2), 'UniformOutput', false); X = double(X);
-        if ~isempty(varargin) && ~any(strcmpi(varargin{1}, {'VarNames', 'Intercept', 'Weights', 'Exclude', 'RobustOpts'})), model = varargin{1}; varargin(1) = []; end
+        if ~isempty(varargin) && ~any(strcmpi(varargin{1}, {'VarNames', 'Intercept', 'Weights', 'Exclude', 'RobustOpts', 'Distribution', 'Link', 'BinomialSize', 'Offset', 'DispersionFlag'})), model = varargin{1}; varargin(1) = []; end
     elseif isobject(X) || isstruct(X)
         t = X; if isstruct(t), v = fieldnames(t)'; else, p = t.Properties; v = p.VariableNames; end
         if ~isempty(varargin) && (ischar(varargin{1}) || isstring(varargin{1})) && any(char(varargin{1}) == '~'), formula = char(varargin{1}); varargin(1) = []; elseif ~isempty(varargin) && any(strcmpi(varargin{1}, {'linear', 'quadratic', 'interactions', 'purequadratic', 'constant'})), model = varargin{1}; varargin(1) = []; end
@@ -1190,9 +1197,7 @@ function m = fitlm(X, varargin)
         y = t.(yname); names = v(~strcmp(v, yname)); X = zeros(numel(y), 0); keep = false(size(names)); for k = 1:numel(names), c = t.(names{k}); if (isnumeric(c) || islogical(c)) && iscolumn(c), X(:, end+1) = double(c); keep(k) = true; end, end, names = names(keep);
     else, error('stats:fitlm:input', 'The predictors must be a matrix or a table.');
     end
-    o = testopts_(struct('varnames', {{}}, 'intercept', true, 'weights', [], 'exclude', [], 'robustopts', 'off'), varargin); if ~isempty(o.varnames), names = cellstr(o.varnames(1:end-1)); yname = char(o.varnames{end}); end
-    y = double(y(:)); if size(X, 1) ~= numel(y), error('stats:fitlm:InputSizeMismatch', 'The predictors and the response must have the same number of observations.'); end
-    m = LinearModel(X, y, lmterms_(model, names, o.intercept), names, yname, o);
+    rest = varargin;
 end
 function T = lmterms_(model, names, const)
     % Exponents of the predictors, one row per term
