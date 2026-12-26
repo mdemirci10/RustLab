@@ -5,6 +5,9 @@ use rustlab_core::sim::{Block, Mask};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[path = "parts.rs"]
+pub mod parts;
+
 struct Ink<'a> {
     p: &'a Painter,
     r: Rect,
@@ -161,6 +164,7 @@ pub fn draw(p: &Painter, r: Rect, b: &Block, k: f32, line: Color32, paper: Color
     let (line, paper) = if out == "on" || out == "through" { (line.gamma_multiply(0.4), paper) } else { (line, paper) };
     picture(p, r, b, k, line, paper, shown);
     let d = Ink { p, r, k, line, paper, flip: b.flip, rot: b.rot };
+    parts::labels(&d, b, line);
     match out {
         "on" => {
             p.text(r.left_top() + vec2(3.0, 1.0) * k, Align2::LEFT_TOP, "%", FontId::proportional(11.0 * k), line);
@@ -260,6 +264,9 @@ fn picture(p: &Painter, r: Rect, b: &Block, k: f32, line: Color32, paper: Color3
             }
             return masked(&d, b, &v);
         }
+    }
+    if parts::picture(&d, b) {
+        return;
     }
     match b.kind.as_str() {
         "Gain" | "SliderGain" => {

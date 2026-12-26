@@ -100,8 +100,8 @@ impl System {
         }
         Dom::Any
     }
-    /// Join two physical ports.
-    pub fn join(&mut self, w: Wire) -> R<()> {
+    /// Whether two physical ports can be joined.
+    pub fn may_join(&self, w: Wire) -> R<()> {
         self.check(w.a)?;
         self.check(w.b)?;
         if w.a == w.b {
@@ -117,6 +117,11 @@ impl System {
                 return err("Two outputs of physical signals cannot be connected.");
             }
         }
+        Ok(())
+    }
+    /// Join two physical ports.
+    pub fn join(&mut self, w: Wire) -> R<()> {
+        self.may_join(w)?;
         if !self.wires.iter().any(|x| x.has(w.a) && x.has(w.b)) {
             self.wires.push(w);
         }

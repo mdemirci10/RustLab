@@ -1,0 +1,496 @@
+Model {
+  Name                    "motor_speed"
+  StopTime                "2"
+  Solver                  "ode23t"
+  MaxStep                 "0.01"
+  SimscapeLogType         "all"
+  System {
+    Name                    "motor_speed"
+    Block {
+      BlockType               Step
+      Name                    "Wanted speed"
+      SID                     1
+      Ports                   [0, 1]
+      Position                [40, 95, 70, 125]
+      Time                    "0.5"
+      After                   "60"
+    }
+    Block {
+      BlockType               Sum
+      Name                    "Error"
+      SID                     2
+      Ports                   [2, 1]
+      Position                [110, 100, 130, 120]
+      Inputs                  "|+-"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Controller"
+      SID                     3
+      Ports                   [1, 1]
+      Position                [165, 91, 225, 129]
+      SourceBlock             "simulink/Continuous/PID Controller"
+      SourceType              "PID 1dof"
+      P                       "0.2"
+      I                       "2"
+    }
+    Block {
+      BlockType               Saturate
+      Name                    "Supply limit"
+      SID                     4
+      Ports                   [1, 1]
+      Position                [260, 95, 290, 125]
+      UpperLimit              "24"
+      LowerLimit              "-24"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Volts"
+      SID                     5
+      Ports                   [1, 0, 0, 0, 0, 0, 1]
+      Position                [325, 100, 355, 120]
+      SourceBlock             "nesl_utility/Simulink-PS\nConverter"
+      SourceType              "Simulink-PS Converter"
+      Unit                    "V"
+      AffineConversion        "on"
+      FilteringAndDerivatives "provide"
+      SimscapeFilterOrder     "1"
+      InputFilterTimeConstant ".001"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Driver"
+      SID                     6
+      Ports                   [0, 0, 0, 0, 0, 1, 2]
+      Position                [390, 180, 430, 220]
+      SourceBlock             "fl_lib/Electrical/Electrical Sources/Controlled Voltage Source"
+      SourceType              "Controlled Voltage Source"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Solver"
+      SID                     7
+      Ports                   [0, 0, 0, 0, 0, 0, 1]
+      Position                [250, 255, 310, 295]
+      SourceBlock             "nesl_utility/Solver\nConfiguration"
+      SourceType              "Solver Configuration"
+      DoDC                    "off"
+      UseLocalSolver          "off"
+      LocalSolverSampleTime   ".001"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Ground"
+      SID                     8
+      Ports                   [0, 0, 0, 0, 0, 1]
+      Position                [355, 260, 385, 290]
+      SourceBlock             "fl_lib/Electrical/Electrical Elements/Electrical Reference"
+      SourceType              "Electrical Reference"
+    }
+    Block {
+      BlockType               SubSystem
+      Name                    "Motor"
+      SID                     9
+      Ports                   [0, 0, 0, 0, 0, 2, 2]
+      Position                [500, 165, 560, 225]
+      MaskType                "DC Motor"
+      MaskDescription         "DC motor with permanent magnets: winding, rotor inertia and bearing friction."
+      MaskPromptString        "Armature resistance (Ohm)|Armature inductance (H)|Torque constant (N*m/A)|Rotor inertia (kg*m^2)|Rotor damping (N*m/(rad/s))|Initial speed (rad/s)"
+      MaskStyleString         "edit,edit,edit,edit,edit,edit"
+      MaskVariables           "Ra=@1;La=@2;Km=@3;Jm=@4;Bm=@5;w0=@6;"
+      MaskValueString         "0.6|1e-3|0.1|5e-4|1e-4|0"
+      MaskDisplay             "plot(0.5+0.4*cos(linspace(0,2*pi,40)), 0.5+0.4*sin(linspace(0,2*pi,40)), [0 0], [0 1], [1 1], [0 1]);\ndisp('M');"
+      Mask                    "on"
+      System {
+        Name                    "Motor"
+        Block {
+          BlockType               PMIOPort
+          Name                    "+"
+          SID                     10
+          Ports                   [0, 0, 0, 0, 0, 0, 1]
+          Position                [40, 58, 70, 72]
+          Port                    "1"
+          Side                    "Left"
+        }
+        Block {
+          BlockType               PMIOPort
+          Name                    "-"
+          SID                     11
+          Ports                   [0, 0, 0, 0, 0, 0, 1]
+          Position                [40, 158, 70, 172]
+          Port                    "2"
+          Side                    "Left"
+        }
+        Block {
+          BlockType               Reference
+          Name                    "Ra"
+          SID                     12
+          Ports                   [0, 0, 0, 0, 0, 1, 1]
+          Position                [120, 47, 170, 83]
+          SourceBlock             "fl_lib/Electrical/Electrical Elements/Resistor"
+          SourceType              "Resistor"
+          R                       "Ra"
+          R_unit                  "Ohm"
+        }
+        Block {
+          BlockType               Reference
+          Name                    "La"
+          SID                     13
+          Ports                   [0, 0, 0, 0, 0, 1, 1]
+          Position                [220, 47, 270, 83]
+          SourceBlock             "fl_lib/Electrical/Electrical Elements/Inductor"
+          SourceType              "Inductor"
+          L                       "La"
+          L_unit                  "H"
+          r                       "0"
+          r_unit                  "Ohm"
+          g                       "0"
+          g_unit                  "1/Ohm"
+          i_L                     "0"
+          i_L_unit                "A"
+          i_L_specify             "on"
+          i_L_priority            "High"
+        }
+        Block {
+          BlockType               Reference
+          Name                    "Converter"
+          SID                     14
+          Ports                   [0, 0, 0, 0, 0, 2, 2]
+          Position                [330, 80, 380, 140]
+          SourceBlock             "fl_lib/Electrical/Electrical Elements/Rotational Electromechanical Converter"
+          SourceType              "Rotational Electromechanical Converter"
+          K                       "Km"
+          K_unit                  "V/(rad/s)"
+        }
+        Block {
+          BlockType               Reference
+          Name                    "Rotor"
+          SID                     15
+          Ports                   [0, 0, 0, 0, 0, 1]
+          Position                [470, 40, 510, 80]
+          SourceBlock             "fl_lib/Mechanical/Rotational Elements/Inertia"
+          SourceType              "Inertia"
+          inertia                 "Jm"
+          inertia_unit            "kg*m^2"
+          w                       "w0"
+          w_unit                  "rad/s"
+          w_specify               "on"
+          w_priority              "High"
+        }
+        Block {
+          BlockType               Reference
+          Name                    "Bearing"
+          SID                     16
+          Ports                   [0, 0, 0, 0, 0, 1, 1]
+          Position                [470, 107, 520, 143]
+          SourceBlock             "fl_lib/Mechanical/Rotational Elements/Rotational Damper"
+          SourceType              "Rotational Damper"
+          D                       "Bm"
+          D_unit                  "N*m/(rad/s)"
+        }
+        Block {
+          BlockType               PMIOPort
+          Name                    "R"
+          SID                     17
+          Ports                   [0, 0, 0, 0, 0, 0, 1]
+          Position                [600, 58, 630, 72]
+          BlockMirror             on
+          Port                    "3"
+          Side                    "Right"
+        }
+        Block {
+          BlockType               PMIOPort
+          Name                    "C"
+          SID                     18
+          Ports                   [0, 0, 0, 0, 0, 0, 1]
+          Position                [600, 158, 630, 172]
+          BlockMirror             on
+          Port                    "4"
+          Side                    "Right"
+        }
+        Line {
+          LineType                "Connection"
+          SrcBlock                "Ra"
+          SrcPort                 LConn1
+          DstBlock                "+"
+          DstPort                 RConn1
+        }
+        Line {
+          LineType                "Connection"
+          SrcBlock                "La"
+          SrcPort                 LConn1
+          DstBlock                "Ra"
+          DstPort                 RConn1
+        }
+        Line {
+          LineType                "Connection"
+          SrcBlock                "Converter"
+          SrcPort                 LConn1
+          DstBlock                "La"
+          DstPort                 RConn1
+        }
+        Line {
+          LineType                "Connection"
+          SrcBlock                "Converter"
+          SrcPort                 LConn2
+          DstBlock                "-"
+          DstPort                 RConn1
+        }
+        Line {
+          LineType                "Connection"
+          SrcBlock                "Converter"
+          SrcPort                 RConn2
+          Branch {
+            DstBlock                "Rotor"
+            DstPort                 LConn1
+          }
+          Branch {
+            DstBlock                "Bearing"
+            DstPort                 LConn1
+          }
+          Branch {
+            DstBlock                "R"
+            DstPort                 RConn1
+          }
+        }
+        Line {
+          LineType                "Connection"
+          SrcBlock                "Converter"
+          SrcPort                 RConn1
+          Branch {
+            DstBlock                "Bearing"
+            DstPort                 RConn1
+          }
+          Branch {
+            DstBlock                "C"
+            DstPort                 RConn1
+          }
+        }
+      }
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Gear"
+      SID                     19
+      Ports                   [0, 0, 0, 0, 0, 1, 1]
+      Position                [620, 160, 660, 200]
+      SourceBlock             "fl_lib/Mechanical/Mechanisms/Gear Box"
+      SourceType              "Gear Box"
+      ratio                   "2"
+      ratio_unit              "1"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Load"
+      SID                     20
+      Ports                   [0, 0, 0, 0, 0, 1]
+      Position                [780, 120, 820, 160]
+      SourceBlock             "fl_lib/Mechanical/Rotational Elements/Inertia"
+      SourceType              "Inertia"
+      inertia                 "2e-3"
+      inertia_unit            "kg*m^2"
+      w                       "0"
+      w_unit                  "rad/s"
+      w_specify               "on"
+      w_priority              "High"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Brake"
+      SID                     21
+      Ports                   [0, 0, 0, 0, 0, 1, 2]
+      Position                [700, 235, 740, 275]
+      SourceBlock             "fl_lib/Mechanical/Mechanical Sources/Ideal Torque Source"
+      SourceType              "Ideal Torque Source"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Frame"
+      SID                     22
+      Ports                   [0, 0, 0, 0, 0, 1]
+      Position                [600, 290, 630, 320]
+      SourceBlock             "fl_lib/Mechanical/Rotational Elements/Mechanical Rotational Reference"
+      SourceType              "Mechanical Rotational Reference"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Speed sensor"
+      SID                     23
+      Ports                   [0, 0, 0, 0, 0, 1, 3]
+      Position                [780, 200, 820, 254]
+      SourceBlock             "fl_lib/Mechanical/Mechanical Sensors/Ideal Rotational Motion Sensor"
+      SourceType              "Ideal Rotational Motion Sensor"
+      offset                  "0"
+      offset_unit             "rad"
+    }
+    Block {
+      BlockType               Step
+      Name                    "Brake torque"
+      SID                     24
+      Ports                   [0, 1]
+      Position                [560, 380, 590, 410]
+      Time                    "1.2"
+      After                   "-0.5"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "Torque"
+      SID                     25
+      Ports                   [1, 0, 0, 0, 0, 0, 1]
+      Position                [640, 385, 670, 405]
+      SourceBlock             "nesl_utility/Simulink-PS\nConverter"
+      SourceType              "Simulink-PS Converter"
+      Unit                    "N*m"
+      AffineConversion        "on"
+      FilteringAndDerivatives "provide"
+      SimscapeFilterOrder     "1"
+      InputFilterTimeConstant ".001"
+    }
+    Block {
+      BlockType               Reference
+      Name                    "To rad per s"
+      SID                     26
+      Ports                   [0, 1, 0, 0, 0, 1]
+      Position                [870, 199, 900, 219]
+      SourceBlock             "nesl_utility/PS-Simulink\nConverter"
+      SourceType              "PS-Simulink Converter"
+      Unit                    "rad/s"
+      AffineConversion        "on"
+    }
+    Block {
+      BlockType               Scope
+      Name                    "Speed"
+      SID                     27
+      Ports                   [1, 0]
+      Position                [960, 194, 990, 224]
+    }
+    Line {
+      SrcBlock                "Wanted speed"
+      SrcPort                 1
+      DstBlock                "Error"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "Error"
+      SrcPort                 1
+      DstBlock                "Controller"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "Controller"
+      SrcPort                 1
+      DstBlock                "Supply limit"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "Supply limit"
+      SrcPort                 1
+      DstBlock                "Volts"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "Brake torque"
+      SrcPort                 1
+      DstBlock                "Torque"
+      DstPort                 1
+    }
+    Line {
+      SrcBlock                "To rad per s"
+      SrcPort                 1
+      Branch {
+        DstBlock                "Speed"
+        DstPort                 1
+      }
+      Branch {
+        DstBlock                "Error"
+        DstPort                 2
+      }
+    }
+    Line {
+      LineType                "Connection"
+      SrcBlock                "Driver"
+      SrcPort                 RConn1
+      DstBlock                "Volts"
+      DstPort                 RConn1
+    }
+    Line {
+      LineType                "Connection"
+      SrcBlock                "Motor"
+      SrcPort                 LConn1
+      DstBlock                "Driver"
+      DstPort                 LConn1
+    }
+    Line {
+      LineType                "Connection"
+      SrcBlock                "Motor"
+      SrcPort                 LConn2
+      Branch {
+        DstBlock                "Driver"
+        DstPort                 RConn2
+      }
+      Branch {
+        DstBlock                "Solver"
+        DstPort                 RConn1
+      }
+      Branch {
+        DstBlock                "Ground"
+        DstPort                 LConn1
+      }
+    }
+    Line {
+      LineType                "Connection"
+      SrcBlock                "Gear"
+      SrcPort                 LConn1
+      DstBlock                "Motor"
+      DstPort                 RConn1
+    }
+    Line {
+      LineType                "Connection"
+      SrcBlock                "Frame"
+      SrcPort                 LConn1
+      Branch {
+        DstBlock                "Motor"
+        DstPort                 RConn2
+      }
+      Branch {
+        DstBlock                "Brake"
+        DstPort                 LConn1
+      }
+      Branch {
+        DstBlock                "Speed sensor"
+        DstPort                 RConn3
+      }
+    }
+    Line {
+      LineType                "Connection"
+      SrcBlock                "Gear"
+      SrcPort                 RConn1
+      Branch {
+        DstBlock                "Load"
+        DstPort                 LConn1
+      }
+      Branch {
+        DstBlock                "Brake"
+        DstPort                 RConn2
+      }
+      Branch {
+        DstBlock                "Speed sensor"
+        DstPort                 LConn1
+      }
+    }
+    Line {
+      LineType                "Connection"
+      SrcBlock                "Torque"
+      SrcPort                 RConn1
+      DstBlock                "Brake"
+      DstPort                 RConn1
+    }
+    Line {
+      LineType                "Connection"
+      SrcBlock                "To rad per s"
+      SrcPort                 LConn1
+      DstBlock                "Speed sensor"
+      DstPort                 RConn1
+    }
+  }
+}

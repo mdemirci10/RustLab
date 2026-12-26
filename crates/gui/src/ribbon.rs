@@ -11,9 +11,10 @@ pub enum Tab {
 }
 
 const MODELS_TIP: &str = "Simulink: build and simulate block diagrams";
-const EXAMPLES: [(&str, &str, &str); 2] = [
+const EXAMPLES: [(&str, &str, &str); 3] = [
     ("Bouncing ball", "bouncing_ball", include_str!("../../../examples/bouncing_ball.mdl")),
     ("PID control", "pid_control", include_str!("../../../examples/pid_control.mdl")),
+    ("DC motor", "motor_speed", include_str!("../../../examples/motor_speed.mdl")),
 ];
 const BODY: f32 = 68.0;
 const PLOTS: [(Icon, &str, Need); 14] = [
