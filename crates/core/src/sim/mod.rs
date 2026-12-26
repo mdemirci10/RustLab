@@ -680,6 +680,7 @@ pub const CONFIG: &[Param] = &[
     p("CloseFcn", "", "CloseFcn: before the model is closed"),
     p("Description", "", "Description"),
     c("SystemTargetFile", "grt.tlc", "Kind of C code", &["grt.tlc", "ert.tlc"]),
+    c("TargetLang", "C", "Language of the code", &["C", "Rust"]),
     c("GenCodeOnly", "off", "Generate code only, without building the program", ONOFF),
 ];
 #[derive(Clone, Debug, PartialEq)]

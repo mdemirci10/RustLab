@@ -835,7 +835,7 @@ impl Diagram {
             }
         });
         group(ui, "CODE", |ui| {
-            if big(ui, Icon::Code, "C|Code", !busy, "Generate C code from the model into the current folder, build it if there is a compiler, and show it") {
+            if big(ui, Icon::Code, "Code", !busy, "Generate C or Rust code from the model into the current folder, build it if there is a compiler, and show it") {
                 self.generate();
             }
         });

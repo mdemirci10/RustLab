@@ -1,14 +1,17 @@
-//! C code from block diagrams and functions: `rtwbuild`, `slbuild` and `codegen`.
+//! C and Rust code from block diagrams and functions: `rtwbuild`, `slbuild` and `codegen`.
 //!
 //! `program` lays out a model's program, `ops`, `blocks` and `more` write the code of single
 //! blocks, `matlab` translates functions, `chart` state charts, and `runtime` holds the
-//! small helpers the code uses. The result is plain C99 and needs only the C library.
+//! small helpers the code uses. The result is plain C99 and needs only the C library; `rust`
+//! turns it into a Rust package if that is asked for.
 mod blocks;
+mod clang;
 pub(super) mod matlab;
 mod more;
 mod ops;
 pub(super) mod program;
 pub(super) mod runtime;
+mod rust;
 
 use self::program::*;
 use super::commands;
@@ -32,8 +35,10 @@ pub struct Built {
 }
 fn write(folder: &Path, files: &[(String, String)]) -> R<()> {
     let io = |e: std::io::Error| MError::new("RTW:buildProcess:fileError", format!("Unable to write to '{}': {e}", folder.display()));
-    std::fs::create_dir_all(folder).map_err(io)?;
-    files.iter().try_for_each(|(n, s)| std::fs::write(folder.join(n), s).map_err(io))
+    files.iter().try_for_each(|(n, s)| {
+        let to = folder.join(n);
+        std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(to, s)).map_err(io)
+    })
 }
 /// Compile C files into a program.
 fn compile(folder: &Path, files: &[String], to: &str) -> R<PathBuf> {
@@ -54,6 +59,45 @@ fn compile(folder: &Path, files: &[String], to: &str) -> R<PathBuf> {
         return err_id("RTW:makertw:compile", format!("The generated code could not be compiled.\n{said}"));
     }
     Ok(out)
+}
+/// A tool of Rust, from the path or from where it installs itself.
+fn rust_tool(n: &str) -> Option<PathBuf> {
+    let file = format!("{n}{}", std::env::consts::EXE_SUFFIX);
+    let home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?).join(".cargo")));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).chain(home.map(|h| h.join("bin"))).map(|d| d.join(&file)).find(|f| f.is_file())
+}
+/// Lay out the files of a package with rustfmt, if it is there.
+fn format_rust(folder: &Path, files: &[String]) {
+    if let Some(t) = rust_tool("rustfmt") {
+        let mut c = std::process::Command::new(t);
+        c.current_dir(folder).args(["--edition", "2021", "--quiet"]).args(files.iter().filter(|f| f.ends_with(".rs")));
+        crate::builtins::mex::quiet(&mut c);
+        // Without it the files stay as they were written.
+        let _ = c.output();
+    }
+}
+/// Build a Rust package with cargo, or with the compiler alone.
+fn compile_rust(folder: &Path, name: &str) -> R<PathBuf> {
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let run = |tool: &Path, args: &[&str]| -> R<()> {
+        let mut c = std::process::Command::new(tool);
+        c.current_dir(folder).args(args);
+        crate::builtins::mex::quiet(&mut c);
+        let o = c.output().map_err(|e| MError::new("RTW:makertw:compile", format!("Unable to run '{}': {e}", tool.display())))?;
+        if !o.status.success() {
+            return err_id("RTW:makertw:compile", format!("The generated code could not be compiled.\n{}", String::from_utf8_lossy(&o.stderr).trim()));
+        }
+        Ok(())
+    };
+    if let Some(cargo) = rust_tool("cargo") {
+        run(&cargo, &["build", "--release", "--offline", "--quiet", "--target-dir", "target"])?;
+        return Ok(folder.join("target").join("release").join(exe));
+    }
+    let Some(rustc) = rust_tool("rustc") else { return err_id("RTW:makertw:NoCompiler", "No Rust compiler was found. Install Rust from rustup.rs, then run 'cargo build --release' in the folder.") };
+    run(&rustc, &["--edition", "2021", "-O", "--crate-type", "lib", "--crate-name", name, "src/lib.rs"])?;
+    run(&rustc, &["--edition", "2021", "-O", "--extern", &format!("{name}=lib{name}.rlib"), "src/main.rs", "-o", &exe])?;
+    Ok(folder.join(exe))
 }
 /// The program that runs the model and prints a table of its outputs.
 fn main_file(p: &Program, m: &str, input: Option<&(Vec<f64>, Vec<f64>, usize)>) -> R<String> {
@@ -90,7 +134,7 @@ fn main_file(p: &Program, m: &str, input: Option<&(Vec<f64>, Vec<f64>, usize)>) 
 }
 /// The folder that the code of a model goes to.
 pub fn folder(m: &Model) -> String {
-    format!("{}_{}_rtw", ident(&m.name), if m.get("SystemTargetFile") == Some("ert.tlc") { "ert" } else { "grt" })
+    format!("{}_{}_rtw", ident(&m.name), if m.get("TargetLang") == Some("Rust") { "rust" } else if m.get("SystemTargetFile") == Some("ert.tlc") { "ert" } else { "grt" })
 }
 /// Generate the code of a model into a folder below `dir`, and build the program.
 pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
@@ -121,8 +165,17 @@ pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
     if steps.is_finite() && (steps - steps.round()).abs() > 1e-6 {
         it.warn("RTW:buildProcess:stopTime", "The stop time is not a multiple of the fixed step; the program ends at the last step before it.");
     }
-    let kind = if ert { "ert" } else { "grt" };
     let folder = dir.join(folder(m));
+    let only = only || m.get("GenCodeOnly") == Some("on");
+    if m.get("TargetLang") == Some("Rust") {
+        let files = rust::model(&p, &name, &quiet(&m.name), input.as_ref())?;
+        write(&folder, &files)?;
+        let files: Vec<String> = files.into_iter().map(|f| f.0).collect();
+        format_rust(&folder, &files);
+        let program = if only { Ok(None) } else { compile_rust(&folder, &rust::crate_name(&name)).map(Some) };
+        return finished(it, m, folder, files, program);
+    }
+    let kind = if ert { "ert" } else { "grt" };
     let main = format!("{kind}_main.c");
     let mut files = vec![(format!("{name}.h"), p.header.clone()), (format!("{name}.c"), p.code.clone())];
     let data = !p.data.is_empty();
@@ -137,16 +190,18 @@ pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
     files.push(("Makefile".into(), format!("# Builds the program {name}. -ffp-contract=off keeps the numbers equal to those of the simulation.\nCC ?= cc\nCFLAGS ?= -O2\nCFLAGS += -std=c99 -Wall -Wextra -ffp-contract=off\n\n{name}: {objects}\n\t$(CC) $(CFLAGS) -o $@ {objects} -lm\n\n{objects}: {name}.h rtwtypes.h\n\nclean:\n\trm -f {name} {objects}\n\n.PHONY: clean\n")));
     files.push(("CMakeLists.txt".into(), format!("cmake_minimum_required(VERSION 3.10)\nproject({name} C)\nset(CMAKE_C_STANDARD 99)\nadd_executable({name} {src})\nif(NOT MSVC)\n  target_compile_options({name} PRIVATE -ffp-contract=off)\n  target_link_libraries({name} m)\nendif()\n")));
     write(&folder, &files)?;
-    let mut b = Built { model: m.name.clone(), folder: folder.clone(), files: files.into_iter().map(|f| f.0).collect(), program: None, note: String::new() };
-    if !only && m.get("GenCodeOnly") != Some("on") {
-        match compile(&folder, &list, &name) {
-            Ok(p) => b.program = Some(p),
-            Err(e) if e.id.contains("NoCompiler") => b.note = e.msg,
-            Err(e) => return Err(e),
-        }
-    }
+    let program = if only { Ok(None) } else { compile(&folder, &list, &name).map(Some) };
+    let files = files.into_iter().map(|f| f.0).collect();
+    finished(it, m, folder, files, program)
+}
+fn finished(it: &mut Interp, m: &Model, folder: PathBuf, files: Vec<String>, program: R<Option<PathBuf>>) -> R<Built> {
     it.rescan();
-    Ok(b)
+    let (program, note) = match program {
+        Ok(p) => (p, String::new()),
+        Err(e) if e.id.contains("NoCompiler") => (None, e.msg),
+        Err(e) => return Err(e),
+    };
+    Ok(Built { model: m.name.clone(), folder, files, program, note })
 }
 impl Built {
     pub fn text(&self) -> String {
@@ -162,8 +217,8 @@ impl Built {
         o
     }
 }
-/// C source of a plain function for arguments of given types.
-fn function(it: &mut Interp, name: &str, args: &[Value]) -> R<Vec<(String, String)>> {
+/// Source of a plain function for arguments of given types.
+fn function(it: &mut Interp, name: &str, args: &[Value], rust: bool) -> R<Vec<(String, String)>> {
     let Some(u) = it.declared(name)? else { return err_id("Coder:builtins:Explicit", format!("The function '{name}' was not found.")) };
     if args.len() != u.def.params.len() {
         return err_id("Coder:common:InvalidArgs", format!("'{name}' has {} inputs, but -args gives {}. Give one example for each input: codegen {name} -args {{...}}", u.def.params.len(), args.len()));
@@ -174,6 +229,9 @@ fn function(it: &mut Interp, name: &str, args: &[Value]) -> R<Vec<(String, Strin
     let types = args.iter().map(Ty::of).collect::<R<Vec<_>>>()?;
     let n = ident(name);
     let (proto, code) = matlab::function(it, &s, &n, &u, &types)?;
+    if rust {
+        return rust::function(&code, &n, name);
+    }
     let up = n.to_uppercase();
     let header = format!("/*\n * {n}.h\n * Generated by RustLab from the function '{name}'.\n */\n#ifndef {up}_H\n#define {up}_H\n#include \"rtwtypes.h\"\n\n/* What went wrong, or NULL */\nextern const char_T *{n}_error;\n{proto}\n#endif\n");
     Ok(vec![(format!("{n}.h"), pretty(&header)), (format!("{n}.c"), pretty(&code)), ("rtwtypes.h".into(), pretty(runtime::TYPES))])
@@ -208,7 +266,7 @@ pub(super) fn register(t: &mut Table) {
         ]))
     });
     def!(t, "codegen", 1, 99, |it, a, n| {
-        let (mut name, mut args, mut dir) = (None, vec![], None);
+        let (mut name, mut args, mut dir, mut rust) = (None, vec![], None, false);
         let mut k = 0;
         while k < a.len() {
             let s = a[k].str()?;
@@ -225,7 +283,12 @@ pub(super) fn register(t: &mut Table) {
                     args = c.data.clone();
                 }
                 "-d" => dir = Some(next()?.str()?),
-                "-c" | "-config:lib" | "-config:dll" | "-config:exe" | "-lang:c" | "-std:c99" => {}
+                "-c" | "-config:lib" | "-config:dll" | "-config:exe" | "-std:c99" => {}
+                s if s.to_lowercase().starts_with("-lang:") => match s[6..].to_lowercase().as_str() {
+                    "c" => rust = false,
+                    "rust" => rust = true,
+                    l => return err_id("Coder:common:InvalidOption", format!("Code cannot be generated in the language '{l}'. Use -lang:c or -lang:rust.")),
+                },
                 s if s.starts_with('-') => return err_id("Coder:common:InvalidOption", format!("The option '{s}' of codegen is not supported.")),
                 s if name.is_none() => name = Some(s.trim_end_matches(".m").to_string()),
                 s => return err_id("Coder:common:InvalidOption", format!("Only one function can be translated at a time; '{s}' is one too many.")),
@@ -234,9 +297,12 @@ pub(super) fn register(t: &mut Table) {
         }
         let Some(name) = name else { return err_id("Coder:common:MissingArgument", "Specify a function: codegen fun -args {0}") };
         it.rescan();
-        let files = function(it, &name, &args)?;
-        let folder = std::env::current_dir().unwrap_or_default().join(dir.unwrap_or(format!("codegen/lib/{name}")));
+        let files = function(it, &name, &args, rust)?;
+        let folder = std::env::current_dir().unwrap_or_default().join(dir.unwrap_or(format!("codegen/{}/{name}", if rust { "rust" } else { "lib" })));
         write(&folder, &files)?;
+        if rust {
+            format_rust(&folder, &files.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
+        }
         it.rescan();
         it.out(&format!("Code generation successful: {}\n", folder.display()));
         if n == 0 { Ok(vec![]) } else { one(folder.to_string_lossy().as_ref()) }

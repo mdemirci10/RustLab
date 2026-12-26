@@ -1,6 +1,6 @@
-% C code of models: it is compiled, run, and compared with the simulation at every step.
+% C and Rust code of models: it is compiled, run, and compared with the simulation at every step.
 if ispc || mex('-setup') ~= 0 || system([tool() ' --version > /dev/null 2>&1']) ~= 0, disp('No C compiler: generated code is not tested.'), return, end
-old = cd; d = tempname; mkdir(d); cd(d); done = onCleanup(@() cd(old)); warning('off', 'all');
+rust([]); old = cd; d = tempname; mkdir(d); cd(d); done = onCleanup(@() cd(old)); warning('off', 'all');
 ex = fullfile(fileparts(which('CounterApp')), '..', '..', '..', '..', '..', 'examples');
 s1 = {'s', 'Sources/Sine Wave', 'Frequency', '3'}; s2 = {'v', 'Sources/Sine Wave', 'Frequency', '2', 'Amplitude', '2', 'Phase', '1'}; s3 = {'b', 'Sources/Sine Wave', 'Frequency', '5', 'Bias', '0.2'};
 sw = {'w', 'Sources/Sine Wave', 'Frequency', '[1 2 3]', 'Phase', '[0 1 2]'}; st = {'n', 'Sources/Repeating Sequence Stair', 'OutValues', '[1 3 2 -5 7 12 100.5 -77.5 3.3]', 'tsamp', '0.1'};
@@ -109,7 +109,16 @@ close_system('m', 0);
 % --- plain functions ---
 fid = fopen('addup.m', 'w'); fprintf(fid, 'function [s, m] = addup(x, k)\ns = 0;\nfor i = 1:numel(x), s = s + k*x(i); end\nm = max(x);\nend\n'); fclose(fid);
 t = evalc('codegen addup -args {zeros(1,4), 0}'); assert(contains(t, 'addup'), '%s', t); c = fileread(fullfile('codegen', 'lib', 'addup', 'addup.c')); assert(contains(c, 'addup('))
-bad(@() codegen('addup'), 'args'); bad(@() codegen('nothing_here', '-args', {1}), 'nothing_here');
+bad(@() codegen('addup'), 'args'); bad(@() codegen('nothing_here', '-args', {1}), 'nothing_here'); bad(@() codegen('addup', '-args', {1, 2}, '-lang:ada'), 'ada');
+
+% --- Rust: the same models in one program ---
+mk('m', {s1; {'x', [C 'Integrator']}}, {'s/1', 'x/1'}, {'x/1'}); set_param('m', 'TargetLang', 'Rust'); r = make('m'); assert(contains(r.Folder, 'm_rust_rtw') && isequal(r.Files(:)', {'Cargo.toml', 'src/lib.rs', 'src/main.rs'}))
+c = fileread(fullfile(r.Folder, 'src', 'lib.rs')); assert(contains(c, 'pub fn step(&mut self)') && ~contains(c, 'unsafe {'))
+evalc('codegen addup -args {zeros(1,4), 0} -lang:rust'); c = fileread(fullfile('codegen', 'rust', 'addup', 'src', 'lib.rs')); assert(contains(c, 'pub fn addup('))
+if ~hasrust(), disp('No Rust compiler: Rust code is not tested.'), return, end
+rust('run', {'addup', c, 'let (mut s, mut m) = (0.0, 0.0); addup::addup(&[1.0, 5.0, 2.0, -1.0], 2.0, &mut s, &mut m); assert!(s == 14.0 && m == 5.0);'});
+r = make('m', false); assert(isfile(r.Program)); [q, t] = system(['"' r.Program '" 1']); assert(q == 0 && startsWith(t, 'time,') && numel(strfind(t, newline)) == 12, '%s', t)
+mk('m', {s1; {'x', 'User-Defined Functions/MATLAB Function', 'Script', sprintf('function y = f(u)\nv = [1 2 3]; y = v(round(3*u) + 1);\nend')}}, {'s/1', 'x/1'}, {'x/1'}); set_param('m', 'TargetLang', 'Rust'); r = make('m', false); [q, t] = system(['"' r.Program '"']); assert(q == 1 && contains(t, 'ndex') && ~contains(t, 'panic'), '%s', t)
 
 function pack(in, list)
 % Many blocks side by side, each with its own output.
@@ -144,6 +153,37 @@ r = make(m); c = r.Files(endsWith(r.Files, '.c')); p = fullfile(r.Folder, 'prog'
 o = sim(m); n = size(d, 1); assert(numel(o.tout) == n, '%s: %d steps, not %d', m, n, numel(o.tout));
 y = [o.tout double(o.yout)]; d = d(:, 1:size(y, 2)); % scopes follow the outputs
 e = abs(d - y) ./ max(1, abs(y)); e(d == y | isnan(d) & isnan(y)) = 0; [w, i] = max(max(e, [], 1)); assert(w < 1e-10, '%s: output %d differs by %g', m, i - 1, w);
+rust(m, y);
+end
+function y = hasrust()
+persistent p
+if isempty(p), p = system('rustc --version > /dev/null 2>&1') == 0; end
+y = p;
+end
+function rust(m, y)
+% Keep the Rust code of a model with what it must give; at the end all of them become one program.
+persistent all
+if isempty(m), all = {}; return, end
+if ~hasrust(), return, end
+if ~strcmp(m, 'run')
+  set_param(m, 'TargetLang', 'Rust'); r = make(m); set_param(m, 'TargetLang', 'C');
+  n = numel(all) + 1; d = sprintf('r%d', n); mkdir(d); all{n} = y;
+  put(fullfile(d, 'lib.rs'), fileread(fullfile(r.Folder, 'src', 'lib.rs'))); f = fullfile(d, 'main.rs'); c = fileread(fullfile(r.Folder, 'src', 'main.rs')); c = regexprep(c, 'use \w+::Model;', 'use super::lib::Model;'); c = strrep(c, 'fn main()', 'pub fn main()'); put(f, c); return
+end
+mkdir(y{1}); put(fullfile(y{1}, 'mod.rs'), y{2}); c = sprintf('mod %s;\n', y{1}); d = '';
+for k = 1:numel(all)
+  c = [c sprintf('mod r%d { pub mod lib; pub mod main; }\n', k)]; d = [d sprintf('"r%d" => r%d::main::main(),\n', k, k)];
+end
+put('all.rs', [c sprintf('fn main() {\nmatch std::env::args().nth(1).unwrap().as_str() {\n%s_ => { %s }\n}\n}\n', d, y{3})]);
+[s, t] = system('rustc --edition 2021 -D warnings -C debug-assertions=on -o all all.rs 2>&1'); assert(s == 0, '%s', t);
+[s, t] = system(['"' fullfile(cd, 'all') '" 0 2>&1']); assert(s == 0, '%s', t);
+for k = 1:numel(all)
+  [s, t] = system(sprintf('"%s" r%d > out.csv', fullfile(cd, 'all'), k)); assert(s == 0, '%s', t); d = readmatrix('out.csv'); y = all{k}; d = d(:, 1:size(y, 2));
+  e = abs(d - y) ./ max(1, abs(y)); e(d == y | isnan(d) & isnan(y)) = 0; [w, i] = max(max(e, [], 1)); assert(w < 1e-10, 'Rust %d: output %d differs by %g', k, i - 1, w);
+end
+end
+function put(f, c)
+h = fopen(f, 'w'); fprintf(h, '%s', c); fclose(h);
 end
 function [cc, how] = tool()
 cc = getenv('CC'); if isempty(cc), cc = 'cc'; end
