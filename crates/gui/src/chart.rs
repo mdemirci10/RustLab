@@ -152,7 +152,16 @@ impl View {
         let (a, b) = (v[0], v[v.len() - 1]);
         let (w, h) = (t.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f32, t.lines().count() as f32);
         let m = if v.len() == 2 { a + (b - a) / 2.0 } else { v[v.len() / 2] };
-        let m = m + if (b - a).x.abs() > (b - a).y.abs() { vec2(-w * 2.8, -2.0 - 12.0 * h) } else { vec2(5.0, -6.0 * h) };
+        let level = (b - a).x.abs() > (b - a).y.abs();
+        // Beside a transition the other way, on the side away from it.
+        let t = &self.chart.trans[k];
+        let other = self.chart.trans.iter().position(|o| t.from.is_some() && t.from != Some(t.to) && o.from == Some(t.to) && Some(o.to) == t.from).map(|o| self.chart.curve(o)[1]);
+        let m = m + match other {
+            Some(o) if level && (o[1] as f32) < m.y => vec2(-w * 2.8, 4.0),
+            Some(o) if !level && (o[0] as f32) > m.x => vec2(-w * 5.8 - 3.0, -6.0 * h),
+            _ if level => vec2(-w * 2.8, -2.0 - 12.0 * h),
+            _ => vec2(5.0, -6.0 * h),
+        };
         Some(Rect::from_min_size(m, vec2(w * 5.8, 12.0 * h)))
     }
     fn to_model(&self, p: Pos2) -> Pos2 {

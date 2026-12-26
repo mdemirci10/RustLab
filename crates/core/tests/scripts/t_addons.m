@@ -206,3 +206,12 @@ function y = through(name, p)
     new_system('th'); add_block('built-in/FromWorkspace', 'th/w', 'VariableName', 'sg', 'SampleTime', '1'); add_block(['dsp/' name], 'th/b', p{:}); add_block('built-in/Outport', 'th/y');
     add_line('th', 'w/1', 'b/1'); add_line('th', 'b/1', 'y/1'); o = sim('th', 'StopTime', '40'); y = double(o.yout{1}.Values.Data); close_system('th', 0);
 end
+
+% A pulse counted in samples; its sample time does not matter when it is based on time.
+new_system('pg'); set_param('pg', 'SaveFormat', 'Array', 'Solver', 'FixedStepDiscrete', 'FixedStep', '0.1');
+add_block('simulink/Sources/Pulse Generator', 'pg/p', 'PulseType', 'Sample based', 'Period', '5', 'PulseWidth', '2', 'PhaseDelay', '3', 'SampleTime', '0.1');
+add_block('built-in/Outport', 'pg/y'); add_line('pg', 'p/1', 'y/1');
+o = sim('pg', 'StopTime', '2'); k = (0:20)'; assert(isequal(o.yout, double(k >= 3 & mod(k - 3, 5) < 2)));
+set_param('pg/p', 'PulseType', 'Time based', 'Period', '1', 'PulseWidth', '30', 'PhaseDelay', '0', 'SampleTime', '7');
+o = sim('pg', 'StopTime', '2'); assert(isequal(o.yout, double(mod(k, 10) < 3)));
+close_system('pg', 0);

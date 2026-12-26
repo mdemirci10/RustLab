@@ -442,7 +442,7 @@ fn every_block_draws() {
 #[test]
 fn example_models_open() {
     let mut h = start();
-    for n in ["bouncing_ball", "pid_control", "motor_speed"] {
+    for n in ["bouncing_ball", "pid_control", "motor_speed", "crossing"] {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../examples/{n}.mdl"));
         h.state_mut().open_doc(&p);
         idle(&mut h);
@@ -450,6 +450,17 @@ fn example_models_open() {
         shot(&mut h, n);
         let d = &h.state().diagrams;
         assert_eq!((d.len(), d[0].model.name.as_str(), d[0].model.dirty), (1, n, false), "{}", text(&h));
+        if n == "crossing" {
+            let c = spot(&h, "Crossing", None);
+            click_at(&mut h, c, 2);
+            shot(&mut h, "crossing-chart");
+            h.get_all_by_label("Run").last().unwrap().click();
+            h.run_steps(2);
+            idle(&mut h);
+            assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+            shot(&mut h, "crossing-run");
+            h.state_mut().figs.clear();
+        }
         h.state_mut().close_model(0);
         h.run_steps(2);
     }
