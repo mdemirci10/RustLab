@@ -65,7 +65,9 @@ const TS0: Param = p("SampleTime", "0", "Sample time (0 for continuous)");
 pub(super) const TS: Param = p("SampleTime", "-1", "Sample time (-1 to inherit)");
 
 const OWN_GROUPS: &[&str] = &["Commonly Used", "Continuous", "Discontinuities", "Discrete", "Logic and Bit Operations", "Lookup Tables", "Math Operations", "Model Verification", "Ports & Subsystems", "Signal Attributes", "Signal Routing", "Sinks", "Sources", "User-Defined Functions", CTL, DSP, COM, super::vision::GROUP, FLP];
-pub const GROUPS: &[&str] = &both::<&str, { OWN_GROUPS.len() + super::phys::list::GROUPS.len() }>(OWN_GROUPS, &super::phys::list::GROUPS);
+pub const GROUPS: &[&str] = &both::<&str, { OWN_GROUPS.len() + ADDED_GROUPS.len() }>(OWN_GROUPS, ADDED_GROUPS);
+const AERO_GROUPS: &[&str] = &both::<&str, { super::aero::GROUPS.len() + super::radar::GROUPS.len() }>(super::aero::GROUPS, super::radar::GROUPS);
+const ADDED_GROUPS: &[&str] = &both::<&str, { AERO_GROUPS.len() + super::phys::list::GROUPS.len() }>(AERO_GROUPS, &super::phys::list::GROUPS);
 const CTL: &str = "Control System";
 const DSP: &str = "Signal Processing";
 const COM: &str = "Communications";
@@ -106,7 +108,9 @@ const fn both<T: Copy, const N: usize>(a: &[T], b: &[T]) -> [T; N] {
     o
 }
 /// All blocks, those of physical networks last.
-pub const LIBRARY: &[Spec] = &both::<Spec, { OWN.len() + super::phys::list::SPECS.len() }>(OWN, super::phys::list::SPECS);
+pub const LIBRARY: &[Spec] = &both::<Spec, { OWN.len() + ADDED_BLOCKS.len() }>(OWN, ADDED_BLOCKS);
+const AERO_BLOCKS: &[Spec] = &both::<Spec, { super::aero::SPECS.len() + super::radar::SPECS.len() }>(&super::aero::SPECS, &super::radar::SPECS);
+const ADDED_BLOCKS: &[Spec] = &both::<Spec, { AERO_BLOCKS.len() + super::phys::list::SPECS.len() }>(AERO_BLOCKS, super::phys::list::SPECS);
 const OWN: &[Spec] = &both::<Spec, { SIGNAL_BLOCKS.len() + super::vision::SPECS.len() }>(SIGNAL_BLOCKS, super::vision::SPECS);
 const SIGNAL_BLOCKS: &[Spec] = &[
     // Sources

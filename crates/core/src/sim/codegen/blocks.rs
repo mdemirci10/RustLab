@@ -72,6 +72,9 @@ impl Gen<'_> {
         if nd.src.is_none() {
             return self.fail(i, "physical networks are not supported in generated code. The block belongs to one; build the model from ordinary blocks instead.");
         }
+        if crate::sim::aero::def(kind).is_some() {
+            return self.fail(i, &format!("a block of type '{kind}' is not supported in generated code."));
+        }
         if kind == "MATLABSystem" {
             return self.fail(i, "System objects are not supported in generated code. Use a MATLAB Function block.");
         }

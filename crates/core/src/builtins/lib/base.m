@@ -308,3 +308,55 @@ function mustBeMember(x, set)
         error('MATLAB:validators:mustBeMember', 'Value must be a member of this set: %s.', t(1:end-2));
     end
 end
+function c = pagemtimes(a, ta, b, tb)
+    % Products of the matrices in the first two dimensions; single pages stand for all.
+    if nargin == 2, b = ta; [ta, tb] = deal('none'); elseif nargin ~= 4, error('MATLAB:minrhs', 'pagemtimes takes two arrays, or each with ''none'', ''transpose'' or ''ctranspose''.'); end
+    a = pageturn_(a, ta); b = pageturn_(b, tb);
+    if ndims(a) == 2 && ndims(b) == 2, c = a * b; return; end
+    if size(a, 2) ~= size(b, 1), error('MATLAB:innerdim', 'Incorrect dimensions for matrix multiplication.'); end
+    n = max(ndims(a), ndims(b)); sa = size(a, 3:n); sb = size(b, 3:n);
+    if any(sa ~= sb & sa ~= 1 & sb ~= 1), error('MATLAB:sizeDimensionsMustMatch', 'The pages must have compatible sizes.'); end
+    s = max(sa, sb) .* (sa > 0 & sb > 0); m = size(a, 1); k = size(b, 2); q = size(a, 2);
+    c = reshape(sum(reshape(a, [m q 1 sa]) .* reshape(b, [1 q k sb]), 2), [m k s]);
+end
+function a = pageturn_(a, how)
+    if ~isnumeric(a) && ~islogical(a), error('MATLAB:pagemtimes:Type', 'The arrays must be numeric.'); end
+    p = [2 1 3:ndims(a)];
+    switch how
+        case 'none'
+        case 'transpose', a = permute(a, p);
+        case 'ctranspose', a = conj(permute(a, p));
+        otherwise, error('MATLAB:pagemtimes:Option', 'The option must be ''none'', ''transpose'' or ''ctranspose''.');
+    end
+end
+function [y, m, d, h, mi, s] = datevec(varargin)
+    % Year, month, day, hour, minute and second of day numbers, texts or datetimes.
+    x = varargin{1};
+    if isnumeric(x) && size(x, 2) == 6 && nargin == 1 && all(x(:, 2) <= 12 & x(:, 1) < 1e4), v = double(x);
+    else
+        t = datenum(varargin{:}); t = t(:); n = floor(t); s = round((t - n) * 864e6) / 1e4; n = n + (s >= 86400); s(s >= 86400) = 0;
+        % Days are counted from 1 March of the year 0, in cycles of 400 years.
+        z = n - 61; e = floor(z / 146097); r = z - e * 146097; q = floor((r - floor(r / 1460) + floor(r / 36524) - floor(r / 146096)) / 365);
+        r = r - (365 * q + floor(q / 4) - floor(q / 100)); p = floor((5 * r + 2) / 153); mo = p + 3 - 12 * (p >= 10);
+        v = [q + 400 * e + (mo <= 2), mo, r - floor((153 * p + 2) / 5) + 1, floor(s / 3600), mod(floor(s / 60), 60), mod(s, 60)];
+    end
+    if nargout < 2, y = v; else, y = v(:, 1); m = v(:, 2); d = v(:, 3); h = v(:, 4); mi = v(:, 5); s = v(:, 6); end
+end
+function n = datenum(varargin)
+    x = varargin{1};
+    if ischar(x) || isstring(x) || iscell(x)
+        if nargin > 1, n = datenum(datetime(x, 'InputFormat', varargin{2})); else, n = datenum(datetime(x)); end
+        return
+    end
+    if nargin == 1
+        if ~any(size(x, 2) == [3 6]), n = double(x); return; end
+        x = num2cell(double(x), 1);
+    else, x = cellfun(@double, varargin, 'UniformOutput', false);
+    end
+    if numel(x) ~= 3 && numel(x) ~= 6, error('MATLAB:datenum:Arguments', 'Give year, month and day, and perhaps hour, minute and second.'); end
+    y = x{1}; m = x{2}; y = y + floor((m - 1) / 12); m = mod(m - 1, 12) + 1;
+    if any(m(:) ~= floor(m(:))), error('MATLAB:datenum:Month', 'The month must be a whole number.'); end
+    before = [0 31 59 90 120 151 181 212 243 273 304 334]; b = reshape(before(m), size(m));
+    n = 365 * y + ceil(y / 4) - ceil(y / 100) + ceil(y / 400) + b + (m > 2 & mod(y, 4) == 0 & (mod(y, 100) ~= 0 | mod(y, 400) == 0)) + x{3};
+    if numel(x) == 6, n = n + (x{4} * 3600 + x{5} * 60 + x{6}) / 86400; end
+end

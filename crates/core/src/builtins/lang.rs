@@ -591,10 +591,6 @@ pub fn register(t: &mut Table) {
         }
         one(&*datestr(d, &f))
     });
-    def!(t, "datenum", 1, 6, |it, a, n| {
-        let v: Vec<f64> = if a.len() == 1 { num(&a[0])?.re.clone() } else { a.iter().map(|x| x.scalar()).collect::<R<_>>()? };
-        one(datenum(&v))
-    });
 }
 
 thread_local! {

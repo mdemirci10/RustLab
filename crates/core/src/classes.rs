@@ -396,9 +396,24 @@ const LIB: &[(&str, &str)] = &[
     ("LinearModel", include_str!("builtins/classes/LinearModel.m")),
 ];
 
+/// Files with several classes, and the package these belong to. Each begins with `classdef`.
+const PACKS: &[(&str, &str)] = &[("phased.", include_str!("builtins/classes/phased.m")), ("", include_str!("builtins/classes/tracking.m"))];
+
+/// Name and definition of every class provided by the program.
+fn lib() -> &'static [(String, &'static str)] {
+    static ALL: std::sync::OnceLock<Vec<(String, &str)>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut v: Vec<_> = LIB.iter().map(|x| (x.0.to_string(), x.1)).collect();
+        for (pack, src) in PACKS {
+            let at: Vec<usize> = src.match_indices("\nclassdef ").map(|m| m.0 + 1).chain([src.len()]).collect();
+            v.extend(at.windows(2).map(|w| (format!("{pack}{}", src[w[0]..].split_whitespace().nth(1).unwrap()), &src[w[0]..w[1]])));
+        }
+        v
+    })
+}
 /// Names of the classes provided by the program.
 pub fn lib_names() -> impl Iterator<Item = &'static str> {
-    LIB.iter().map(|x| x.0)
+    lib().iter().map(|x| x.0.as_str())
 }
 
 impl Interp {
@@ -411,7 +426,7 @@ impl Interp {
         if let Some(c) = self.classes.get(n) {
             return Ok(Some(c.clone()));
         }
-        if let Some((name, src)) = LIB.iter().find(|x| x.0 == n) {
+        if let Some((name, src)) = lib().iter().find(|x| x.0 == n) {
             let ctx = Rc::new(FileCtx { lib: true, ..Default::default() });
             let c = self.define(crate::parser::parse(src)?, &ctx, name, vec![])?;
             return Ok(Some(c));
@@ -419,7 +434,7 @@ impl Interp {
         Ok(None)
     }
     pub fn is_lib_class(n: &str) -> bool {
-        LIB.iter().any(|x| x.0 == n)
+        lib().iter().any(|x| x.0 == n)
     }
     pub(crate) fn define(&mut self, mut p: Program, ctx: &Rc<FileCtx>, name: &str, files: Vec<FuncDef>) -> R<Rc<ClassDef>> {
         let ast = p.class.take().ok_or_else(|| MError::new("", "The file must contain a class definition."))?;

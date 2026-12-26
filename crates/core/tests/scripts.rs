@@ -37,3 +37,4 @@ scripts!(control, signal, stats, optim, imaging);
 scripts!(slx, blocks, types, addons, physics);
 scripts!(charts, vision, excel, objects);
 scripts!(ui, mex, sfun, codegen);
+scripts!(aero, radar);
