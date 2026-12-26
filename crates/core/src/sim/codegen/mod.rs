@@ -1,10 +1,11 @@
 //! C code from block diagrams and functions: `rtwbuild`, `slbuild` and `codegen`.
 //!
-//! `program` lays out a model's program, `ops` and `blocks` write the code of single
+//! `program` lays out a model's program, `ops`, `blocks` and `more` write the code of single
 //! blocks, `matlab` translates functions, `chart` state charts, and `runtime` holds the
 //! small helpers the code uses. The result is plain C99 and needs only the C library.
 mod blocks;
 pub(super) mod matlab;
+mod more;
 mod ops;
 pub(super) mod program;
 mod runtime;

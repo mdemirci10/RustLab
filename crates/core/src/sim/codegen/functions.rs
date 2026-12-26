@@ -248,6 +248,11 @@ impl Tr<'_, '_> {
         if let Some(f) = PLAIN.iter().find(|f| f.0 == name) {
             let n = self.one(&a, 0)?;
             if n.im.is_some() {
+                if name == "log" {
+                    let n = self.once(&n);
+                    let (x, y, x2, y2) = (n.num(), n.dim(), n.num(), n.dim());
+                    return Ok(Some(vec![V::Num(Num { im: Some(Rc::new(move |k| format!("atan2({}, {})", y(k), x(k)))), ..Num::new(n.dims.clone(), Class::Double, Rc::new(move |k| format!("log(hypot({}, {}))", x2(k), y2(k)))) })]));
+                }
                 if name != "exp" {
                     return self.fail(&format!("'{name}' of complex numbers is not supported in generated code."));
                 }

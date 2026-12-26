@@ -33,13 +33,13 @@ fn method(how: &str) -> u8 {
 }
 
 impl Gen<'_> {
-    fn args<T>(&mut self, i: usize, f: impl FnOnce(&mut Args) -> R<T>) -> R<T> {
+    pub fn args<T>(&mut self, i: usize, f: impl FnOnce(&mut Args) -> R<T>) -> R<T> {
         let nd = &self.s.nodes[i];
         let Some(src) = nd.src.clone() else { return self.fail(i, "the block is not known to the code generator.") };
         f(&mut Args { it: self.it, b: &src.0, path: &nd.path, vars: &src.1 })
     }
     /// Output number `p` of a block with several.
-    fn part(&self, i: usize, p: usize) -> Named {
+    pub fn part(&self, i: usize, p: usize) -> Named {
         let b = self.s.ty[i].bus.as_ref().unwrap();
         Named { name: format!("{}.{}", self.at[i], members(b)[p]), n: b[p].1.len() }
     }
@@ -400,7 +400,7 @@ impl Gen<'_> {
                 let polar = kind.ends_with("Angle");
                 let how = self.setting(i, "Output");
                 let m = self.uty(i, 0).numel();
-                let re = self.u(i, 0, "i");
+                let re = self.u(i, 0, &at(m, 1, 0));
                 let im = if self.uty(i, 0).complex { self.u(i, 0, &at(m, 1, m)) } else { "0.0".into() };
                 let (p, q) = if polar { (format!("hypot({re}, {im})"), format!("atan2({im}, {re})")) } else { (re, im) };
                 c.major = if how.contains(" and ") {
@@ -541,7 +541,10 @@ impl Gen<'_> {
             }
             "Width" => c.major = self.put(i, "0", &format!("{}.0", self.uty(i, 0).numel())),
             k if k == "Assertion" || k.starts_with("Check") => return self.check(i),
-            _ => return self.fail(i, &format!("blocks of type '{kind}' are not supported in generated code.")),
+            _ => match self.more(i, kind)? {
+                Some(m) => return Ok(m),
+                None => return self.fail(i, &format!("blocks of type '{kind}' are not supported in generated code.")),
+            },
         }
         Ok(c)
     }
