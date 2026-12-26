@@ -64,6 +64,20 @@ fn symbol(d: &Ink, b: &Block, f: &aero::Def) {
             line(&[(0.5, 0.9), (0.5, 0.1)]);
             line(&[(0.1, 0.5), (0.9, 0.5)]);
         }
+        "RectangularWaveform" => line(&[(0.0, 0.8), (0.15, 0.8), (0.15, 0.2), (0.4, 0.2), (0.4, 0.8), (0.7, 0.8), (0.7, 0.2), (0.95, 0.2), (0.95, 0.8)]),
+        "LinearFMWaveform" | "FMCWWaveform" => line(&(0..=60).map(|i| i as f32 / 60.0).map(|x| (x, 0.5 - 0.35 * (tau * (0.5 * x + 3.0 * x * x)).sin())).collect::<Vec<_>>()),
+        "RadarTransmitter" | "ReceiverPreamp" => line(&[(0.1, 0.1), (0.95, 0.5), (0.1, 0.9), (0.1, 0.1)]),
+        "RadarRadiator" | "RadarCollector" => {
+            line(&[(0.1, 0.1), (0.5, 0.45), (0.9, 0.1)]);
+            line(&[(0.5, 0.1), (0.5, 1.0)]);
+        }
+        "CFARDetector" | "CFARDetector2D" => {
+            line(&[(0.0, 0.8), (0.15, 0.65), (0.25, 0.8), (0.4, 0.7), (0.5, 0.1), (0.6, 0.75), (0.75, 0.65), (0.85, 0.8), (1.0, 0.7)]);
+            line(&[(0.0, 0.5), (0.35, 0.5), (0.35, 0.35), (0.65, 0.35), (0.65, 0.5), (1.0, 0.5)]);
+        }
+        "BeamscanEstimator" | "MVDREstimator" | "MUSICEstimator" => {
+            line(&(0..=60).map(|i| i as f32 / 60.0).map(|x| (x, 0.9 - 0.8 * (-((x - 0.3) / 0.05).powi(2)).exp() - 0.6 * (-((x - 0.7) / 0.05).powi(2)).exp())).collect::<Vec<_>>());
+        }
         k if k.starts_with("Controller") => {
             d.text_in(d.r, &format!("K({})", ["v", "v1,v2", "v1,v2,v3"][(k.as_bytes()[10] - b'1') as usize % 3]), 11.0, true);
         }

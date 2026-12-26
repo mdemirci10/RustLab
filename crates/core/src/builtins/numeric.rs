@@ -2,7 +2,7 @@
 use super::array::mean;
 use super::*;
 use crate::linalg as la;
-use crate::ops::{cmul, transpose_t, C};
+use crate::ops::{cdiv, cmul, transpose_t, C};
 
 fn sq(v: &Value) -> R<&Tensor> {
     let t = num(v)?;
@@ -854,7 +854,27 @@ pub fn register(t: &mut Table) {
         let s = StructArr::from_pairs(vec![("R", la::qr(&v).1.into()), ("df", (m as f64 - d as f64 - 1.0).max(0.0).into()), ("normr", r.into())]);
         Ok(vec![Tensor::row(p.re).into(), s.into()])
     });
-    def!(t, "roots", 1, 1, |it, a, n| one(col_c(roots(&num(&a[0])?.re)?)));
+    def!(t, "roots", 1, 1, |it, a, n| {
+        let t = num(&a[0])?;
+        if t.im.is_none() {
+            return one(col_c(roots(&t.re)?));
+        }
+        // Complex coefficients: eigenvalues of the companion matrix, and a zero for each trailing zero.
+        let p: Vec<C> = (0..t.re.len()).map(|i| (t.re[i], t.imag(i))).skip_while(|c| *c == (0.0, 0.0)).collect();
+        let m = p.iter().rposition(|c| *c != (0.0, 0.0)).unwrap_or(0);
+        let (mut re, mut im) = (vec![0.0; m * m], vec![0.0; m * m]);
+        for j in 0..m {
+            let c = cdiv(p[j + 1], p[0]);
+            (re[j * m], im[j * m]) = (-c.0, -c.1);
+            if j + 1 < m {
+                re[j + 1 + j * m] = 1.0;
+            }
+        }
+        let mut r = if m > 0 { la::eig(&Tensor::complex(vec![m, m], re, im))?.0 } else { vec![] };
+        r.sort_by(|a, b| b.0.hypot(b.1).total_cmp(&a.0.hypot(a.1)));
+        r.resize(p.len().saturating_sub(1), (0.0, 0.0));
+        one(col_c(r))
+    });
     def!(t, "poly", 1, 1, |it, a, n| {
         let t = num(&a[0])?;
         let r: Vec<C> = if t.is_vector() { (0..t.re.len()).map(|i| (t.re[i], t.imag(i))).collect() } else { la::eig(t)?.0 };
@@ -874,17 +894,17 @@ pub fn register(t: &mut Table) {
         one(Tensor::complex(vec![1, re.len()], re, im))
     });
     def!(t, "polyder", 1, 1, |it, a, n| {
-        let p = &num(&a[0])?.re;
-        let m = p.len();
-        let d: Vec<f64> = (0..m.saturating_sub(1)).map(|i| p[i] * (m - 1 - i) as f64).collect();
-        one(Tensor::row(if d.is_empty() { vec![0.0] } else { d }))
+        let p = num(&a[0])?;
+        let m = p.re.len();
+        let d = |p: &Vec<f64>| if m < 2 { vec![0.0] } else { (0..m - 1).map(|i| p[i] * (m - 1 - i) as f64).collect() };
+        one(p.im.as_ref().map_or(Tensor::row(d(&p.re)), |im| Tensor::complex(vec![1, m.max(2) - 1], d(&p.re), d(im))))
     });
     def!(t, "polyint", 1, 2, |it, a, n| {
-        let p = &num(&a[0])?.re;
-        let m = p.len();
-        let mut d: Vec<f64> = (0..m).map(|i| p[i] / (m - i) as f64).collect();
-        d.push(a.get(1).map_or(Ok(0.0), |v| v.scalar())?);
-        one(Tensor::row(d))
+        let p = num(&a[0])?;
+        let m = p.re.len();
+        let d = |p: &Vec<f64>, k: f64| (0..m).map(|i| p[i] / (m - i) as f64).chain([k]).collect::<Vec<f64>>();
+        let k = a.get(1).map_or(Ok(0.0), |v| v.scalar())?;
+        one(p.im.as_ref().map_or(Tensor::row(d(&p.re, k)), |im| Tensor::complex(vec![1, m + 1], d(&p.re, k), d(im, 0.0))))
     });
     def!(t, "conv2", 2, 4, |it, a, n| {
         // conv2(u, v, A): columns with u, then rows with v
@@ -950,14 +970,18 @@ pub fn register(t: &mut Table) {
     def!(t, "ifft2", 1, 3, |it, a, n| fft2(&a, true));
     fn shift(it: &mut Interp, a: Vec<Value>, up: bool) -> R<Vec<Value>> {
         let mut v = a[0].clone();
-        for (k, d) in a[0].dims().iter().enumerate() {
+        let only = a.get(1).map(|d| d.scalar()).transpose()?;
+        if only.is_some_and(|d| !(d >= 1.0 && d.fract() == 0.0)) {
+            return err("Dimension argument must be a positive integer scalar.");
+        }
+        for (k, d) in a[0].dims().iter().enumerate().filter(|x| only.is_none_or(|d| d == x.0 as f64 + 1.0)) {
             let s = if up { d.div_ceil(2) } else { d / 2 };
             v = it.call("circshift", vec![v, (s as f64).into(), (k as f64 + 1.0).into()], 1)?.remove(0);
         }
         one(v)
     }
-    def!(t, "fftshift", 1, 1, |it, a, n| shift(it, a, false));
-    def!(t, "ifftshift", 1, 1, |it, a, n| shift(it, a, true));
+    def!(t, "fftshift", 1, 2, |it, a, n| shift(it, a, false));
+    def!(t, "ifftshift", 1, 2, |it, a, n| shift(it, a, true));
 
     // --- data analysis ---
     def!(t, "trapz", 1, 2, |it, a, n| {

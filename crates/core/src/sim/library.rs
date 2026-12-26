@@ -66,7 +66,8 @@ const TS: Param = p("SampleTime", "-1", "Sample time (-1 to inherit)");
 
 const OWN_GROUPS: &[&str] = &["Commonly Used", "Continuous", "Discontinuities", "Discrete", "Logic and Bit Operations", "Lookup Tables", "Math Operations", "Model Verification", "Ports & Subsystems", "Signal Attributes", "Signal Routing", "Sinks", "Sources", "User-Defined Functions", CTL, DSP, COM, FLP];
 pub const GROUPS: &[&str] = &both::<&str, { OWN_GROUPS.len() + ADDED_GROUPS.len() }>(OWN_GROUPS, ADDED_GROUPS);
-const ADDED_GROUPS: &[&str] = &both::<&str, { super::aero::GROUPS.len() + super::phys::list::GROUPS.len() }>(super::aero::GROUPS, &super::phys::list::GROUPS);
+const AERO_GROUPS: &[&str] = &both::<&str, { super::aero::GROUPS.len() + super::radar::GROUPS.len() }>(super::aero::GROUPS, super::radar::GROUPS);
+const ADDED_GROUPS: &[&str] = &both::<&str, { AERO_GROUPS.len() + super::phys::list::GROUPS.len() }>(AERO_GROUPS, &super::phys::list::GROUPS);
 const CTL: &str = "Control System";
 const DSP: &str = "Signal Processing";
 const COM: &str = "Communications";
@@ -108,7 +109,8 @@ const fn both<T: Copy, const N: usize>(a: &[T], b: &[T]) -> [T; N] {
 }
 /// All blocks, those of physical networks last.
 pub const LIBRARY: &[Spec] = &both::<Spec, { SIGNAL_BLOCKS.len() + ADDED_BLOCKS.len() }>(SIGNAL_BLOCKS, ADDED_BLOCKS);
-const ADDED_BLOCKS: &[Spec] = &both::<Spec, { super::aero::SPECS.len() + super::phys::list::SPECS.len() }>(&super::aero::SPECS, super::phys::list::SPECS);
+const AERO_BLOCKS: &[Spec] = &both::<Spec, { super::aero::SPECS.len() + super::radar::SPECS.len() }>(&super::aero::SPECS, &super::radar::SPECS);
+const ADDED_BLOCKS: &[Spec] = &both::<Spec, { AERO_BLOCKS.len() + super::phys::list::SPECS.len() }>(AERO_BLOCKS, super::phys::list::SPECS);
 const SIGNAL_BLOCKS: &[Spec] = &[
     // Sources
     s(SRC, "Constant", "Constant", SQ, "Output a constant value.", &[p("Value", "1", "Constant value"), c("VectorParams1D", "on", "Interpret vector parameters as 1-D", ONOFF), p("SampleTime", "inf", "Sample time")]),

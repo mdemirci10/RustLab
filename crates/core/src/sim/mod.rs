@@ -4,6 +4,7 @@
 //! exposes all of it to programs.
 mod addon;
 pub mod aero;
+pub mod radar;
 mod cfun;
 pub mod chart;
 mod chart_code;

@@ -18,10 +18,10 @@ pub struct Def {
     pub outs: &'static str,
     pub how: &'static str,
 }
-const fn p(name: &'static str, default: &'static str, label: &'static str) -> Param {
+pub(super) const fn p(name: &'static str, default: &'static str, label: &'static str) -> Param {
     Param { name, default, label, choices: &[] }
 }
-const fn c(name: &'static str, default: &'static str, label: &'static str, choices: &'static [&'static str]) -> Param {
+pub(super) const fn c(name: &'static str, default: &'static str, label: &'static str, choices: &'static [&'static str]) -> Param {
     Param { name, default, label, choices }
 }
 #[allow(clippy::too_many_arguments)]
@@ -150,12 +150,12 @@ const VEL: &[&str] = &["ft/s", "m/s", "km/s", "in/s", "km/h", "mph", "kts", "ft/
 /// The entry of a kind of block of these add-on libraries.
 pub fn def(kind: &str) -> Option<&'static Def> {
     static INDEX: std::sync::OnceLock<std::collections::HashMap<&str, &Def>> = std::sync::OnceLock::new();
-    INDEX.get_or_init(|| DEFS.iter().map(|d| (d.spec.kind, d)).collect()).get(kind).copied()
+    INDEX.get_or_init(|| DEFS.iter().chain(super::radar::DEFS).map(|d| (d.spec.kind, d)).collect()).get(kind).copied()
 }
 /// Names of the inputs and outputs as the settings of the block demand them.
 pub fn ports(b: &Block) -> Option<(Vec<&'static str>, Vec<&'static str>)> {
     let f = def(&b.kind)?;
-    let list = |s: &'static str| if s.is_empty() { vec![] } else { s.split(',').collect::<Vec<_>>() };
+    let list = |s: &'static str| if s.is_empty() { vec![] } else { s.split(',').map(|s| s.trim_end_matches('*')).collect::<Vec<_>>() };
     let (mut i, mut o) = (list(f.ins), list(f.outs));
     match (b.kind.as_str(), b.get("mtype")) {
         ("SixDOFEuler" | "SixDOFQuaternion", m) => {
@@ -324,7 +324,7 @@ pub(super) struct Made {
     pub order: Vec<(bool, usize)>,
 }
 impl Made {
-    fn one(k: impl Kernel + 'static, no: usize) -> Made {
+    pub fn one(k: impl Kernel + 'static, no: usize) -> Made {
         Made { main: Box::new(k), late: None, order: (0..no).map(|i| (false, i)).collect() }
     }
 }
@@ -360,6 +360,9 @@ fn noise(a: &mut Args, ts: &str, seeds: &str, n: usize, size: impl Fn(f64) -> Ve
 pub(super) fn make(a: &mut Args, f: &Def, rate: &mut Rate) -> R<Made> {
     let (ins, outs) = ports(a.b).unwrap_or_default();
     let no = outs.len();
+    if !f.how.is_empty() && !f.how.starts_with('@') {
+        return super::radar::make(a, f, rate);
+    }
     if !f.how.is_empty() {
         let mut fixed = vec![];
         for p in f.spec.params {
