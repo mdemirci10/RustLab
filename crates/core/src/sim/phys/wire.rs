@@ -109,7 +109,7 @@ impl System {
         }
         let (a, b) = (self.domain(w.a), self.domain(w.b));
         if a != b && a != Dom::Any && b != Dom::Any {
-            return err(format!("A {} port and a {} port cannot be connected ('{}' and '{}').", a.name(), b.name(), self.blocks[&w.a.0].name, self.blocks[&w.b.0].name));
+            return err(format!("Ports of different kinds cannot be connected: '{}' ({}) and '{}' ({}).", self.blocks[&w.a.0].name, a.name(), self.blocks[&w.b.0].name, b.name()));
         }
         if a == Dom::Signal && b == Dom::Signal {
             let gives = |p: Pin| self.joined(p).iter().any(|q| self.blocks.get(&q.0).and_then(|b| b.conn(q.1, q.2)).is_some_and(|c| c.2));

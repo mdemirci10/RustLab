@@ -193,7 +193,70 @@ near(r.y, min(4, max(-1, u .* (3 * u - 1))) + (u > 0) .* 4 .* u - (u <= 0) .* 2 
 %% diode bridge with a capacitor, against a separate program (classic Runge-Kutta, 2 us)
 r = net('bridge', {[SRC 'AC Voltage Source'], 'V', {'amp', '10', 'frequency', '50'}; [E 'Diode'], 'D1', {}; [E 'Diode'], 'D2', {}; [E 'Diode'], 'D3', {}; [E 'Diode'], 'D4', {}; [E 'Resistor'], 'R', {'R', '100'}; [E 'Capacitor'], 'C', {'C', '1e-4'}; [E 'Electrical Reference'], 'G', {}; 'Solver Configuration', 'S', {}}, ...
     {'V+D1+D3-'; 'V-D2+D4-'; 'D1-D2-R+C+'; 'D3+D4+R-C-GS'}, {'R', 'v'}, 0.1, 'Solver', 'ode15s', 'MaxStep', '1e-4');
-near(interp1(r.t, r.R_v, 0.09:0.001:0.1, 'spline'), [5.575806 5.045198 4.593981 6.736814 8.200146 8.744026 8.318129 7.526554 6.810307 6.162220 5.575806], 2e-6);
+k = r.t > 0.088;
+near(interp1(r.t(k), r.R_v(k), 0.09:0.001:0.1, 'spline'), [5.575806 5.045198 4.593981 6.736814 8.200146 8.744026 8.318129 7.526554 6.810307 6.162220 5.575806], 2e-6);
+
+%% random networks of R, L and C against nodal analysis with complex numbers
+rng(3);
+for trial = 1:60
+    n = randi([2 6]);
+    if bdIsLoaded('z'), close_system('z', 0); end
+    new_system('z');
+    add_block([E 'Electrical Reference'], 'z/G');
+    add_block('Solver Configuration', 'z/S');
+    add_block('Controlled Voltage Source', 'z/V');
+    add_block('Simulink-PS Converter', 'z/X');
+    add_block('built-in/Inport', 'z/u');
+    add_block([E 'Resistor'], 'z/Rs', 'R', '0.7');
+    add_line('z', 'u/1', 'X/1');
+    add_line('z', {'S/RConn1', 'X/RConn1', 'V/LConn1', 'V/RConn2'}, {'G/LConn1', 'V/RConn1', 'Rs/LConn1', 'G/LConn1'});
+    at = cell(1, n + 1);                        % a port on each node; the last one is ground
+    at{1} = 'Rs/RConn1';
+    at{n + 1} = 'G/LConn1';
+    w = 2.3;
+    Y = zeros(n + 1);
+    Y(1, 1) = 1 / 0.7;
+    for k = 1:randi([n 3 * n])
+        q = randi(n + 1, 1, 2);
+        if k < n, q = [k, k + 1]; end
+        if q(1) == q(2), continue, end
+        v = 0.2 + 3 * rand;
+        e = sprintf('E%d', k);
+        val = num2str(v, 17);
+        switch randi(3)
+            case 1, add_block([E 'Resistor'], ['z/' e], 'R', val); y = 1 / v;
+            case 2, add_block([E 'Capacitor'], ['z/' e], 'C', val, 'r', '0'); y = 1i * w * v;
+            case 3, add_block([E 'Inductor'], ['z/' e], 'L', val, 'g', '0'); y = 1 / (1i * w * v);
+        end
+        p = {[e '/LConn1'], [e '/RConn1']};
+        for j = 1:2
+            if isempty(at{q(j)}), at{q(j)} = p{j}; else, add_line('z', at{q(j)}, p{j}); end
+        end
+        Y(q, q) = Y(q, q) + y * [1 -1; -1 1];
+    end
+    add_block('Voltage Sensor', 'z/M');
+    add_block('PS-Simulink Converter', 'z/P');
+    add_block('built-in/Outport', 'z/y');
+    add_line('z', {'M/LConn1', 'M/RConn2', 'M/RConn1'}, {at{n}, 'G/LConn1', 'P/LConn1'});
+    add_line('z', 'P/1', 'y/1');
+    [A, Bm, Cm, D] = linmod('z');
+    H = D;
+    if ~isempty(A), H = D + Cm * ((1i * w * eye(size(A, 1)) - A) \ Bm); end
+    v = Y(1:n, 1:n) \ [1 / 0.7; zeros(n - 1, 1)];
+    assert(abs(H - v(n)) < 1e-12);
+end
+close_system('z', 0);
+
+%% stick-slip and a step-down converter, against a separate program (classic Runge-Kutta)
+r = net('slip', {[MS 'Ideal Translational Velocity Source'], 'U', {}; 'fl_lib/Physical Signals/Sources/PS Constant', 'V', {'constant', '0.1'}; [MT 'Translational Spring'], 'K', {'spr_rate', '100'}; [MT 'Mass'], 'M', {}; [MT 'Translational Friction'], 'F', {'brkwy_frc', '5', 'Col_frc', '3', 'visc_coef', '0.5', 'brkwy_vel', '0.02'}; ...
+    [MT 'Mechanical Translational Reference'], 'G', {}; 'Solver Configuration', 'S', {}}, {'V:R1 U:R1'; 'U:R2 K+'; 'K-M:L1 F+'; 'F-G U:L1 S'}, {'K', 'x'; 'M', 'v'}, 2, 'Solver', 'ode15s', 'MaxStep', '1e-3');
+near(interp1(r.t, r.K_x, 0.2:0.2:2, 'pchip'), [0.019874000 0.039312756 0.055588890 0.022473455 0.013207095 0.032857740 0.051190857 0.038442240 0.007433383 0.026287290], 1e-6);
+near(interp1(r.t, r.M_v, [0.6 0.8 1.6 1.8], 'pchip'), [0.084422276 0.323632885 0.332231650 0.071864468], 1e-5);
+r = net('buck', {[SRC 'DC Voltage Source'], 'V', {'v0', '12'}; [E 'Switch'], 'K', {'R_closed', '10', 'R_closed_unit', 'mOhm', 'G_open', '1e-3'}; [E 'Diode'], 'D', {'Ron', '0.05', 'Goff', '1e-3'}; [E 'Inductor'], 'L', {'L', '1', 'L_unit', 'mH', 'g', '0'}; [E 'Capacitor'], 'C', {'C', '100', 'C_unit', 'uF', 'r', '10', 'r_unit', 'mOhm'}; [E 'Resistor'], 'R', {'R', '5'}; ...
+    [E 'Electrical Reference'], 'G', {}; 'Solver Configuration', 'S', {}; 'simulink/Sources/Pulse Generator', 'P', {'Period', '1e-3', 'PulseWidth', '40'}; 'Simulink-PS Converter', 'X', {}}, ...
+    {'V+K:L2'; 'K:R1 D-L+'; 'L-C+R+'; 'V-D+C-R-GS'; 'X:R1 K:L1'; '>P>X'}, {'L', 'i'; 'R', 'v'}, 5e-3, 'Solver', 'ode15s', 'MaxStep', '1e-5', 'RelTol', '1e-7');
+k = arrayfun(@(t) find(abs(r.t - t) < 1e-9, 1), (1:5) * 1e-3);
+near(r.R_v(k), [5.1956527 3.7894387 4.1448220 4.0527804 4.0764801], 2e-6);
 
 %% subsystems with Connection Ports, masks, files, and grouping
 new_system('deep');
