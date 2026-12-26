@@ -481,6 +481,35 @@ fn models_from_the_toolstrip() {
 }
 
 #[test]
+fn zoom_and_cursors() {
+    let mut h = start();
+    console(&mut h, "t = 0:0.01:10; subplot(2,1,1); plot(t, sin(t), t, 2*t); legend('sine', 'ramp'); subplot(2,1,2); plot(t, cos(t)); grid on");
+    h.run_steps(4);
+    click(&mut h, "Cursors");
+    h.state_mut().figs.get_mut(&1).unwrap().cursors = Some([2.0, 6.0]);
+    h.run_steps(3);
+    shot(&mut h, "figure-cursors");
+    // sine, ramp and cosine at the first cursor, and the mean of the ramp
+    for v in ["0.9093", "4", "-0.41615", "8"] {
+        assert!(h.query_all_by_label(v).next().is_some(), "{v}");
+    }
+    click(&mut h, "Zoom");
+    let r = h.query_all_by_label("Cursors").next().unwrap().rect();
+    let (a, b) = (egui::pos2(r.max.x + 60.0, r.max.y + 200.0), egui::pos2(r.max.x + 160.0, r.max.y + 240.0));
+    h.drag_at(a);
+    h.run_steps(2);
+    h.hover_at(b);
+    h.run_steps(2);
+    h.drop_at(b);
+    h.run_steps(3);
+    shot(&mut h, "figure-zoom");
+    let l = h.state().figs[&1].fig.axes.iter().map(|a| a.lim[0]).collect::<Vec<_>>();
+    assert!(l[0].is_some() && l[0] == l[1], "{l:?}");
+    click(&mut h, "Reset View");
+    assert!(h.state().figs[&1].fig.axes.iter().all(|a| a.lim[0].is_none()));
+}
+
+#[test]
 fn windows_with_controls() {
     let mut h = start();
     h.state_mut().docs[0].text = "f = uifigure('Name', 'App', 'Position', [1 1 420 300]);
