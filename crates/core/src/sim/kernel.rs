@@ -342,6 +342,14 @@ pub trait Kernel {
     fn calls(&self) -> Vec<&Calls> {
         vec![]
     }
+    /// Names of the data stores it works with. They arrive after its other inputs.
+    fn stores(&self) -> Vec<String> {
+        vec![]
+    }
+    /// New contents of these stores after a step, by input.
+    fn stored(&self) -> &[(usize, Vec<f64>)] {
+        &[]
+    }
     fn chart(&self) -> Option<&super::chart::Machine> {
         None
     }

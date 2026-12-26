@@ -349,6 +349,9 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
     if c.continuous {
         return g.fail(i, "charts that run together with the solver (option 'continuous') are not supported in generated code.");
     }
+    if let Some(w) = core.news() {
+        return g.fail(i, &format!("{w} in charts: this is not supported in generated code."));
+    }
     // Everything that is code, and what it asks for.
     let mut all = vec![];
     for w in &core.ways {

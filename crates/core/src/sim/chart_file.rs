@@ -2,15 +2,16 @@
 //! transitions, data and events, in XML (.slx) or as a flat list (.mdl).
 //!
 //! There was no Simulink to compare with: names and values follow what is known of such files.
-use super::chart::{label, word, Chart, Data, Kind, Scope, State, Trans};
+use super::chart::{label, word, Chart, Data, Kind, Scope, State, Tells, Trans};
 use super::chart_code::{tokens, Tok, T};
 use super::store::numbers;
 use super::tree::Elem;
 use std::collections::BTreeMap;
 
-const SCOPES: [(&str, Scope); 11] = [
+const SCOPES: [(&str, Scope); 12] = [
     ("INPUT_DATA", Scope::Input), ("OUTPUT_DATA", Scope::Output), ("LOCAL_DATA", Scope::Local), ("CONSTANT_DATA", Scope::Constant), ("PARAMETER_DATA", Scope::Parameter), ("TEMPORARY_DATA", Scope::Temp),
     ("FUNCTION_INPUT_DATA", Scope::Input), ("FUNCTION_OUTPUT_DATA", Scope::Output), ("INPUT_EVENT", Scope::EventIn), ("LOCAL_EVENT", Scope::EventLocal), ("OUTPUT_EVENT", Scope::EventOut),
+    ("DATA_STORE_MEMORY_DATA", Scope::Store),
 ];
 const EDGES: [(&str, &str); 4] = [("RISING_EDGE_EVENT", "rising"), ("FALLING_EDGE_EVENT", "falling"), ("EITHER_EDGE_EVENT", "either"), ("FUNCTION_CALL_EVENT", "call")];
 const TYPES: [(&str, &str); 9] = [("SF_DOUBLE_TYPE", "double"), ("SF_SINGLE_TYPE", "single"), ("SF_INT8_TYPE", "int8"), ("SF_INT16_TYPE", "int16"), ("SF_INT32_TYPE", "int32"), ("SF_UINT8_TYPE", "uint8"), ("SF_UINT16_TYPE", "uint16"), ("SF_UINT32_TYPE", "uint32"), ("SF_BOOLEAN_TYPE", "boolean")];
@@ -151,13 +152,16 @@ impl<'a> Reader<'a> {
                         Some(t) => t.trim().replace('\'', ""),
                         None => old.and_then(|o| TYPES.iter().find(|t| t.0 == o)).map_or(String::new(), |t| t.1.into()),
                     };
-                    if kind.starts_with("DATA_STORE") || kind.starts_with("IMPORTED") {
+                    if kind.starts_with("IMPORTED") {
                         // Refused with a clear message when the chart is built.
                         d.ty = kind.to_lowercase().trim_end_matches("_data").replace('_', " ");
                     }
                     d.continuous = has(k, "updateMethod", "CONTINUOUS");
-                    if let Some(s) = k.first("outputState").and_then(|s| s.get("SSID")) {
-                        self.active.push((self.o.data.len(), s));
+                    if let Some(s) = k.first("outputState") {
+                        d.tells = tells(s);
+                        if let Some(s) = s.get("SSID").filter(|s| *s != "0") {
+                            self.active.push((self.o.data.len(), s));
+                        }
                     }
                     self.o.data.push(d);
                 }
@@ -172,6 +176,11 @@ impl<'a> Reader<'a> {
     fn find(&self, n: &str) -> Option<usize> {
         self.ids.iter().find(|x| x.0 == n).map(|x| x.1)
     }
+}
+/// What an output for the active state tells.
+fn tells(e: &Elem) -> Tells {
+    let m = e.get("monitoringMode").unwrap_or("").to_lowercase();
+    if m.contains("child") { Tells::Child } else if m.contains("leaf") { Tells::Leaf } else { Tells::Own }
 }
 /// A chart read from a Simulink file.
 pub fn import(c: &Elem) -> Chart {
@@ -591,7 +600,13 @@ impl Writer<'_> {
             if new || changed(|d| &d.ty) {
                 let t = part(p, "type");
                 let known = TYPES.iter().find(|t| t.1 == d.ty);
-                put(t, "method", if d.ty.is_empty() { "SF_INHERITED_TYPE" } else { "SF_BUILT_IN_TYPE" });
+                put(t, "method", match d.ty.trim() {
+                    "" => "SF_INHERITED_TYPE",
+                    _ if known.is_some() => "SF_BUILT_IN_TYPE",
+                    t if t.starts_with("Enum:") => "SF_ENUM_TYPE",
+                    t if t.starts_with("Bus:") => "SF_STRUCT_TYPE",
+                    _ => "SF_FIXPT_TYPE",
+                });
                 put(t, "primitive", known.map_or("SF_DOUBLE_TYPE", |t| t.0));
             }
             if new {
@@ -608,8 +623,12 @@ impl Writer<'_> {
         if d.continuous != before.is_some_and(|b| b.continuous) {
             put(&mut e, "updateMethod", if d.continuous { "CONTINUOUS_UPDATE" } else { "DISCRETE_UPDATE" });
         }
-        if let Some(a) = d.active {
-            put(part(&mut e, "outputState"), "SSID", &self.c.states[a].id.to_string());
+        if d.told() {
+            let o = part(&mut e, "outputState");
+            put(o, "SSID", &d.active.map_or(0, |a| self.c.states[a].id).to_string());
+            if tells(o) != d.tells {
+                put(o, "monitoringMode", ["SelfActivity", "ChildActivity", "LeafStateActivity"][d.tells as usize]);
+            }
         }
         e
     }

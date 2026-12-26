@@ -2,6 +2,8 @@
 //!
 //! ```text
 //! input u                      output y (2,3) int32 = 0     local n = 0     constant c = 5
+//! store A                      the Data Store Memory block called A
+//! output m childof S           name of the active state inside S, as an enumeration; leafof: of the innermost; . is the chart
 //! event E rising               also falling, either, call, local, output, output either
 //! option C                     C as action language; also: initialize, continuous, ports
 //! parallel                     the states inside are all active, in the order given
@@ -36,6 +38,8 @@ pub enum Scope {
     Parameter,
     /// Lives as long as the function or action that uses it.
     Temp,
+    /// The Data Store Memory block with its name.
+    Store,
     /// Signal whose edges are events.
     EventIn,
     /// Sent and received inside the chart.
@@ -55,9 +59,21 @@ impl Scope {
             Scope::Constant => "constant",
             Scope::Parameter => "parameter",
             Scope::Temp => "temporary",
+            Scope::Store => "store",
             _ => "event",
         }
     }
+}
+/// What an output tells about the states.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Tells {
+    /// Whether one is active.
+    #[default]
+    Own,
+    /// The active state inside it, or in the chart.
+    Child,
+    /// The innermost active one.
+    Leaf,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Data {
@@ -75,12 +91,17 @@ pub struct Data {
     pub continuous: bool,
     /// The state whose activity this output tells.
     pub active: Option<usize>,
+    pub tells: Tells,
     /// Number in the file; 0 for new things.
     pub id: u32,
 }
 impl Data {
     pub fn new(name: &str, scope: Scope, init: &str) -> Data {
-        Data { name: name.into(), scope, init: init.into(), owner: None, size: String::new(), ty: String::new(), first: 0, continuous: false, active: None, id: 0 }
+        Data { name: name.into(), scope, init: init.into(), owner: None, size: String::new(), ty: String::new(), first: 0, continuous: false, active: None, tells: Tells::Own, id: 0 }
+    }
+    /// Its value follows from the active states.
+    pub fn told(&self) -> bool {
+        self.active.is_some() || self.tells != Tells::Own
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -508,7 +529,7 @@ impl Chart {
             let plain = !matches!(last, Last::Act(..));
             let inside = up.map(|i| o.states[i].kind);
             match first {
-                "input" | "output" | "local" | "constant" | "parameter" | "temporary" | "event" if plain => {
+                "input" | "output" | "local" | "constant" | "parameter" | "temporary" | "store" | "event" if plain => {
                     let mut d = declare(first, rest).map_err(|m| fail(&m))?;
                     if matches!(d.0.scope, Scope::Input | Scope::Output) && inside.is_some_and(|k| !k.func()) || d.0.scope == Scope::EventIn && up.is_some() {
                         return Err(fail("inputs and outputs belong to the chart or to a function."));
@@ -596,7 +617,7 @@ impl Chart {
                 at.into_iter().zip(v).for_each(|(j, t)| o.trans[j] = t);
             }
         }
-        for (n, d, s) in watch {
+        for (n, d, s) in watch.into_iter().filter(|w| w.2 != ".") {
             o.data[d].active = Some(o.find(&s, None).ok_or_else(|| MError::new("Stateflow:parse", format!("Chart, line {n}: there is no state '{s}'.")))?);
         }
         Ok(o)
@@ -645,7 +666,7 @@ impl Chart {
         self.trans.retain(|t| !gone[t.to] && !lost(t.from) && !lost(t.parent));
         self.data.retain(|d| !lost(d.owner));
         for d in self.data.iter_mut().filter(|d| lost(d.active)) {
-            d.active = None;
+            (d.active, d.tells) = (None, Tells::Own);
         }
         let mut j = 0;
         self.states.retain(|_| { j += 1; !gone[j - 1] });
@@ -669,8 +690,8 @@ impl Chart {
         for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let bad = |m: &str| MError::new("Stateflow:parse", format!("'{l}': {m}"));
             let (k, rest) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
-            if !["input", "output", "local", "constant", "parameter", "temporary", "event"].contains(&k) {
-                return Err(bad("a line starts with input, output, local, constant, parameter, temporary or event."));
+            if !["input", "output", "local", "constant", "parameter", "temporary", "store", "event"].contains(&k) {
+                return Err(bad("a line starts with input, output, local, constant, parameter, temporary, store or event."));
             }
             let (mut d, a) = declare(k, rest.trim()).map_err(|m| bad(&m))?;
             if up.is_some() && matches!(d.scope, Scope::Input | Scope::Output | Scope::EventIn) {
@@ -679,7 +700,7 @@ impl Chart {
             if new.iter().any(|x| x.name == d.name) {
                 return Err(bad("the name is used twice."));
             }
-            if !a.is_empty() {
+            if !a.is_empty() && a != "." {
                 d.active = Some(self.find(&a, None).ok_or_else(|| bad("there is no such state."))?);
             }
             d.owner = up;
@@ -781,8 +802,8 @@ impl Chart {
         if d.continuous {
             o += " continuous";
         }
-        if let Some(a) = d.active {
-            o += &format!(" active {}", self.path(a));
+        if d.told() {
+            o += &format!(" {} {}", ["active", "childof", "leafof"][d.tells as usize], d.active.map_or(".".into(), |a| self.path(a)));
         }
         if d.id > 0 {
             o += &format!(" #{}", d.id);
@@ -929,7 +950,7 @@ fn declare(kind: &str, s: &str) -> Result<(Data, String), String> {
         }
         return Ok((Data { id, ..Data::new(name, scope, v) }, String::new()));
     }
-    let scope = [Scope::Input, Scope::Output, Scope::Local, Scope::Constant, Scope::Parameter, Scope::Temp].into_iter().find(|s| s.word() == kind).unwrap();
+    let scope = [Scope::Input, Scope::Output, Scope::Local, Scope::Constant, Scope::Parameter, Scope::Temp, Scope::Store].into_iter().find(|s| s.word() == kind).unwrap();
     // The value begins at the first `=` outside brackets and quotes.
     let (mut depth, mut quote, mut eq) = (0, false, None);
     for (i, c) in s.char_indices() {
@@ -976,7 +997,15 @@ fn declare(kind: &str, s: &str) -> Result<(Data, String), String> {
                 d.first = next.parse().map_err(|_| "'first' needs a whole number.")?;
                 skip = next.len();
             }
-            "active" => {
+            "active" | "childof" | "leafof" => {
+                if next.is_empty() {
+                    return Err(format!("'{t}' needs the name of a state{}.", if t == "active" { "" } else { ", or a dot for the chart" }));
+                }
+                d.tells = match t.as_str() {
+                    "active" => Tells::Own,
+                    "childof" => Tells::Child,
+                    _ => Tells::Leaf,
+                };
                 skip = next.len();
                 active = next;
             }

@@ -1317,6 +1317,10 @@ pub fn register(t: &mut Table) {
             Ok(())
         })
     });
+    def!(t, "Simulink.defineIntEnumType", 3, 99, |it, a, n| {
+        super::chart_type::int_enum(it, &a)?;
+        Ok(vec![])
+    });
     def!(t, "add_chart_data", 3, 4, |it, a, n| {
         let (name, scope) = (a[1].str()?, a[2].str()?);
         let init = a.get(3).map_or(Ok(String::new()), text)?;
@@ -1330,7 +1334,8 @@ pub fn register(t: &mut Table) {
             "constant" => chart::Scope::Constant,
             "parameter" => chart::Scope::Parameter,
             "temporary" => chart::Scope::Temp,
-            s => return err(format!("Unknown scope '{s}'. Use Input, Output, Local, Constant, Parameter, Temporary, Event, Local event or Call.")),
+            "data store memory" => chart::Scope::Store,
+            s => return err(format!("Unknown scope '{s}'. Use Input, Output, Local, Constant, Parameter, Temporary, Data Store Memory, Event, Local event or Call.")),
         };
         edit_chart(it, &a[0].str()?, |c| {
             if c.data.iter().any(|d| d.name == name) {

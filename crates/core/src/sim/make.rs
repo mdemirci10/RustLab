@@ -154,7 +154,8 @@ struct Builder<'a> {
     scopes: Vec<(String, String)>,
     /// Name, diagram and node of data stores; and blocks that use them.
     stores: Vec<(String, String, usize)>,
-    users: Vec<(String, String, usize, bool)>,
+    /// Readers and writers of data stores: name, place, node, input, and whether it writes only.
+    users: Vec<(String, String, usize, usize, bool)>,
     phys: phys::build::Collect,
     /// Models being built, to notice one that contains itself.
     models: Vec<String>,
@@ -209,12 +210,12 @@ impl Sim {
                 None => return err_id("Simulink:Engine:Goto", format!("No Goto block with the tag '{tag}' is visible from '{}'.", b.s.nodes[*n].path)),
             }
         }
-        for (name, sys, n, write) in &b.users {
+        for (name, sys, n, k, write) in &b.users {
             // The store nearest around the block counts.
             let Some(s) = b.stores.iter().filter(|s| s.0 == *name && within(sys, &s.1)).max_by_key(|s| s.1.len()) else {
                 return err_id("Simulink:Engine:DataStore", format!("No Data Store Memory block named '{name}' is visible from '{}'.", b.s.nodes[*n].path));
             };
-            if *write { b.s.nodes[*n].op = Op::Write(s.2) } else { b.s.nodes[*n].ins[0] = s.2 }
+            if *write { b.s.nodes[*n].op = Op::Write(s.2) } else { b.s.nodes[*n].ins[*k] = s.2 }
         }
         let Builder { mut s, it, phys, .. } = b;
         phys.finish(&mut s)?;
@@ -392,43 +393,7 @@ impl Builder<'_> {
     }
     /// The output data type a block asks for. The best scaling for `v` replaces one left open.
     fn data_type(&mut self, b: &Block, vars: &Vars, path: &str, v: &[f64]) -> R<Option<(Class, Option<Fix>)>> {
-        let s = b.get("OutDataTypeStr").trim();
-        if s.is_empty() || s.starts_with("Inherit") || s.starts_with("Bus:") {
-            return Ok(None);
-        }
-        if s == "boolean" {
-            return Ok(Some((Class::Logical, None)));
-        }
-        if let Some(c) = Class::from_name(s).filter(|c| *c != Class::Char) {
-            return Ok(Some((c, None)));
-        }
-        // An expression, a variable, or the plain name of a type.
-        let r = eval_in(self.it, vars, &format!("typespec_({s})")).or_else(|e| eval_in(self.it, vars, &format!("typespec_('{}')", s.replace('\'', "''"))).map_err(|_| e));
-        let r = match r {
-            Ok(r) => r,
-            Err(e) if e.id == "RustLab:interrupt" => return Err(e),
-            Err(e) => return err_id("Simulink:DataType:Invalid", format!("Error in '{path}': invalid data type '{s}'. {}", e.msg)),
-        };
-        if r.is_text() {
-            return Ok(Class::from_name(&r.str()?).map(|c| (c, None)));
-        }
-        let q = r.tensor()?.re.clone();
-        let mut f = Fix { signed: q[0] != 0.0, bits: q[1] as u32, slope: q[2], bias: q[3] };
-        if f.slope == 0.0 {
-            let top = v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-            let mut e = if top > 0.0 && top.is_finite() { top.log2().floor() as i32 + 1 + f.signed as i32 - f.bits as i32 } else { 0 };
-            // Rounding may carry into one more bit.
-            if e != 0 && (top / 2f64.powi(e)).round() > f.range().1 {
-                e += 1;
-            }
-            f.slope = 2f64.powi(e);
-        }
-        if f.slope == 1.0 && f.bias == 0.0 {
-            if let Some(c) = Class::from_name(&format!("{}int{}", if f.signed { "" } else { "u" }, f.bits)) {
-                return Ok(Some((c, None)));
-            }
-        }
-        Ok(Some((Class::Double, Some(f))))
+        named_type(self.it, vars, b.get("OutDataTypeStr").trim(), path, v)
     }
     fn block(&mut self, id: u32, b: &Block, path: &str, sys: &System, place: &Place, e: &mut Ends) -> R<()> {
         let (mut ni, no) = b.ports();
@@ -1139,7 +1104,14 @@ impl Builder<'_> {
                 if k == "DataStoreRead" {
                     self.s.nodes[n].ins = vec![OPEN_INPUT];
                 }
-                self.users.push((b.get("DataStoreName").into(), parent.clone(), n, k == "DataStoreWrite"));
+                self.users.push((b.get("DataStoreName").into(), parent.clone(), n, 0, k == "DataStoreWrite"));
+            }
+            "Chart" => {
+                let Op::Kernel(m) = &self.s.nodes[n].op else { unreachable!() };
+                for name in m.stores() {
+                    self.users.push((name, parent.clone(), n, self.s.nodes[n].ins.len(), false));
+                    self.s.nodes[n].ins.push(OPEN_INPUT);
+                }
             }
             "Scope" | "XYGraph" => {
                 self.s.scopes.push(ScopeAt { path: path.into(), ins: vec![n] });
@@ -1173,6 +1145,45 @@ impl Builder<'_> {
         }
         Ok(())
     }
+}
+/// The type that a name such as `int8` or an expression such as `fixdt(1,16,4)` stands for; none if it is inherited.
+pub(super) fn named_type(it: &mut Interp, vars: &Vars, s: &str, path: &str, v: &[f64]) -> R<Option<(Class, Option<Fix>)>> {
+    if s.is_empty() || s.starts_with("Inherit") || s.starts_with("Bus:") {
+        return Ok(None);
+    }
+    if s == "boolean" {
+        return Ok(Some((Class::Logical, None)));
+    }
+    if let Some(c) = Class::from_name(s).filter(|c| *c != Class::Char) {
+        return Ok(Some((c, None)));
+    }
+    // An expression, a variable, or the plain name of a type.
+    let r = eval_in(it, vars, &format!("typespec_({s})")).or_else(|e| eval_in(it, vars, &format!("typespec_('{}')", s.replace('\'', "''"))).map_err(|_| e));
+    let r = match r {
+        Ok(r) => r,
+        Err(e) if e.id == "RustLab:interrupt" => return Err(e),
+        Err(e) => return err_id("Simulink:DataType:Invalid", format!("Error in '{path}': invalid data type '{s}'. {}", e.msg)),
+    };
+    if r.is_text() {
+        return Ok(Class::from_name(&r.str()?).map(|c| (c, None)));
+    }
+    let q = r.tensor()?.re.clone();
+    let mut f = Fix { signed: q[0] != 0.0, bits: q[1] as u32, slope: q[2], bias: q[3] };
+    if f.slope == 0.0 {
+        let top = v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let mut e = if top > 0.0 && top.is_finite() { top.log2().floor() as i32 + 1 + f.signed as i32 - f.bits as i32 } else { 0 };
+        // Rounding may carry into one more bit.
+        if e != 0 && (top / 2f64.powi(e)).round() > f.range().1 {
+            e += 1;
+        }
+        f.slope = 2f64.powi(e);
+    }
+    if f.slope == 1.0 && f.bias == 0.0 {
+        if let Some(c) = Class::from_name(&format!("{}int{}", if f.signed { "" } else { "u" }, f.bits)) {
+            return Ok(Some((c, None)));
+        }
+    }
+    Ok(Some((Class::Double, Some(f))))
 }
 fn map1(o: &str) -> Option<fn(f64) -> f64> {
     Some(match o {

@@ -63,3 +63,24 @@ function sysrun_(full, plain)
         plain();
     end
 end
+function s = busvalue_(b)
+    % A structure of zeros with the elements of a bus.
+    if ischar(b) || isstring(b)
+        n = strtrim(regexprep(char(b), '^Bus:', ''));
+        if ~isvarname(n) || ~evalin('base', sprintf('exist(''%s'', ''var'')', n)), error('Simulink:Bus:Object', 'There is no bus object ''%s'' in the workspace.', n); end
+        b = evalin('base', n);
+    end
+    if ~isa(b, 'Simulink.Bus'), error('Simulink:Bus:Object', 'It is not a Simulink.Bus object.'); end
+    s = struct();
+    for k = 1:numel(b.Elements)
+        e = b.Elements(k); t = strtrim(char(e.DataType)); d = e.Dimensions;
+        if isscalar(d), d = [d 1]; end
+        if startsWith(t, 'Bus:'), v = busvalue_(t);
+        elseif any(strcmp(t, {'double', 'single', 'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64'})), v = zeros(d, t);
+        elseif any(strcmp(t, {'boolean', 'logical'})), v = false(d);
+        elseif isvarname(t) && evalin('base', sprintf('exist(''%s'', ''var'') && isa(%s, ''Simulink.Bus'')', t, t)), v = busvalue_(t);
+        else, error('Simulink:Bus:Type', 'The type ''%s'' of the bus element ''%s'' is not supported.', t, e.Name); end
+        s.(e.Name) = v;
+    end
+    if isempty(fieldnames(s)), error('Simulink:Bus:Empty', 'The bus object has no elements.'); end
+end

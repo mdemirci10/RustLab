@@ -2,7 +2,7 @@
 //!
 //! Data of the chart become variables of the function. What needs the chart itself (events,
 //! its functions, `in`, times) becomes a call of `chart_`, which `chart_run` answers.
-use super::chart::{head, opens_text, Chart, Data, Kind, Scope};
+use super::chart::{head, opens_text, Chart, Kind, Scope};
 use super::mask::Vars;
 use crate::interp::{function_from, Interp, UserFunc};
 use crate::value::*;
@@ -170,12 +170,52 @@ pub struct Code {
     /// What it asks of the chart: operations and the numbers they begin with.
     pub asks: Vec<(String, usize)>,
 }
+/// Events that come about by themselves.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Raise {
+    Enter,
+    Exit,
+    Change,
+}
+impl Raise {
+    fn new(w: &str) -> Option<Raise> {
+        Some(match w {
+            "enter" | "en" => Raise::Enter,
+            "exit" | "ex" => Raise::Exit,
+            "change" | "chg" => Raise::Change,
+            _ => return None,
+        })
+    }
+    pub fn word(self) -> &'static str {
+        ["enter", "exit", "change"][self as usize]
+    }
+}
+/// Operators that remember.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Watch {
+    Count,
+    Duration,
+    Edge,
+}
+impl Watch {
+    pub fn edge(self) -> bool {
+        self == Watch::Edge
+    }
+}
 pub struct Compiler<'a> {
     pub it: &'a mut Interp,
     pub c: &'a Chart,
     pub vars: &'a Vars,
     /// Data whose changes are asked for.
     pub changes: bool,
+    /// Tell the chart about every write.
+    pub changing: bool,
+    /// Implicit events asked for: the state or data item.
+    pub raises: Vec<(Raise, usize)>,
+    /// Expressions to look at whenever the chart wakes up, and the state they are seen from.
+    pub watch: Vec<(Watch, String, Option<usize>)>,
+    /// Members of enumerations with their full names; in C they may stand alone.
+    pub members: Vec<(String, String)>,
     st: Option<usize>,
     used: Vec<usize>,
     set: Vec<usize>,
@@ -189,7 +229,7 @@ const TIME: &str = "rl_t";
 type Path<'b> = Vec<&'b str>;
 impl<'a> Compiler<'a> {
     pub fn new(it: &'a mut Interp, c: &'a Chart, vars: &'a Vars) -> Compiler<'a> {
-        Compiler { it, c, vars, changes: false, st: None, used: vec![], set: vec![], made: vec![], fixed: vec![], time: false, own: None }
+        Compiler { it, c, vars, changes: false, changing: false, raises: vec![], watch: vec![], members: vec![], st: None, used: vec![], set: vec![], made: vec![], fixed: vec![], time: false, own: None }
     }
     /// The data item called `n` that is seen from `at`.
     pub fn data(&self, n: &str, at: Option<usize>) -> Option<usize> {
@@ -241,6 +281,30 @@ impl<'a> Compiler<'a> {
         let p = self.path(v, 0);
         let n = p.join(".");
         self.c.find(&n, self.st).filter(|s| p.len() * 2 == v.len() + 1 && self.c.states[*s].kind == Kind::State).ok_or_else(|| MError::new("", format!("there is no state '{n}'.")))
+    }
+    /// The number of an implicit event such as `enter(S)`.
+    fn implicit(&mut self, v: &[Tok]) -> R<Option<usize>> {
+        let Some(r) = v.first().and_then(|t| t.word()).and_then(Raise::new) else { return Ok(None) };
+        if !v.get(1).is_some_and(|t| t.is("(")) || shut(v, 1)? != v.len() {
+            return Ok(None);
+        }
+        let inner = &v[2..v.len() - 1];
+        let i = if r == Raise::Change {
+            let p = self.path(inner, 0);
+            let d = if p.is_empty() { None } else { self.known(&p).filter(|k| k.2 == inner.len() && !self.c.data[k.0].scope.event()) };
+            let d = d.ok_or_else(|| MError::new("", format!("'{}' needs the name of a data item.", v[0].word().unwrap())))?.0;
+            if self.c.data[d].scope == Scope::Input {
+                return err(format!("'change' does not see the input '{}'; use hasChanged({0}).", self.c.data[d].name));
+            }
+            d
+        } else {
+            self.state(inner)?
+        };
+        let k = self.raises.iter().position(|x| *x == (r, i)).unwrap_or_else(|| {
+            self.raises.push((r, i));
+            self.raises.len() - 1
+        });
+        Ok(Some(self.c.data.len() + k))
     }
     /// An expression, or any tokens that are copied as they are.
     fn expr(&mut self, v: &[Tok]) -> R<String> {
@@ -323,6 +387,15 @@ impl<'a> Compiler<'a> {
             }
             return err("ml('...') is not supported; call the function by its name.");
         }
+        if matches!(w, "tick" | "wakeup") && self.own.is_none() && !call(i + 1) && self.workspace(w).is_none() {
+            return plain("chart_('tick',0)");
+        }
+        if w == "et" && self.own.is_none() && !call(i + 1) && self.workspace(w).is_none() && !self.made.iter().any(|m| m == w) {
+            return plain("chart_('elapsed',0,'sec')");
+        }
+        if let (true, None, 1, Some(m)) = (self.c.c, self.workspace(w), p.len(), self.members.iter().find(|m| m.0 == w)) {
+            return Ok((m.1.clone(), 1, 0));
+        }
         if !call(i + 1) || self.own.is_some() {
             if w == "t" && self.own.is_none() && !self.made.iter().any(|m| m == "t") {
                 self.time = true;
@@ -345,11 +418,11 @@ impl<'a> Compiler<'a> {
             "after" | "before" | "at" | "every" | "temporalCount" | "elapsed" => {
                 let unit = args[args.len() - 1];
                 let u = match unit {
-                    [Tok { t: T::Id(u), .. }] if ["sec", "msec", "usec", "tick"].contains(&u.as_str()) => format!("'{u}'"),
-                    _ => match self.known(&self.path(unit, 0)).filter(|k| k.2 == unit.len() && self.c.data[k.0].scope.event()) {
+                    [Tok { t: T::Id(u), .. }] if ["sec", "msec", "usec", "tick", "wakeup"].contains(&u.as_str()) => format!("'{}'", if u == "wakeup" { "tick" } else { u }),
+                    _ => if let Some(e) = self.implicit(unit)? { e.to_string() } else { match self.known(&self.path(unit, 0)).filter(|k| k.2 == unit.len() && self.c.data[k.0].scope.event()) {
                         Some(k) => k.0.to_string(),
                         None => return err(format!("'{}' is not an event, sec, msec, usec or tick.", text(unit))),
-                    },
+                    } },
                 };
                 let counts = matches!(w, "temporalCount" | "elapsed");
                 if args.len() != 2 - counts as usize {
@@ -371,9 +444,33 @@ impl<'a> Compiler<'a> {
                 Ok((format!("chart_('{w}',{d}{x})"), end - i, 0))
             }
             "send" => err("send works as a statement of its own only."),
-            "enter" | "en" | "exit" | "ex" | "change" | "chg" | "wakeup" => err(format!("the implicit event '{w}(...)' is not supported; send an event of your own.")),
-            "duration" | "count" | "rising" | "falling" | "crossing" if self.workspace(w).is_none() && inner.len() > 1 && inner.iter().any(|t| ["<", ">", "<=", ">=", "==", "~=", "!="].iter().any(|o| t.is(o))) => {
-                err(format!("the operator '{w}' is not supported in charts."))
+            "enter" | "en" | "exit" | "ex" | "change" | "chg" => {
+                let e = self.implicit(&v[i..end])?.unwrap();
+                Ok((format!("chart_('is',{e})"), end - i, 0))
+            }
+            "duration" | "count" | "rising" | "falling" | "crossing" if self.workspace(w).is_none() => {
+                if self.st.is_some_and(|s| self.c.states[s].kind.func()) {
+                    return err(format!("'{w}' works in states and on their transitions, not in functions."));
+                }
+                let kind = match w {
+                    "count" => Watch::Count,
+                    "duration" => Watch::Duration,
+                    _ => Watch::Edge,
+                };
+                let scale = match args[1..] {
+                    [] => "1",
+                    [[Tok { t: T::Id(u), .. }]] if kind == Watch::Duration && u == "sec" => "1",
+                    [[Tok { t: T::Id(u), .. }]] if kind == Watch::Duration && u == "msec" => "1e3",
+                    [[Tok { t: T::Id(u), .. }]] if kind == Watch::Duration && u == "usec" => "1e6",
+                    _ => return err(format!("'{w}' needs {}.", if kind == Watch::Duration { "a condition and perhaps sec, msec or usec" } else { "one argument" })),
+                };
+                if args[0].is_empty() {
+                    return err(format!("'{w}' needs an argument."));
+                }
+                let k = self.watch.len();
+                self.watch.push((kind, spaced(args[0]), self.st));
+                let x = if kind.edge() { String::new() } else { format!(",({}),{scale}", self.expr(args[0])?) };
+                Ok((format!("chart_('{w}',{k}{x})"), end - i, 0))
             }
             "getSimulationTime" if inner.is_empty() => {
                 self.time = true;
@@ -423,16 +520,16 @@ impl<'a> Compiler<'a> {
                     Scope::Input => x.owner.is_none(),
                     Scope::Constant | Scope::Parameter => true,
                     s if s.event() => return err(format!("'{}' is an event and takes no value.", x.name)),
-                    _ => x.active.is_some(),
+                    _ => x.told(),
                 };
                 if fixed {
-                    return err(format!("the {} '{}' cannot be changed.", if x.active.is_some() { "active state output" } else { x.scope.word() }, x.name));
+                    return err(format!("the {} '{}' cannot be changed.", if x.told() { "active state output" } else { x.scope.word() }, x.name));
                 }
                 if !self.set.contains(&d) {
                     self.set.push(d);
                 }
                 let n = self.uses(d);
-                Ok(format!("{n} = chart_('set',{d},{n});\n"))
+                Ok(format!("{n} = chart_('set',{d},{n});\n{}", if self.changing { format!("chart_('wrote',{d});\n") } else { String::new() }))
             }
             None => {
                 self.made.push(p[0].into());
@@ -649,6 +746,10 @@ fn text(v: &[Tok]) -> String {
         T::Line => " ",
     }).collect()
 }
+/// Tokens as text that means the same when it is read again.
+fn spaced(v: &[Tok]) -> String {
+    v.iter().map(|t| format!(" {}", text(std::slice::from_ref(t)))).collect::<String>().replace(" .", ".").replace(". ", ".")
+}
 /// How many tokens name the place an assignment writes to.
 fn target(v: &[Tok], c: bool) -> R<usize> {
     let mut i = 1;
@@ -681,25 +782,10 @@ pub fn margins(src: &str, c: bool) -> Vec<String> {
             return dig(&v[1..v.len() - 1], o);
         }
         if let [a, b] = split(v, |t| ["<", ">", "<=", ">=", "==", "~=", "!="].iter().any(|k| t.is(k)))[..] {
-            let s = |v: &[Tok]| v.iter().map(|t| format!(" {}", text(std::slice::from_ref(t)))).collect::<String>().replace(" .", ".").replace(". ", ".");
-            o.push(format!("({})-({})", s(a), s(b)));
+            o.push(format!("({})-({})", spaced(a), spaced(b)));
         }
     }
     let mut o = vec![];
     dig(&v, &mut o);
     o
-}
-/// Class and size that a data item is declared with.
-pub fn class(d: &Data) -> R<Option<Class>> {
-    let t = d.ty.trim();
-    if t.is_empty() || t.starts_with("Inherit") || t.starts_with("Bus:") {
-        return Ok(None);
-    }
-    match t {
-        "boolean" => Ok(Some(Class::Logical)),
-        t => match Class::from_name(t).filter(|c| *c != Class::Char) {
-            Some(c) => Ok(Some(c)),
-            None => err(format!("The data type '{t}' of '{}' is not supported in charts.", d.name)),
-        },
-    }
 }

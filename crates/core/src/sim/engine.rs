@@ -1110,6 +1110,13 @@ impl Sim {
             let nd = &self.nodes[i];
             let mut c = self.ctx(it, nd, t, major, on);
             let r = k.output(&mut c, &In { y: &self.y, ty: &self.ty, ins: &nd.ins }, &mut x[nd.x.clone()], &mut o).map_err(|e| from(&nd.path, e));
+            if major && r.is_ok() {
+                for (n, v) in k.stored() {
+                    let s = self.nodes[i].ins[*n];
+                    let f = self.nodes[s].fit.clone();
+                    self.y[s].iter_mut().zip(v).for_each(|(o, v)| *o = f.as_ref().map_or(*v, |f| f.apply(*v)));
+                }
+            }
             self.nodes[i].op = Op::Kernel(k);
             r
         } else {

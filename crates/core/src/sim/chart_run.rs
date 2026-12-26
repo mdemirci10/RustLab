@@ -1,7 +1,8 @@
 //! How state charts run: the order in which states are left and entered, transitions
 //! tried, and events passed on follows the semantics Stateflow documents.
-use super::chart::{head, label, Chart, Data, Kind, Scope};
-use super::chart_code::{class, margins, Code, Compiler};
+use super::chart::{head, label, Chart, Data, Kind, Scope, Tells};
+use super::chart_code::{margins, Code, Compiler, Raise, Watch};
+use super::chart_type::{declared, define_enum, flat, Shape};
 use super::kernel::{eval_in, Ctx, Edge, Held, In, Kernel, Ty};
 use super::mask::Vars;
 use super::split_top;
@@ -29,17 +30,13 @@ struct Acts {
     exit: Option<Rc<Code>>,
     on: Vec<(Rc<Code>, Rc<Code>)>,
 }
-/// Class and dimensions of a data item, where they are fixed.
-#[derive(Clone, Default)]
-struct Shape {
-    class: Option<Class>,
-    dims: Option<Vec<usize>>,
-}
 enum Many {
     /// `after` and `before`.
     Once,
     /// `every`.
     Often,
+    /// `duration`: counted from when its condition became true.
+    Held(usize),
 }
 /// A time at which a condition changes by itself, counted from when one of the states was entered.
 struct Delay {
@@ -66,6 +63,16 @@ struct Core {
     shapes: Vec<Shape>,
     first: Vec<Value>,
     changes: bool,
+    /// Implicit events in use. Their numbers follow those of the data.
+    raises: Vec<(Raise, usize)>,
+    watches: Vec<Watched>,
+}
+/// An expression that is looked at whenever the chart wakes up: for `count`, `duration` and edges.
+struct Watched {
+    kind: Watch,
+    code: Rc<Code>,
+    /// It counts while one of these is active.
+    from: Vec<usize>,
 }
 #[derive(Clone, Default)]
 struct Now {
@@ -84,6 +91,8 @@ struct Now {
     /// Data at the start of the last step and of this one.
     before: Vec<Value>,
     start: Vec<Value>,
+    /// How often a condition held in a row and since when; or the last value and the present one.
+    watch: Vec<(f64, f64)>,
 }
 /// What must stay true for an action to go on after it sent an event.
 #[derive(Clone, Copy)]
@@ -187,30 +196,42 @@ impl Core {
     }
     /// Bring a value into the class and size of a data item.
     fn shaped(&self, d: usize, v: &Value) -> R<Value> {
-        let (s, name) = (&self.shapes[d], &self.c.data[d].name);
-        if matches!(v, Value::Struct(_)) && s.class.is_none() {
-            return Ok(v.clone());
+        self.shapes[d].bring(v, self.c.c, &self.c.data[d].name)
+    }
+    /// The states whose names the output `d` can tell.
+    fn told(&self, d: usize) -> Vec<usize> {
+        fn below(c: &Core, p: usize, leaf: bool, o: &mut Vec<usize>) {
+            for k in &c.kids[p] {
+                if !leaf || c.kids[*k].is_empty() {
+                    o.push(*k);
+                } else {
+                    below(c, *k, true, o);
+                }
+            }
         }
-        let t = v.tensor().map_err(|_| MError::new("Stateflow:data", format!("Chart data must be numbers; '{name}' is not.")))?;
-        if t.im.is_some() || t.re.is_empty() {
-            return err(format!("Chart data must be real numbers and not empty; '{name}' is not."));
-        }
-        let class = s.class.unwrap_or(if t.class == Class::Char { Class::Double } else { t.class });
-        let dims = s.dims.clone().unwrap_or(t.dims.clone());
-        let n: usize = dims.iter().product();
-        if n != t.re.len() && !(self.c.c && t.re.len() == 1) {
-            return err(format!("The size of '{name}' changed in the chart: it is {}, not {}.", dims_str(&dims, "x"), dims_str(&t.dims, "x")));
-        }
-        if class == t.class && dims == t.dims {
-            return Ok(v.clone());
-        }
-        let one = |x: f64| match class {
-            Class::Logical => (x != 0.0) as u8 as f64,
-            Class::Single => x as f32 as f64,
-            // C cuts off the fraction, MATLAB rounds.
-            c => c.int_range().map_or(x, |(lo, hi)| if x.is_nan() { 0.0 } else { if self.c.c { x.trunc() } else { x.round() }.clamp(lo, hi) }),
-        };
-        Ok(Value::Num(Rc::new(Tensor::with_class(dims, (0..n).map(|i| one(super::kernel::at(&t.re, i))).collect(), class))))
+        let mut o = vec![];
+        below(self, self.c.data[d].active.unwrap_or(self.n), self.c.data[d].tells == Tells::Leaf, &mut o);
+        o
+    }
+    fn mode(&self, k: usize, all: &[usize]) -> String {
+        let n = &self.c.states[k].name;
+        if all.iter().filter(|q| self.c.states[**q].name == *n).count() > 1 { self.c.path(k).replace('.', "_") } else { n.clone() }
+    }
+    /// What the code generator does not know yet.
+    fn news(&self) -> Option<&'static str> {
+        let (d, s) = (&self.c.data, &self.shapes);
+        let w = |k: Watch| self.watches.iter().any(|w| w.kind == k);
+        [
+            (self.raises.iter().any(|r| r.0 == Raise::Change), "the implicit event 'change'"),
+            (!self.raises.is_empty(), "the implicit events 'enter' and 'exit'"),
+            (w(Watch::Count) || w(Watch::Duration), "the operators 'count' and 'duration'"),
+            (!self.watches.is_empty(), "the operators 'rising', 'falling' and 'crossing'"),
+            (d.iter().any(|d| d.scope == Scope::Store), "data store memory"),
+            (d.iter().any(|d| d.tells != Tells::Own), "the active state as an enumeration"),
+            (s.iter().any(|s| s.fix.is_some()), "fixed-point data"),
+            (s.iter().any(|s| s.members.is_some()), "enumerated data"),
+            (s.iter().any(|s| s.fields.is_some()), "structures"),
+        ].into_iter().find(|x| x.0).map(|x| x.1)
     }
 }
 impl Run {
@@ -249,6 +270,12 @@ impl Run {
             for ((_, d), v) in k.sets.iter().zip(r.split_off(k.outs)) {
                 let v = self.core.shaped(*d, &v)?;
                 self.s.borrow_mut().data[*d] = v;
+            }
+            // Functions in the MATLAB language tell only now what they changed.
+            if !self.core.raises.is_empty() && !k.asks.iter().any(|a| a.0 == "wrote") {
+                for (_, d) in &k.sets {
+                    self.raise(it, Raise::Change, *d)?;
+                }
             }
         }
         Ok(Some(r))
@@ -300,7 +327,21 @@ impl Run {
         if self.level.get() >= 60 {
             return err_id("Stateflow:recursion", format!("The event '{}' is sent again and again without end.", c.c.data[e].name));
         }
-        let to = c.real(to.or(c.c.data[e].owner));
+        self.cast(it, e, c.real(to.or(c.c.data[e].owner)))
+    }
+    /// An event that comes about by itself, if the chart listens to it.
+    fn raise(&self, it: &mut Interp, r: Raise, i: usize) -> R<()> {
+        let c = &self.core;
+        let Some(k) = c.raises.iter().position(|x| *x == (r, i)) else { return Ok(()) };
+        if self.level.get() >= 60 {
+            let n = if r == Raise::Change { c.c.data[i].name.clone() } else { c.c.path(i) };
+            return err_id("Stateflow:recursion", format!("The implicit event '{}({n})' is raised again and again without end.", r.word()));
+        }
+        self.cast(it, c.c.data.len() + k, c.n)
+    }
+    /// Let `to` handle the event `e`.
+    fn cast(&self, it: &mut Interp, e: usize, to: usize) -> R<()> {
+        let c = &self.core;
         let old = (self.event.replace(Some(e)), self.at.get());
         self.level.set(self.level.get() + 1);
         {
@@ -438,11 +479,17 @@ impl Run {
             (s.since[i], s.ticks[i]) = (self.t, 0.0);
             s.counts[i].fill(0.0);
             s.child[c.over(i).unwrap()] = Some(i);
+            for (k, _) in c.watches.iter().enumerate().filter(|w| !w.1.kind.edge() && w.1.from.contains(&i)) {
+                s.watch[k] = (0.0, self.t);
+            }
         }
         if !self.act(it, &c.acts[i].entry, i, Guard::On(i))? {
             return Ok(false);
         }
-        if down.is_empty() { self.enter_inside(it, i) } else { self.enter_group(it, i, down) }
+        self.look(it, Some(i))?;
+        let whole = if down.is_empty() { self.enter_inside(it, i)? } else { self.enter_group(it, i, down)? };
+        self.raise(it, Raise::Enter, i)?;
+        Ok(whole && self.alive(Guard::On(i)))
     }
     /// Enter what the inside of a state (or the chart) begins with.
     fn enter_inside(&self, it: &mut Interp, p: usize) -> R<bool> {
@@ -495,6 +542,7 @@ impl Run {
                 self.leave(it, i)?;
                 if self.alive(Guard::On(i)) && self.act(it, &self.core.acts[i].exit, i, Guard::On(i))? {
                     self.s.borrow_mut().on[i] = false;
+                    self.raise(it, Raise::Exit, i)?;
                 }
             }
         }
@@ -556,9 +604,39 @@ impl Run {
             std::mem::replace(&mut s.begun, true)
         };
         self.event.set(e);
+        self.look(it, None)?;
         if begun { self.inside(it, c.n)? } else { self.enter_inside(it, c.n).map(|_| ())? }
         self.s.borrow_mut().woke = self.t;
         Ok(())
+    }
+    /// Bring the counts of `count` and `duration` and the values of edges up to date; for a state just entered only its counts.
+    fn look(&self, it: &mut Interp, new: Option<usize>) -> R<()> {
+        for (k, w) in self.core.clone().watches.iter().enumerate().filter(|w| new.is_none_or(|i| !w.1.kind.edge() && w.1.from.contains(&i))) {
+            let on = w.from.iter().copied().find(|i| self.alive(Guard::On(*i)));
+            let at = if w.kind.edge() { on.unwrap_or(self.core.n) } else if let Some(i) = on { i } else { continue };
+            self.at.set(at);
+            let v = self.call(it, &w.code, vec![], Guard::None)?.and_then(|mut v| v.pop()).unwrap_or(Value::empty());
+            if w.kind.edge() {
+                let v = v.scalar()?;
+                let mut s = self.s.borrow_mut();
+                let last = s.watch[k].1;
+                s.watch[k] = (if last.is_nan() { v } else { last }, v);
+            } else {
+                self.held(k, v.is_true()?, new.is_none());
+            }
+        }
+        Ok(())
+    }
+    /// Note whether a condition holds. A new tick counts further.
+    fn held(&self, k: usize, on: bool, tick: bool) -> (f64, f64) {
+        let mut s = self.s.borrow_mut();
+        let w = &mut s.watch[k];
+        *w = match (on, w.0 > 0.0) {
+            (false, _) => (0.0, self.t),
+            (true, false) => (1.0, self.t),
+            (true, true) => (w.0 + tick as u8 as f64, w.1),
+        };
+        *w
     }
     /// Only the during actions, for continuous charts between steps.
     fn during(&self, it: &mut Interp, p: usize) -> R<()> {
@@ -675,7 +753,29 @@ pub fn builtin(it: &mut Interp, mut a: Vec<Value>, nout: usize) -> R<Vec<Value>>
             let d = index(1, c.c.data.len())?;
             Ok(vec![c.shaped(d, a.get(2).unwrap_or(&Value::empty()))?])
         }
-        "is" => one(run.event.get() == Some(index(1, c.c.data.len())?)),
+        "is" => one(run.event.get() == Some(index(1, c.c.data.len() + c.raises.len())?)),
+        "tick" => one(run.level.get() == 0),
+        "wrote" => {
+            let d = index(1, c.c.data.len())?;
+            if c.raises.contains(&(Raise::Change, d)) {
+                run.between(it, |r, it| r.raise(it, Raise::Change, d))?;
+                if run.cut() {
+                    return err_id(EARLY, "The state is no longer active.");
+                }
+            }
+            Ok(vec![])
+        }
+        "count" | "duration" => {
+            let k = index(1, c.watches.len())?;
+            let on = a.get(2).map_or(Ok(false), |v| v.is_true())?;
+            let (n, since) = run.held(k, on, false);
+            let time = (run.t - since) * a.get(3).map_or(Ok(1.0), |v| v.scalar())?;
+            Ok(vec![if op == "count" { n } else { clean(time) }.into()])
+        }
+        "rising" | "falling" | "crossing" => {
+            let (a, b) = run.s.borrow().watch[index(1, c.watches.len())?];
+            one(Edge::new(if op == "crossing" { "either" } else { &op }).hit(a, b))
+        }
         "in" => one(run.s.borrow().on[index(1, c.n)?]),
         "send" => {
             let (e, to) = (index(1, c.c.data.len())?, if a.len() > 2 { Some(index(2, c.n)?) } else { None });
@@ -716,18 +816,23 @@ pub fn builtin(it: &mut Interp, mut a: Vec<Value>, nout: usize) -> R<Vec<Value>>
                 "every" if !(n > 0.0) => err("'every' needs a positive number."),
                 "every" if time => one(((now + near) / n).floor() > ((last + near) / n).floor().max(0.0)),
                 "every" => one(hit && now > 0.0 && now % n == 0.0),
-                _ => Ok(vec![now.into()]),
+                _ => Ok(vec![if time { clean(now) } else { now }.into()]),
             }
         }
         _ => err("This function works inside charts only."),
     }
 }
 
+/// A time without the noise of its last digits, so that it can be compared.
+fn clean(t: f64) -> f64 {
+    let r = (t * 1e9).round() / 1e9;
+    if (t - r).abs() < 1e-12 * (1.0 + t.abs()) { r } else { t }
+}
 /// Numbers of times named in `after(n, sec)`, as expressions.
 fn delays(s: &str) -> Vec<(String, Many)> {
     let mut o = vec![];
     let c: Vec<char> = s.chars().collect();
-    let mut i = 0;
+    let (mut i, mut held) = (0, 0);
     while i < c.len() {
         if !(c[i].is_ascii_alphabetic() || c[i] == '_') {
             i += 1;
@@ -741,6 +846,7 @@ fn delays(s: &str) -> Vec<(String, Many)> {
         let many = match w.as_str() {
             "after" | "before" | "at" => Many::Once,
             "every" => Many::Often,
+            "duration" => Many::Held(0),
             _ => continue,
         };
         while c.get(i) == Some(&' ') {
@@ -748,6 +854,25 @@ fn delays(s: &str) -> Vec<(String, Many)> {
         }
         let Some(e) = (c.get(i) == Some(&'(')).then(|| super::chart::closing(&c, i)).flatten() else { continue };
         let v = split_top(&c[i + 1..e - 1].iter().collect::<String>());
+        if let Many::Held(_) = many {
+            // duration(C) >= n
+            let rest: String = c[e..].iter().collect();
+            let k = held;
+            held += 1;
+            if let Some(n) = rest.trim_start().strip_prefix('>') {
+                let (mut d, mut end) = (0, n.len());
+                for (j, x) in n.char_indices() {
+                    d += (x == '(') as i32 - (x == ')') as i32;
+                    if d < 0 || matches!(x, '&' | '|' | '\n') {
+                        end = j;
+                        break;
+                    }
+                }
+                let u = match v.get(1).map(|u| u.as_str()) { Some("msec") => "/1e3", Some("usec") => "/1e6", _ => "" };
+                o.push((format!("({}){u}", n[..end].trim_start_matches('=')), Many::Held(k)));
+            }
+            continue;
+        }
         if let [n, u] = &v[..] {
             match u.as_str() {
                 "sec" => o.push((format!("({n})"), many)),
@@ -778,6 +903,10 @@ pub struct Machine {
     x: (Vec<f64>, Vec<f64>),
     wake: Vec<f64>,
     show: String,
+    /// Data in Data Store Memory blocks: the input where they arrive.
+    stores: Vec<(usize, usize)>,
+    /// What they were at the start of the step, and what the chart leaves there.
+    stored: (Vec<Vec<f64>>, Vec<(usize, Vec<f64>)>),
 }
 impl Machine {
     pub fn new(it: &mut Interp, vars: &Vars, src: &str, path: &str) -> R<Machine> {
@@ -789,7 +918,7 @@ impl Machine {
                 return err(format!("Continuous data such as '{}' must be local, of type double, and in a chart with the option 'continuous'.", x.name));
             }
             states.push((d, c.data.len()));
-            c.data.push(Data { name: format!("{}_dot", x.name), scope: Scope::Local, init: String::new(), continuous: false, active: None, id: 0, ..x });
+            c.data.push(Data { name: format!("{}_dot", x.name), scope: Scope::Local, init: String::new(), continuous: false, active: None, tells: Tells::Own, id: 0, ..x });
         }
         let n = c.states.len();
         let near = |p: Option<usize>| {
@@ -817,17 +946,30 @@ impl Machine {
                 None => default[near(t.parent).unwrap_or(n)].push(k),
             }
         }
+        for d in c.data.iter_mut().filter(|d| d.tells != Tells::Own && d.ty.is_empty()) {
+            d.ty = format!("Enum: {}ModeType", d.name);
+        }
+        let mut core = Core { n, up, kids, outer, inner, default, history, ways: vec![], acts: vec![], funcs: vec![], shapes: vec![], first: vec![], changes: false, raises: vec![], watches: vec![], c };
+        for d in (0..core.c.data.len()).filter(|d| core.c.data[*d].tells != Tells::Own) {
+            core.modes(it, d)?;
+        }
+        let c = core.c.clone();
         let (mut shapes, mut first) = (vec![], vec![]);
         for d in &c.data {
             let own = d.owner.is_some_and(|o| c.states[o].kind.func());
-            let given = class(d)?;
-            let bus = d.ty.trim().starts_with("Bus:");
-            let mut s = Shape { class: given.or((!own && !bus && !matches!(d.scope, Scope::Input | Scope::Parameter | Scope::Constant)).then_some(Class::Double)), dims: None };
-            if d.active.is_some() {
+            let (mut s, base) = declared(it, vars, d)?;
+            let plain = s.class.is_none() && base.is_none() && !own && !matches!(d.scope, Scope::Input | Scope::Parameter | Scope::Constant | Scope::Store);
+            if d.scope == Scope::Store && d.owner.is_some() {
+                return err(format!("The data store '{}' must belong to the chart.", d.name));
+            }
+            if d.active.is_some() && d.tells == Tells::Own {
                 s.class = Some(Class::Logical);
             }
             let size = d.size.trim();
-            if !size.is_empty() && size != "-1" {
+            if base.is_some() && !matches!(size, "" | "-1" | "1") {
+                return err(format!("Arrays of the type '{}' are not supported ('{}').", d.ty, d.name));
+            }
+            if base.is_none() && !size.is_empty() && size != "-1" {
                 let v = eval_in(it, vars, &format!("[{size}]")).and_then(|v| v.tensor().cloned()).map_err(|e| MError::new("Stateflow:data", format!("Size of the chart data '{}': {}", d.name, e.msg)))?;
                 if v.re.is_empty() || v.re.iter().any(|x| !(*x >= 1.0 && x.fract() == 0.0 && *x < 1e6)) {
                     return err(format!("The size '{size}' of the chart data '{}' is not valid.", d.name));
@@ -840,15 +982,19 @@ impl Machine {
                 Scope::Parameter => &d.name,
                 _ => d.init.trim(),
             };
-            let mut v: Value = 0.0.into();
-            if !d.scope.event() && d.scope != Scope::Input && !text.is_empty() {
+            let mut v: Value = base.unwrap_or(0.0.into());
+            if !d.scope.event() && !matches!(d.scope, Scope::Input | Scope::Store) && !text.is_empty() {
                 v = eval_in(it, vars, text).map_err(|e| MError::new("Stateflow:data", format!("{} '{}': {}", if d.scope == Scope::Parameter { "Chart parameter" } else { "Initial value of the chart data" }, d.name, e.msg)))?;
+            }
+            if plain {
+                // A structure as initial value makes the item one.
+                if let Value::Struct(_) = v { s = Shape::like(&v, &d.name)? } else { s.class = Some(Class::Double) }
             }
             if d.scope == Scope::Constant && d.init.trim().is_empty() {
                 return err(format!("The chart constant '{}' has no value.", d.name));
             }
             if d.scope.event() {
-                s = Shape { class: Some(Class::Double), dims: Some(vec![1, 1]) };
+                s = Shape { class: Some(Class::Double), dims: Some(vec![1, 1]), ..Default::default() };
             }
             if let (Some(q), Value::Num(t)) = (&s.dims, &v) {
                 // One number fills the whole item.
@@ -856,7 +1002,7 @@ impl Machine {
                     v = Value::Num(Rc::new(Tensor::with_class(q.clone(), vec![t.re[0]; q.iter().product()], t.class)));
                 }
             }
-            if s.dims.is_none() && !own && d.scope != Scope::Input {
+            if s.dims.is_none() && s.fields.is_none() && !own && !matches!(d.scope, Scope::Input | Scope::Store) {
                 s.dims = Some(v.dims());
             }
             shapes.push(s);
@@ -867,9 +1013,9 @@ impl Machine {
             let t = first[*d].tensor()?;
             first[*dot] = Value::Num(Rc::new(Tensor::new(t.dims.clone(), vec![0.0; t.re.len()])));
         }
-        let mut core = Core { n, up, kids, outer, inner, default, history, ways: vec![], acts: vec![], funcs: vec![], shapes, first, changes: false, c };
+        (core.shapes, core.first) = (shapes, first);
         for d in 0..core.first.len() {
-            if core.c.data[d].scope != Scope::Input {
+            if !matches!(core.c.data[d].scope, Scope::Input | Scope::Store) {
                 core.first[d] = core.shaped(d, &core.first[d])?;
             }
         }
@@ -879,8 +1025,12 @@ impl Machine {
             }
         }
         let (mut ways, mut acts, mut funcs, mut wait, mut marks) = (vec![], vec![], vec![], vec![], vec![]);
-        let c = core.c.clone();
+        let mut whose = vec![];
         let mut k = Compiler::new(it, &c, vars);
+        k.changing = c.states.iter().flat_map(|s| s.on.iter().flat_map(|(a, b)| [a, b]).chain([&s.entry, &s.during, &s.exit, &s.code])).chain(c.trans.iter().map(|t| &t.label)).any(|s| s.contains("chg") || s.contains("change"));
+        for m in core.shapes.iter().filter_map(|s| s.members.as_ref()) {
+            k.members.extend(m.all.iter().map(|(n, _, _)| (n.clone(), format!("{}.{n}", m.class))));
+        }
         for (i, t) in c.trans.iter().enumerate() {
             let (ev, cond, ca, ta) = label(&t.label)?;
             // Names are looked up from the state that holds the transition.
@@ -892,7 +1042,11 @@ impl Machine {
                 _ => format!("({ev}) && ({cond})"),
             };
             let from = core.origins(i);
+            let seen = k.watch.len();
+            let code = k.code(&test, true, st)?;
+            let held: Vec<usize> = (seen..k.watch.len()).filter(|w| k.watch[*w].0 == Watch::Duration).collect();
             for (d, many) in delays(&test) {
+                let many = if let Many::Held(j) = many { Many::Held(held[j]) } else { many };
                 if let Some(n) = k.code(&d, true, st)? {
                     wait.push(Delay { from: from.clone(), n, many });
                 }
@@ -904,14 +1058,15 @@ impl Machine {
                     }
                 }
             }
-            ways.push(Way { test: k.code(&test, true, st)?, act: k.code(&ca, false, st)?, then: k.code(&ta, false, st)? });
+            ways.push(Way { test: code, act: k.code(&ca, false, st)?, then: k.code(&ta, false, st)? });
+            whose.resize(k.watch.len(), from);
         }
         for (i, s) in c.states.iter().enumerate() {
             let at = Some(i);
             let mut on = vec![];
             for (e, a) in &s.on {
                 let e = words(e);
-                for (d, many) in delays(&e) {
+                for (d, many) in delays(&e).into_iter().filter(|d| !matches!(d.1, Many::Held(_))) {
                     if let Some(n) = k.code(&d, true, at)? {
                         wait.push(Delay { from: vec![i], n, many });
                     }
@@ -926,13 +1081,27 @@ impl Machine {
                 Kind::Table => k.table(i)?,
                 _ => None,
             });
+            whose.resize(k.watch.len(), vec![i]);
         }
+        let mut j = 0;
+        while j < k.watch.len() {
+            let (kind, src, st) = k.watch[j].clone();
+            let Some(code) = k.code(&src, true, st)? else { return err("A condition is missing.") };
+            let from = whose[j].clone();
+            whose.resize(k.watch.len(), from.clone());
+            core.watches.push(Watched { kind, code, from });
+            j += 1;
+        }
+        core.raises = std::mem::take(&mut k.raises);
         core.changes = k.changes;
         (core.ways, core.acts, core.funcs) = (ways, acts, funcs);
         let pick = |s: Scope| (0..c.data.len()).filter(|i| c.data[*i].scope == s && c.data[*i].owner.is_none()).collect::<Vec<_>>();
         let mut outs = pick(Scope::Output);
         outs.extend(pick(Scope::EventOut));
-        Ok(Machine { inputs: pick(Scope::Input), events: pick(Scope::EventIn), outs, states, delays: wait, margins: marks, marks: vec![], s: Now::default(), new: None, x: Default::default(), wake: vec![], show: path.into(), core: Rc::new(core) })
+        let (inputs, events) = (pick(Scope::Input), pick(Scope::EventIn));
+        let at = inputs.len() + if c.ports { events.len() } else { !events.is_empty() as usize };
+        let stores = pick(Scope::Store).into_iter().enumerate().map(|(k, d)| (d, at + k)).collect();
+        Ok(Machine { stores, stored: Default::default(), inputs, events, outs, states, delays: wait, margins: marks, marks: vec![], s: Now::default(), new: None, x: Default::default(), wake: vec![], show: path.into(), core: Rc::new(core) })
     }
     /// Let `f` work with a copy of the chart's state; returns the copy.
     fn with(&self, it: &mut Interp, s: Now, t: f64, f: impl FnOnce(&Run, &mut Interp) -> R<()>) -> R<Now> {
@@ -952,12 +1121,16 @@ impl Machine {
         Ok(s)
     }
     fn load(&self, s: &mut Now, u: &In, x: &[f64]) -> R<()> {
+        for ((d, k), v) in self.stores.iter().zip(&self.stored.0) {
+            s.data[*d] = self.core.shaped(*d, &u.ty(*k).value(v))?;
+        }
         for (k, d) in self.inputs.iter().enumerate() {
             let v = u.value(k);
             // A whole number may arrive as double, but nothing is rounded in silence.
             let w = self.core.shaped(*d, &v)?;
             if let (Value::Num(a), Value::Num(b)) = (&v, &w) {
-                if a.class != b.class && a.re != b.re {
+                let near = |f: super::kernel::Fix| a.re.iter().zip(&b.re).all(|(x, y)| (x - y).abs() <= 1e-9 * f.slope);
+                if a.re != b.re && (a.class != b.class || self.core.shapes[*d].fix.is_some_and(|f| !near(f))) {
                     return err(format!("The input '{}' has the type {}, but its signal does not fit into it.", self.core.c.data[*d].name, b.class.name()));
                 }
             }
@@ -973,13 +1146,12 @@ impl Machine {
         Ok(())
     }
     fn give(&self, s: &Now, o: &mut [f64]) -> R<()> {
-        let mut k = 0;
-        for d in &self.outs {
-            for v in &s.data[*d].tensor()?.re {
-                o[k] = *v;
-                k += 1;
-            }
+        let mut v = vec![];
+        self.outs.iter().try_for_each(|d| flat(&s.data[*d], &mut v))?;
+        if v.len() != o.len() {
+            return err("The size of an output changed in the chart.");
         }
+        o.copy_from_slice(&v);
         Ok(())
     }
     /// Values of the conditions that can become true next.
@@ -1017,21 +1189,36 @@ impl Machine {
         o
     }
 }
+impl Core {
+    /// The enumeration of an output that tells the active state.
+    fn modes(&self, it: &mut Interp, d: usize) -> R<()> {
+        let (x, at) = (&self.c.data[d], self.c.data[d].active.unwrap_or(self.n));
+        let mut open = vec![at];
+        while let Some(p) = open.pop() {
+            if self.parallel(p) && self.kids[p].len() > 1 {
+                return err(format!("The output '{}' cannot tell one active state: there are parallel states.", x.name));
+            }
+            if x.tells == Tells::Leaf {
+                open.extend(&self.kids[p]);
+            }
+        }
+        let all = self.told(d);
+        let names: Vec<String> = all.iter().map(|k| self.mode(*k, &all)).collect();
+        let Some(t) = x.ty.trim().strip_prefix("Enum:").map(str::trim) else { return err(format!("The output '{}' tells a state and needs an enumeration as its type.", x.name)) };
+        if it.class(t)?.is_some_and(|c| names.iter().all(|n| c.enums.iter().any(|e| *e.0 == **n))) {
+            return Ok(());
+        }
+        let v: Vec<(String, f64)> = std::iter::once("None".to_string()).chain(names).enumerate().map(|(k, n)| (n, k as f64)).collect();
+        define_enum(it, t, &v, "Simulink.IntEnumType", None).map(|_| ())
+    }
+}
 /// Events joined by `or` or `|`.
 fn words(e: &str) -> String {
     e.replace('\n', " ").split_whitespace().map(|w| if w == "or" { "|" } else { w }).collect::<Vec<_>>().join(" ").replace("||", "|").replace('|', "||")
 }
 impl Kernel for Machine {
     fn ty(&mut self, _: &mut Interp, _: &[Option<&Ty>]) -> R<Option<Ty>> {
-        let v = self.outs.iter().map(|i| {
-            let t = self.core.first[*i].tensor()?;
-            let dims = match t.dims[..] {
-                // Without a declared size, a row is a plain vector as well.
-                [r, c] if r == 1 || c == 1 => vec![r * c],
-                _ => t.dims.clone(),
-            };
-            Ok(Ty::new(dims, t.class))
-        }).collect::<R<Vec<_>>>()?;
+        let v = self.outs.iter().map(|i| self.core.shapes[*i].ty(&self.core.first[*i])).collect::<R<Vec<_>>>()?;
         Ok(Some(Ty::parts(v)))
     }
     fn held(&self) -> Held {
@@ -1043,7 +1230,7 @@ impl Kernel for Machine {
     fn init(&mut self, x: &mut [f64]) {
         let c = &self.core;
         let (n, m) = (c.n + 1, c.c.data.len());
-        self.s = Now { data: c.first.clone(), on: vec![false; c.n], child: vec![None; n], since: vec![f64::NAN; n], ticks: vec![0.0; n], counts: vec![vec![0.0; m]; n], woke: f64::NEG_INFINITY, ..Default::default() };
+        self.s = Now { data: c.first.clone(), on: vec![false; c.n], child: vec![None; n], since: vec![f64::NAN; n], ticks: vec![0.0; n], counts: vec![vec![0.0; m + c.raises.len()]; n], watch: c.watches.iter().map(|w| if w.kind.edge() { (f64::NAN, f64::NAN) } else { (0.0, 0.0) }).collect(), woke: f64::NEG_INFINITY, ..Default::default() };
         self.new = None;
         self.wake.clear();
         self.marks.clear();
@@ -1071,6 +1258,9 @@ impl Kernel for Machine {
             x.copy_from_slice(&self.x.0);
         }
         self.x.0 = x.to_vec();
+        if self.new.is_none() {
+            self.stored.0 = self.stores.iter().map(|(_, k)| u.u(*k).to_vec()).collect();
+        }
         let mut s = self.s.clone();
         let n = self.core.n;
         if s.since[n].is_nan() {
@@ -1123,8 +1313,26 @@ impl Kernel for Machine {
         })?;
         let mut s = s;
         for d in &self.outs {
-            if let Some(a) = self.core.c.data[*d].active {
-                s.data[*d] = s.on[a].into();
+            let x = &self.core.c.data[*d];
+            match (x.tells, x.active) {
+                (Tells::Own, None) => {}
+                (Tells::Own, Some(a)) => s.data[*d] = s.on[a].into(),
+                _ => {
+                    let all = self.core.told(*d);
+                    let m = self.core.shapes[*d].members.clone().unwrap();
+                    let n = all.iter().find(|k| s.on[**k]).map_or("None".into(), |k| self.core.mode(*k, &all));
+                    s.data[*d] = m.all.iter().find(|q| q.0 == n).map_or(m.first.clone(), |q| q.2.clone());
+                }
+            }
+        }
+        self.stored.1.clear();
+        for ((d, k), old) in self.stores.iter().zip(&self.stored.0) {
+            let mut v = vec![0.0; old.len()];
+            if !u.ty(*k).store(&s.data[*d], &mut v) {
+                return err(format!("The size or type of the data store '{}' changed in the chart.", self.core.c.data[*d].name));
+            }
+            if v != *old {
+                self.stored.1.push((*k, v));
             }
         }
         let mut k = 0;
@@ -1171,10 +1379,17 @@ impl Kernel for Machine {
                         let since = r.s.borrow().since[i];
                         let Some(n) = r.call(it, &d.n, vec![], Guard::None)?.and_then(|mut v| v.pop()) else { continue };
                         let n = n.scalar()?;
+                        if let Many::Held(k) = d.many {
+                            let w = r.s.borrow().watch[k];
+                            if w.0 > 0.0 {
+                                wake.push(w.1 + n);
+                            }
+                            continue;
+                        }
                         wake.push(since + match d.many {
                             Many::Once => n,
                             Many::Often if n > 0.0 => n * (((c.t - since) / n + 1e-9).floor() + 1.0),
-                            Many::Often => continue,
+                            _ => continue,
                         });
                     }
                 }
@@ -1189,6 +1404,12 @@ impl Kernel for Machine {
     }
     fn event(&self, t: f64) -> f64 {
         self.wake.iter().copied().filter(|w| *w > t + 1e-10 * t.abs().max(1e-3)).fold(f64::INFINITY, f64::min)
+    }
+    fn stores(&self) -> Vec<String> {
+        self.stores.iter().map(|(d, _)| self.core.c.data[*d].name.clone()).collect()
+    }
+    fn stored(&self) -> &[(usize, Vec<f64>)] {
+        &self.stored.1
     }
     fn chart(&self) -> Option<&Machine> {
         Some(self)

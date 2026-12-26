@@ -8,6 +8,7 @@ pub mod chart;
 mod chart_code;
 mod chart_file;
 mod chart_run;
+mod chart_type;
 pub mod codegen;
 pub mod commands;
 pub mod engine;
