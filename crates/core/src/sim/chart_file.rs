@@ -115,6 +115,9 @@ impl<'a> Reader<'a> {
                 "data" | "event" => {
                     let kind = k.get("scope").unwrap_or("");
                     let scope = SCOPES.iter().find(|s| s.0 == kind).map_or(if k.name == "event" { Scope::EventLocal } else { Scope::Local }, |s| s.1);
+                    // Only the chart and functions have ports.
+                    let port = matches!(scope, Scope::Input | Scope::Output | Scope::EventIn);
+                    let scope = if port && up.is_some_and(|u| scope == Scope::EventIn || !self.o.states[u].kind.func()) { if scope.event() { Scope::EventLocal } else { Scope::Local } } else { scope };
                     let name = k.get("name").unwrap_or("").to_string();
                     if !word(&name) || self.o.data.iter().any(|d| d.owner == up && d.name == name) {
                         continue;
@@ -364,9 +367,14 @@ pub fn export(c: &Chart, old: Option<&Elem>, name: &str, id: usize, period: Opti
     let mut known: BTreeMap<(&str, &str), &Elem> = BTreeMap::new();
     let mut top = 0u32;
     if let Some(o) = old {
-        o.walk(&mut |e| if OWN.contains(&e.name.as_str()) {
-            top = top.max(number(e).parse().unwrap_or(0));
-            known.insert((e.name.as_str(), number(e)), e);
+        top = o.get("ssIdHighWaterMark").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        o.walk(&mut |e| {
+            // Notes and other things not known here have numbers, too.
+            top = top.max(e.attr("SSID").and_then(|v| v.parse().ok()).unwrap_or(0));
+            if OWN.contains(&e.name.as_str()) {
+                top = top.max(number(e).parse().unwrap_or(0));
+                known.insert((e.name.as_str(), number(e)), e);
+            }
         });
     }
     // Numbers are unique among everything in the chart.
@@ -731,7 +739,14 @@ pub fn flat(s: &Elem, model: &str) -> Elem {
                 o.put("subviewer", &chart.to_string());
             }
             self.out.push(o);
-            for kind in OWN {
+            // Things that are not known here follow the others.
+            let mut kinds = OWN.to_vec();
+            for k in &kids {
+                if !kinds.contains(&k.name.as_str()) {
+                    kinds.push(&k.name);
+                }
+            }
+            for kind in kinds {
                 let v: Vec<&&Elem> = kids.iter().filter(|k| k.name == kind).collect();
                 for (i, k) in v.iter().enumerate() {
                     let id = |j: Option<usize>| j.and_then(|j| v.get(j)).map_or(0, |k| ids[number(k)]);
@@ -774,4 +789,169 @@ pub fn flat(s: &Elem, model: &str) -> Elem {
     let mut o = Elem::new("Stateflow");
     o.kids = f.out;
     o
+}
+#[cfg(test)]
+mod tests {
+    use super::super::{slx, tree, zip};
+    use super::*;
+    use crate::interp::{Host, Interp};
+    const ROOT: &str = include_str!("../../tests/fixtures/charts/root.xml");
+    const INNER: &str = include_str!("../../tests/fixtures/charts/system_2.xml");
+    const CHART: &str = include_str!("../../tests/fixtures/charts/chart_18.xml");
+    const OLD: &str = include_str!("../../tests/fixtures/charts/old.mdl");
+    const DIAGRAM: &str = r##"<?xml version="1.0" encoding="utf-8"?><ModelInformation Version="1.0"><Model><P Name="Solver">FixedStepDiscrete</P><P Name="FixedStep">1</P><P Name="StopTime">5</P><System Ref="system_root"/></Model></ModelInformation>"##;
+
+    struct Quiet;
+    impl Host for Quiet {
+        fn write(&mut self, _: &str) {}
+    }
+    /// The parts of a file whose charts stand in one part, in a folder that a part refers to, or in the folder alone.
+    fn file(layout: usize) -> Vec<(String, Vec<u8>)> {
+        let mut v: Vec<(String, String)> = [
+            ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default ContentType="application/vnd.openxmlformats-package.relationships+xml" Extension="rels"/><Default ContentType="application/vnd.mathworks.simulink.mdl+xml" Extension="xml"/></Types>"#),
+            ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="b" Type="http://schemas.mathworks.com/simulink/2010/relationships/blockDiagram" Target="simulink/blockdiagram.xml"/></Relationships>"#),
+            ("simulink/blockdiagram.xml", DIAGRAM),
+            ("simulink/systems/system_root.xml", ROOT),
+            ("simulink/systems/system_2.xml", INNER),
+        ].into_iter().map(|(n, d)| (n.to_string(), d.to_string())).collect();
+        let body = CHART.split_once("?>").unwrap().1;
+        let machine = |c: &str| format!(r#"<machine id="17"><P Name="isLibrary">0</P><Children><target id="90" name="sfun"/>{c}</Children></machine>"#);
+        let whole = |m: &str| format!(r#"<?xml version="1.0" encoding="utf-8"?><Stateflow>{m}<instance id="91"><P Name="machine">17</P><P Name="name">Con&#xA;troller</P><P Name="chart">18</P></instance></Stateflow>"#);
+        match layout {
+            0 => v.push(("simulink/stateflow.xml".into(), whole(&machine(body)))),
+            1 => {
+                v.push(("simulink/stateflow.xml".into(), whole(r#"<machine Ref="machine"/>"#)));
+                v.push(("simulink/stateflow/machine.xml".into(), machine(r#"<chart Ref="chart_18"/>"#)));
+                v.push(("simulink/stateflow/chart_18.xml".into(), CHART.into()));
+            }
+            _ => v.push(("simulink/stateflow/chart_18.xml".into(), CHART.into())),
+        }
+        v.into_iter().map(|(n, d)| (n, d.into_bytes())).collect()
+    }
+    fn chart_of(d: &[u8]) -> Elem {
+        let p = zip::read(d).unwrap();
+        let mut o = None;
+        tree::xml(&p.iter().find(|p| p.0 == slx::MACHINE).unwrap().1).unwrap().walk(&mut |e| if e.name == "chart" { o = Some(e.clone()) });
+        o.unwrap()
+    }
+    fn part_of(e: &Elem, id: &str) -> Elem {
+        let mut o = None;
+        e.walk(&mut |e| if e.get("SSID") == Some(id) && OWN.contains(&e.name.as_str()) { o = Some(e.clone()) });
+        o.unwrap_or_else(|| panic!("no {id}"))
+    }
+    /// Run the model `m` from file `f` with the signal `u`, after some commands.
+    fn run(it: &mut Interp, f: &std::path::Path, more: &str, u: &str, y: &str) {
+        let src = format!("uu = [0:5; {u}]'; load_system('{}'); m = bdroot; {more}; set_param(m, 'SaveFormat', 'Array'); o = sim(m); assert(isequal(o.yout', {y}), mat2str(o.yout'));", f.display());
+        it.run(&src).unwrap_or_else(|e| panic!("{more}: {}", e.report()));
+    }
+    const U: &str = "0 1 1 1 -1 0";
+    /// By hand: 3n + 10n + 100 or 200, with n counting the times that On was entered.
+    const Y: &str = "[0 113 113 113 213 213]";
+    #[test]
+    fn charts_of_slx_files() {
+        let dir = std::env::temp_dir().join(format!("rustlab_charts_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for layout in 0..3 {
+            let mut it = Interp::new(Box::new(Quiet));
+            let f = dir.join(format!("c{layout}.slx"));
+            std::fs::write(&f, zip::write(&file(layout))).unwrap();
+            let m = slx::read(&std::fs::read(&f).unwrap()).unwrap().0;
+            let b = &m.root.blocks[&m.root.find("Con troller").unwrap()];
+            let c = Chart::parse(b.get("Chart")).unwrap();
+            assert_eq!((b.kind.as_str(), b.ports(), c.states.len(), c.trans.len(), c.data.len()), ("Chart", (1, 1), 10, 5, 11), "{}", b.get("Chart"));
+            // Where the file says, measured from the state around.
+            assert_eq!((c.parallel, c.states[0].name.as_str(), c.states[1].pos), (true, "Main", Some([30.0, 40.0, 90.0, 60.0])));
+            run(&mut it, &f, "", U, Y);
+            // Untouched, the chart goes back as it was.
+            assert_eq!(chart_of(&slx::write(&m)), tree::xml(CHART.as_bytes()).unwrap());
+            // A change touches only what it is about.
+            let g = dir.join(format!("d{layout}.slx"));
+            run(&mut it, &f, &format!("add_state([m '/Con troller'], 'Extra', 'Entry', 'n = 1;'); add_chart_data([m '/Con troller'], 'q', 'Local', 2); save_system(m, '{}'); m = bdroot", g.display()), U, "[0 126 126 126 226 226]");
+            let e = chart_of(&std::fs::read(&g).unwrap());
+            let was = tree::xml(CHART.as_bytes()).unwrap();
+            for id in ["2", "3", "5", "6", "7", "8", "9", "10", "20", "21", "22", "23", "24", "30", "41", "42", "43", "44", "45", "50"] {
+                assert_eq!(part_of(&e, id), part_of(&was, id));
+            }
+            assert_eq!((e.get("plantModelingInfo"), e.get("ssIdHighWaterMark"), part_of(&e, "61").get("labelString"), part_of(&e, "62").get("name")), (Some("kept"), Some("62"), Some("Extra\nentry: n = 1;"), Some("q")));
+            let mut notes = 0;
+            e.walk(&mut |e| notes += (e.name == "annotation" || e.name == "subviewS" || e.name == "activeStateOutput") as usize);
+            assert_eq!(notes, 3);
+            it.run("close_system(m, 0)").unwrap();
+            run(&mut it, &g, "", U, "[0 126 126 126 226 226]");
+            // The other format holds the same.
+            let t = dir.join(format!("e{layout}.mdl"));
+            run(&mut it, &g, &format!("save_system(m, '{}'); close_system(bdroot); load_system('{}'); m = bdroot", t.display(), t.display()), U, "[0 126 126 126 226 226]");
+            let text = std::fs::read_to_string(&t).unwrap();
+            let last = text.split_once("Stateflow {").unwrap().1;
+            assert!(last.contains("plantModelingInfo") && last.contains("Read me first"), "{last}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn charts_of_old_mdl_files() {
+        let dir = std::env::temp_dir().join(format!("rustlab_oldcharts_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut it = Interp::new(Box::new(Quiet));
+        let f = dir.join("old.mdl");
+        std::fs::write(&f, OLD).unwrap();
+        // On adds 2k at every step and is entered no more than twice.
+        let (u, y) = ("1 1 1 -1 1 1", "[0 1 3 0 1 5]");
+        run(&mut it, &f, "", u, y);
+        for ext in ["mdl", "slx"] {
+            let g = dir.join(format!("new.{ext}"));
+            run(&mut it, &g.with_file_name("old.mdl"), &format!("save_system(m, '{}'); close_system(bdroot); load_system('{}'); m = bdroot", g.display(), g.display()), u, y);
+            it.run("close_system(m, 0)").unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Damaged trees give a chart or an error, and what can be read can be written.
+    #[test]
+    fn damaged_charts() {
+        let mut r = 11u64;
+        let mut next = |n: usize| {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (r >> 33) as usize % n.max(1)
+        };
+        let old = OLD.split_once("Stateflow {").unwrap().1;
+        let old = format!("Stateflow {{{old}");
+        let mut good = 0;
+        for i in 0..4000 {
+            let src = if i % 2 == 0 { CHART } else { old.as_str() };
+            let mut b = src.as_bytes().to_vec();
+            for _ in 0..1 + next(6) {
+                let (at, from) = (next(b.len()), next(b.len()));
+                match next(3) {
+                    0 => b[at] = src.as_bytes()[from.min(src.len() - 1)],
+                    1 => drop_bytes(&mut b, at, next(40)),
+                    _ => {
+                        let piece = b[from..(from + next(300)).min(b.len())].to_vec();
+                        b.splice(at..at, piece);
+                    }
+                }
+            }
+            let s = String::from_utf8_lossy(&b).into_owned();
+            let e = if i % 2 == 0 { tree::xml(s.as_bytes()) } else { tree::text(&s).map(|t| linked(&t)) };
+            let Ok(e) = e else { continue };
+            let c = import(&e);
+            // What comes from a file can be read again.
+            let c = match Chart::parse(&c.to_text()) {
+                Ok(c) => c,
+                // Labels are taken as they are.
+                Err(e) => {
+                    assert!(e.msg.contains("transition"), "{}", e.msg);
+                    continue;
+                }
+            };
+            good += 1;
+            let mut all = Elem::new("Stateflow");
+            all.kids.push(export(&c, Some(&e), "x", 5, None).0);
+            all.kids.push(export(&c, None, "y", 6, Some("0.1")).0);
+            let _ = linked(&flat(&all, "m"));
+        }
+        assert!(good > 500, "{good}");
+    }
+    fn drop_bytes(b: &mut Vec<u8>, at: usize, n: usize) {
+        let to = (at + n).min(b.len());
+        b.drain(at..to);
+    }
 }

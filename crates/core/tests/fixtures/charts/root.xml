@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<System>
+  <P Name="Location">[0, 0, 900, 600]</P>
+  <Block BlockType="FromWorkspace" Name="u" SID="1"><PortCounts out="1"/><P Name="Position">[20, 95, 70, 125]</P><P Name="VariableName">uu</P></Block>
+  <Block BlockType="SubSystem" Name="Con&#xA;troller" SID="2">
+    <PortCounts in="1" out="1"/>
+    <P Name="Position">[120, 80, 220, 140]</P>
+    <P Name="ErrorFcn">Stateflow.Translate.translate</P>
+    <P Name="PermitHierarchicalResolution">ExplicitOnly</P>
+    <P Name="TreatAsAtomicUnit">on</P>
+    <P Name="RequestExecContextInheritance">off</P>
+    <P Name="SFBlockType">Chart</P>
+    <P Name="Variant">off</P>
+    <System Ref="system_2"/>
+  </Block>
+  <Block BlockType="Outport" Name="y" SID="3"><PortCounts in="1"/><P Name="Position">[280, 103, 310, 117]</P></Block>
+  <Line><P Name="Src">1#out:1</P><P Name="Dst">2#in:1</P></Line>
+  <Line><P Name="Src">2#out:1</P><P Name="Dst">3#in:1</P></Line>
+</System>

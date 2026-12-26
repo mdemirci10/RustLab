@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<System>
+  <P Name="Location">[0, 0, 900, 600]</P>
+  <P Name="SIDHighWatermark">41</P>
+  <Block BlockType="Inport" Name="u" SID="2::1"><P Name="Position">[20, 101, 40, 119]</P><P Name="IconDisplay">Port number</P></Block>
+  <Block BlockType="Demux" Name=" Demux " SID="2::40"><P Name="Ports">[1, 1]</P><P Name="Position">[270, 230, 320, 270]</P><P Name="Outputs">1</P></Block>
+  <Block BlockType="S-Function" Name=" SFunction " SID="2::39"><P Name="Ports">[1, 2]</P><P Name="Position">[180, 100, 230, 160]</P><P Name="FunctionName">sf_sfun</P><P Name="PortCounts">[1 2]</P><P Name="SFunctionDeploymentMode">off</P><P Name="EnableBusSupport">on</P><P Name="SFcnIsStateOwnerBlock">off</P></Block>
+  <Block BlockType="Terminator" Name=" Terminator " SID="2::41"><P Name="Position">[460, 241, 480, 259]</P></Block>
+  <Block BlockType="Outport" Name="y" SID="2::5"><P Name="Position">[460, 101, 480, 119]</P><P Name="IconDisplay">Port number</P></Block>
+  <Line><P Name="Src">2::1#out:1</P><P Name="Dst">2::39#in:1</P></Line>
+  <Line><P Name="Src">2::39#out:2</P><P Name="Dst">2::5#in:1</P></Line>
+  <Line><P Name="Src">2::40#out:1</P><P Name="Dst">2::41#in:1</P></Line>
+  <Line><P Name="Src">2::39#out:1</P><P Name="Dst">2::40#in:1</P></Line>
+</System>

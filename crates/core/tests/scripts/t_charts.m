@@ -1,5 +1,5 @@
 % State charts: the order of actions follows the documented semantics of Stateflow.
-d = tempname; mkdir(d); old = cd(d);
+d = tempname; mkdir(d);
 
 % --- entering, leaving, during, and transitions across levels ---
 base = ['state A\n entry: disp(''en A'');\n during: disp(''du A'');\n exit: disp(''ex A'');\n' ...
@@ -97,7 +97,7 @@ add_block('simulink/Ports & Subsystems/Function-Call Subsystem', 'ev/f'); add_bl
 add_line('ev', {'u/1', 'a/1', 'b/1', 'm/1', 'c/1', 'c/1', 'c/2', 'f/1'}, {'c/1', 'm/1', 'm/2', 'c/Trigger', 'y/1', 'f/1', 'f/Trigger', 'z/1'});
 o = sim('ev'); chk(o.yout, [0 0; 0 0; 10 10; 11 10; 11 10; 21 21]);
 for x = {'ev.slx', 'ev.mdl'}
-  save_system('ev', x{1}); close_system('ev'); load_system(x{1}); assert(isequal(get_param('ev/c', 'Ports'), [1 2 0 1])); q = sim('ev'); chk(q.yout, o.yout);
+  x = fullfile(d, x{1}); save_system('ev', x); close_system('ev'); load_system(x); assert(isequal(get_param('ev/c', 'Ports'), [1 2 0 1])); q = sim('ev'); chk(q.yout, o.yout);
 end
 close_system('ev', 0);
 
@@ -115,7 +115,7 @@ add_transition('m/c', '', 'A'); add_chart_data('m/c', 'c', 'Constant', 3); add_c
 t = get_param('m/c', 'Chart'); assert(contains(t, 'parallel') && contains(t, 'constant c = 3') && contains(t, 'event e local') && contains(t, 'history J') && contains(t, '| r = x;'), '%s', t);
 bad(@() add_transition('m/c', 'A', 'nobody'), 'nobody'); bad(@() add_state('m/c', 'A'), 'already'); close_system('m', 0);
 
-cd(old); rmdir(d, 's');
+rmdir(d, 's');
 
 function s = order(chart, u)
 % What the actions print, with a bar after every step.
