@@ -17,7 +17,8 @@ fn wait(h: &mut H, what: &str, f: impl Fn(&App) -> bool) {
         if f(h.state()) {
             return;
         }
-        assert!(t.elapsed() < Duration::from_secs(5), "timed out waiting for {what}:\n{}", text(h));
+        // Long, because shared build machines can be very slow; a test that works does not wait for it.
+        assert!(t.elapsed() < Duration::from_secs(60), "timed out waiting for {what}:\n{}", text(h));
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -899,7 +900,7 @@ fn model_external_mode() {
     let until = |h: &mut H, what: &str, ok: &dyn Fn(&H) -> bool| {
         let from = std::time::Instant::now();
         while !ok(h) {
-            assert!(from.elapsed().as_secs() < 30, "{what}: {}", h.state().diagrams[0].error);
+            assert!(from.elapsed().as_secs() < 60, "{what}: {}", h.state().diagrams[0].error);
             std::thread::sleep(std::time::Duration::from_millis(20));
             h.run_steps(1);
         }
