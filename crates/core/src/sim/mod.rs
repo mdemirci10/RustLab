@@ -4,6 +4,9 @@
 //! exposes all of it to programs.
 mod addon;
 pub mod chart;
+mod chart_code;
+mod chart_file;
+mod chart_run;
 pub mod commands;
 pub mod engine;
 mod kernel;
@@ -266,6 +269,9 @@ impl Block {
     }
     /// Control inputs of a subsystem, after its signal inputs.
     pub fn controls(&self) -> Vec<&'static str> {
+        if self.kind == "Chart" {
+            return if chart::triggered(self.get("Chart")) { vec!["Trigger"] } else { vec![] };
+        }
         let Some(s) = &self.sub else { return vec![] };
         [("EnablePort", "Enable"), ("TriggerPort", "Trigger"), ("ActionPort", "Ifaction"), ("ResetPort", "Reset")].into_iter().filter(|k| s.count(k.0) > 0).map(|k| k.1).collect()
     }

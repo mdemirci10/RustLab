@@ -1,0 +1,229 @@
+Model {
+  Name			  "old"
+  Version		  7.3
+  Solver		  "FixedStepDiscrete"
+  FixedStep		  "1"
+  StopTime		  "5"
+  System {
+    Name		    "old"
+    Block {
+      BlockType		      FromWorkspace
+      Name		      "u"
+      Position		      [20, 95, 70, 125]
+      VariableName	      "uu"
+    }
+    Block {
+      BlockType		      SubSystem
+      Name		      "Con\ntroller"
+      Ports		      [1, 1]
+      Position		      [120, 80, 220, 140]
+      TreatAsAtomicUnit	      on
+      MaskType		      "Stateflow"
+      MaskDescription	      "Stateflow diagram"
+      MaskSelfModifiable      on
+      MaskDisplay	      "plot(sf('Private','sfblk','xIcon'),sf('Private','sfblk','yIcon'));"
+      System {
+	Name			"Con\ntroller"
+	Block {
+	  BlockType		  Inport
+	  Name			  "u"
+	  Position		  [20, 101, 40, 119]
+	}
+	Block {
+	  BlockType		  "S-Function"
+	  Name			  " SFunction "
+	  Tag			  "Stateflow S-Function old 1"
+	  Ports			  [1, 2]
+	  Position		  [180, 100, 230, 160]
+	  FunctionName		  "sf_sfun"
+	}
+	Block {
+	  BlockType		  Outport
+	  Name			  "y"
+	  Position		  [460, 101, 480, 119]
+	}
+      }
+    }
+    Block {
+      BlockType		      Outport
+      Name		      "y"
+      Position		      [280, 103, 310, 117]
+    }
+    Line {
+      SrcBlock		      "u"
+      SrcPort		      1
+      DstBlock		      "Con\ntroller"
+      DstPort		      1
+    }
+    Line {
+      SrcBlock		      "Con\ntroller"
+      SrcPort		      1
+      DstBlock		      "y"
+      DstPort		      1
+    }
+  }
+}
+# Finite State Machines
+Stateflow {
+  machine {
+    id			    1
+    name		    "old"
+    created		    "01-Jan-2008 12:00:00"
+    isLibrary		    0
+    firstTarget		    20
+    sfVersion		    71014000
+  }
+  chart {
+    id			    2
+    name		    "Con\ntroller"
+    windowPosition	    [200 200 600 400]
+    screen		    [1 1 1280 1024 1.33]
+    treeNode		    [0 3 0 0]
+    firstTransition	    7
+    firstJunction	    6
+    viewObj		    2
+    machine		    1
+    decomposition	    CLUSTER_CHART
+    firstData		    10
+    chartFileNumber	    1
+  }
+  state {
+    id			    3
+    labelString		    "Off\nentry: y = 0;"
+    position		    [40 40 90 60]
+    fontSize		    12
+    chart		    2
+    treeNode		    [2 0 0 4]
+    subviewer		    2
+    type		    OR_STATE
+    decomposition	    CLUSTER_STATE
+  }
+  state {
+    id			    4
+    labelString		    "On/ entry: y = 1; k++;\nduring: y += k*2;"
+    position		    [40 180 160 80]
+    fontSize		    12
+    chart		    2
+    treeNode		    [2 0 3 0]
+    subviewer		    2
+    type		    OR_STATE
+    decomposition	    CLUSTER_STATE
+  }
+  junction {
+    id			    6
+    position		    [250 120 7]
+    chart		    2
+    linkNode		    [2 0 0]
+    subviewer		    2
+    type		    CONNECTIVE_JUNCTION
+  }
+  transition {
+    id			    7
+    labelString		    "?"
+    src {
+      intersection	    [0 0 1 0 60 20 0 0]
+    }
+    dst {
+      id		    3
+      intersection	    [1 0 -1 0.25 62.5 40 0 0]
+    }
+    midPoint		    [61 30]
+    chart		    2
+    linkNode		    [2 0 8]
+    subviewer		    2
+  }
+  transition {
+    id			    8
+    labelString		    "[u > 0 && !(k >= 2)]"
+    src {
+      id		    3
+      intersection	    [3 0 1 0.5 85 100 0 0]
+    }
+    dst {
+      id		    4
+      intersection	    [1 0 -1 0.3 85 180 0 0]
+    }
+    midPoint		    [85 140]
+    chart		    2
+    linkNode		    [2 7 9]
+    subviewer		    2
+  }
+  transition {
+    id			    9
+    src {
+      id		    4
+      intersection	    [2 1 0 0.5 200 220 0 0]
+    }
+    dst {
+      id		    6
+      intersection	    [0 0 1 -1 250 127 0 0]
+    }
+    midPoint		    [240 190]
+    chart		    2
+    linkNode		    [2 8 12]
+    subviewer		    2
+  }
+  transition {
+    id			    12
+    labelString		    "[u < 0]"
+    src {
+      id		    6
+      intersection	    [0 0 -1 -1 250 113 0 0]
+    }
+    dst {
+      id		    3
+      intersection	    [2 1 0 0.5 130 70 0 0]
+    }
+    midPoint		    [220 80]
+    chart		    2
+    linkNode		    [2 9 0]
+    subviewer		    2
+  }
+  data {
+    id			    10
+    name		    "u"
+    linkNode		    [2 0 11]
+    scope		    INPUT_DATA
+    machine		    1
+    props {
+      type {
+	method		    SF_INHERITED_TYPE
+	primitive	    SF_DOUBLE_TYPE
+      }
+    }
+  }
+  data {
+    id			    11
+    name		    "y"
+    linkNode		    [2 10 13]
+    scope		    OUTPUT_DATA
+    machine		    1
+  }
+  data {
+    id			    13
+    name		    "k"
+    linkNode		    [2 11 0]
+    scope		    LOCAL_DATA
+    machine		    1
+    props {
+      initialValue	    "0"
+      type {
+	primitive	    SF_INT16_TYPE
+      }
+    }
+    dataType		    "int16"
+  }
+  instance {
+    id			    15
+    name		    "Con\ntroller"
+    machine		    1
+    chart		    2
+  }
+  target {
+    id			    20
+    name		    "sfun"
+    description		    "Default Simulink S-Function Target."
+    machine		    1
+    linkNode		    [1 0 0]
+  }
+}

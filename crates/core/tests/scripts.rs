@@ -26,4 +26,5 @@ scripts!(symbolic);
 scripts!(images, matfiles);
 scripts!(control, signal, stats, optim, imaging);
 scripts!(slx, blocks, types, addons, physics);
+scripts!(charts);
 scripts!(ui, mex);
