@@ -42,8 +42,8 @@ pub const GROUPS: &[&str] = &[MOT, ENV, FLY, AXS, SEN, UNI];
 const MOT: &str = "Aerospace: Motion";
 const ENV: &str = "Aerospace: Environment";
 const FLY: &str = "Aerospace: Flight Parameters";
-const AXS: &str = "Aerospace: Axes and Quaternions";
-const SEN: &str = "Aerospace: Sensors and Actuators";
+const AXS: &str = "Aerospace: Axes, Quaternions";
+const SEN: &str = "Aerospace: Sensors, Actuators";
 const UNI: &str = "Aerospace: Unit Conversions";
 pub const SPECS: [Spec; DEFS.len()] = specs(DEFS);
 

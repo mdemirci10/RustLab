@@ -8,9 +8,9 @@ use super::make::Args;
 use crate::value::*;
 
 pub const GROUPS: &[&str] = &[WAV, SIG, ARR];
-const WAV: &str = "Radar: Waveforms and Propagation";
-const SIG: &str = "Radar: Detection and Tracking";
-const ARR: &str = "Radar: Arrays and Beamforming";
+const WAV: &str = "Radar: Waveforms, Channels";
+const SIG: &str = "Radar: Detection, Tracking";
+const ARR: &str = "Radar: Arrays, Beamforming";
 pub const SPECS: [Spec; DEFS.len()] = specs(DEFS);
 
 const FS: Param = p("SampleRate", "1e6", "Sample rate (Hz)");

@@ -64,9 +64,9 @@ fn symbol(d: &Ink, b: &Block, f: &aero::Def) {
             line(&[(0.5, 0.9), (0.5, 0.1)]);
             line(&[(0.1, 0.5), (0.9, 0.5)]);
         }
-        "RectangularWaveform" => line(&[(0.0, 0.8), (0.15, 0.8), (0.15, 0.2), (0.4, 0.2), (0.4, 0.8), (0.7, 0.8), (0.7, 0.2), (0.95, 0.2), (0.95, 0.8)]),
-        "LinearFMWaveform" | "FMCWWaveform" => line(&(0..=60).map(|i| i as f32 / 60.0).map(|x| (x, 0.5 - 0.35 * (tau * (0.5 * x + 3.0 * x * x)).sin())).collect::<Vec<_>>()),
-        "RadarTransmitter" | "ReceiverPreamp" => line(&[(0.1, 0.1), (0.95, 0.5), (0.1, 0.9), (0.1, 0.1)]),
+        "RectangularWaveform" => { line(&[(0.0, 0.8), (0.15, 0.8), (0.15, 0.2), (0.4, 0.2), (0.4, 0.8), (0.7, 0.8), (0.7, 0.2), (0.95, 0.2), (0.95, 0.8)]); }
+        "LinearFMWaveform" | "FMCWWaveform" => { line(&(0..=60).map(|i| i as f32 / 60.0).map(|x| (x, 0.5 - 0.35 * (tau * (0.5 * x + 3.0 * x * x)).sin())).collect::<Vec<_>>()); }
+        "RadarTransmitter" | "ReceiverPreamp" => { line(&[(0.1, 0.1), (0.95, 0.5), (0.1, 0.9), (0.1, 0.1)]); }
         "RadarRadiator" | "RadarCollector" => {
             line(&[(0.1, 0.1), (0.5, 0.45), (0.9, 0.1)]);
             line(&[(0.5, 0.1), (0.5, 1.0)]);

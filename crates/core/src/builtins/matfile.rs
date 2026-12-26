@@ -1,4 +1,5 @@
 //! MAT-files. Version 7.3 is in hdf5.rs, the rest is level 5: writes uncompressed, reads uncompressed and zlib-compressed elements.
+use super::objects;
 use crate::value::*;
 use std::rc::Rc;
 
@@ -93,14 +94,32 @@ fn matrix(name: &str, v: &Value) -> Option<Vec<u8>> {
                 tag(&mut b, mi, &pack(im, mi));
             }
         }
-        // String scalars are stored as char vectors, string arrays as cellstrs.
-        Value::Str(s) if s.data.len() == 1 => return matrix(name, &s.data[0].as_str().into()),
-        Value::Str(s) => return matrix(name, &Arr::new(s.dims.clone(), s.data.iter().map(|x| Value::from(x.as_str())).collect()).into()),
         Value::Cell(c) => {
             head(&mut b, 1, 0, &c.dims);
             for x in &c.data {
                 b.extend(matrix("", x)?);
             }
+        }
+        Value::Struct(s) if s.cls == Some(objects::WIDE) => {
+            let d = objects::marked(v, objects::WIDE)?;
+            head(&mut b, 15, 0, &d[0].tensor().ok()?.re.iter().map(|x| *x as usize).collect::<Vec<_>>());
+            tag(&mut b, 13, &pack(&d[1].tensor().ok()?.re, 6));
+        }
+        Value::Struct(s) if s.cls == Some(objects::HANDLE) => {
+            head(&mut b, 16, 0, &[1, 1]);
+            b.extend(matrix("", &objects::marked(v, objects::HANDLE)?[0])?);
+        }
+        Value::Struct(s) if s.cls == Some(objects::OPAQUE) => {
+            let d = objects::marked(v, objects::OPAQUE)?;
+            let class = d[0].str_opt()?;
+            tag(&mut b, 6, &[17, 0, 0, 0, 0, 0, 0, 0]);
+            // The list of all objects has no name.
+            if class != "FileWrapper__" {
+                tag(&mut b, 1, name.as_bytes());
+            }
+            tag(&mut b, 1, b"MCOS");
+            tag(&mut b, 1, class.as_bytes());
+            b.extend(matrix("", &d[1])?);
         }
         Value::Struct(s) => {
             head(&mut b, 2, 0, &s.elems.dims);
@@ -140,7 +159,7 @@ fn matrix(name: &str, v: &Value) -> Option<Vec<u8>> {
     Some(o)
 }
 /// Returns the file contents and the names of variables that could not be stored.
-pub fn write(vars: &[(String, Value)]) -> (Vec<u8>, Vec<String>) {
+pub fn write(vars: &[(String, Value)], cells: Option<Arr<Value>>) -> (Vec<u8>, Vec<String>) {
     let mut o = b"MATLAB 5.0 MAT-file, written by RustLab".to_vec();
     o.resize(124, b' ');
     o.extend([0x00, 0x01, b'I', b'M']);
@@ -150,6 +169,19 @@ pub fn write(vars: &[(String, Value)]) -> (Vec<u8>, Vec<String>) {
             Some(b) => o.extend(b),
             None => skipped.push(k.clone()),
         }
+    }
+    // Objects are described in an array of bytes at the end, itself laid out like a file.
+    let sub = cells.and_then(|c| matrix("", &StructArr::from_pairs(vec![("MCOS", objects::wrapper(c))]).into()));
+    if let Some(s) = sub {
+        let at = o.len() as u64;
+        o[116..124].copy_from_slice(&at.to_le_bytes());
+        let d = [&[0, 1, b'I', b'M', 0, 0, 0, 0][..], &s].concat();
+        let mut b = vec![];
+        tag(&mut b, 6, &[9, 0, 0, 0, 0, 0, 0, 0]);
+        tag(&mut b, 5, &[1i32, d.len() as i32].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        tag(&mut b, 1, b"");
+        tag(&mut b, 2, &d);
+        tag(&mut o, 14, &b);
     }
     (o, skipped)
 }
@@ -205,7 +237,8 @@ fn unpack(t: u32, d: &[u8], big: bool) -> R<Vec<f64>> {
         _ => return bad(),
     })
 }
-fn parse_matrix(d: &[u8], depth: usize, big: bool) -> R<(String, Value)> {
+/// `raw` keeps 64-bit words exact.
+fn parse_matrix(d: &[u8], depth: usize, big: bool, raw: bool) -> R<(String, Value)> {
     if depth > 200 {
         return bad();
     }
@@ -216,7 +249,25 @@ fn parse_matrix(d: &[u8], depth: usize, big: bool) -> R<(String, Value)> {
     let (_, f) = r.next()?;
     let f = Rd { b: f, p: 0, big }.u32(0)?;
     let (class, flags) = (f as u8, (f >> 8) as u8);
-    if !matches!(class, 1 | 2 | 4..=15) {
+    if class == 17 {
+        // Name, kind of object, class and contents; the list of all objects has no name.
+        let mut words = vec![];
+        while words.len() < 4 {
+            let (t, x) = r.next()?;
+            if t != 14 {
+                words.push(String::from_utf8_lossy(x).into_owned());
+                continue;
+            }
+            let (Some(class), Some(kind)) = (words.pop(), words.pop()) else { return bad() };
+            if kind != "MCOS" {
+                return err_id(UNKNOWN_CLASS, "");
+            }
+            let meta = parse_matrix(x, depth + 1, big, true)?.1;
+            return Ok((words.pop().unwrap_or_default(), objects::marker(objects::OPAQUE, vec![("class", class.as_str().into()), ("meta", meta)])));
+        }
+        return bad();
+    }
+    if !matches!(class, 1 | 2 | 4..=16) {
         return err_id(UNKNOWN_CLASS, "");
     }
     let (t, x) = r.next()?;
@@ -230,7 +281,7 @@ fn parse_matrix(d: &[u8], depth: usize, big: bool) -> R<(String, Value)> {
     let fits = |r: &Rd, n: usize| if n > (d.len() - r.p.min(d.len())) / 8 { bad() } else { Ok(()) };
     let sub = |r: &mut Rd| -> R<Value> {
         let (t, d) = r.next()?;
-        if t != 14 { bad() } else { Ok(parse_matrix(d, depth + 1, big)?.1) }
+        if t != 14 { bad() } else { Ok(parse_matrix(d, depth + 1, big, raw)?.1) }
     };
     let v = match class {
         1 => {
@@ -248,6 +299,15 @@ fn parse_matrix(d: &[u8], depth: usize, big: bool) -> R<(String, Value)> {
             fits(&r, n.saturating_mul(keys.len()))?;
             let e = (0..n).map(|_| keys.iter().map(|_| sub(&mut r)).collect()).collect::<R<Vec<Vec<Value>>>>()?;
             StructArr { keys, elems: Arr::new(dims, e), cls: None }.into()
+        }
+        16 => objects::marker(objects::HANDLE, vec![("value", sub(&mut r)?)]),
+        15 if raw && flags & 10 == 0 => {
+            let (t, x) = r.next()?;
+            let w: Vec<u64> = if t == 13 || t == 12 { x.chunks_exact(8).map(|b| if big { u64::from_be_bytes } else { u64::from_le_bytes }(b.try_into().unwrap())).collect() } else { unpack(t, x, big)?.iter().map(|x| *x as u64).collect() };
+            if w.len() != n {
+                return bad();
+            }
+            objects::wide(&dims, &w)
         }
         4 | 6..=15 => {
             let c = if flags & 2 != 0 { Class::Logical } else { NAMES.iter().find(|x| x.1 == class).unwrap().0 };
@@ -285,15 +345,122 @@ fn parse_matrix(d: &[u8], depth: usize, big: bool) -> R<(String, Value)> {
     };
     Ok((name, v))
 }
-/// The variables of a MAT-file, and the names of those that have no counterpart here.
-pub fn read(b: &[u8]) -> R<(Vec<(String, Value)>, Vec<String>)> {
+/// Version 4: five numbers, a name and a matrix, one after the other.
+fn read4(b: &[u8], big: bool) -> R<Vec<(String, Value)>> {
+    let (mut p, mut o) = (0, vec![]);
+    let mut r = Rd { b, p: 0, big };
+    while p + 20 <= b.len() {
+        r.p = p;
+        let h = [0, 4, 8, 12, 16].map(|k| r.u32(p + k));
+        let [Ok(kind), Ok(m), Ok(n), Ok(im), Ok(len)] = h else { return bad() };
+        let (m, n, len) = (m as usize, n as usize, len as usize);
+        let (ty, size) = match kind / 10 % 10 { 0 => (9, 8), 1 => (7, 4), 2 => (5, 4), 3 => (3, 2), 4 => (4, 2), 5 => (2, 1), _ => return bad() };
+        // Thousands: how numbers are stored; 2 to 4 are formats of the VAX and Cray computers.
+        if !matches!(kind / 1000, 0 | 1) || kind / 100 % 10 != 0 {
+            return err_id("MATLAB:load:unableToReadMatFile", "The version 4 MAT-file has numbers in the format of a VAX or Cray computer, which cannot be read.");
+        }
+        p += 20;
+        let Some(name) = b.get(p..p.saturating_add(len)) else { return bad() };
+        let name = String::from_utf8_lossy(name.split(|c| *c == 0).next().unwrap_or(&[])).into_owned();
+        p += len;
+        let Some(count) = m.checked_mul(n).filter(|c| c.checked_mul(size).is_some()) else { return bad() };
+        let mut part = || -> R<Vec<f64>> {
+            let Some(d) = b.get(p..p.saturating_add(count * size)) else { return bad() };
+            p += count * size;
+            unpack(ty, d, big)
+        };
+        let re = part()?;
+        let im = if im != 0 { Some(part()?) } else { None };
+        let v: Value = match kind % 10 {
+            0 => Tensor { dims: vec![m, n], re, im, class: Class::Double }.into(),
+            1 => Tensor::with_class(vec![m, n], re, Class::Char).into(),
+            // Rows, columns and values, with the size in the last row.
+            2 if (n == 3 || n == 4) && m > 0 => {
+                let (rows, cols, k) = (re[m - 1], re[2 * m - 1], m - 1);
+                if !(0.0..2e9).contains(&rows) || !(0.0..2e9).contains(&cols) || re[..k].iter().any(|r| !(1.0..=rows).contains(r)) || re[m..m + k].iter().any(|c| !(1.0..=cols).contains(c)) {
+                    return bad();
+                }
+                let mut at: Vec<usize> = (0..k).collect();
+                at.sort_by(|a, b| (re[m + a], re[*a]).partial_cmp(&(re[m + b], re[*b])).unwrap());
+                let mut jc = vec![0.0; cols as usize + 1];
+                at.iter().for_each(|i| jc[re[m + i] as usize] += 1.0);
+                (1..jc.len()).for_each(|j| jc[j] += jc[j - 1]);
+                let pick = |c: usize| at.iter().map(|i| re[c * m + i]).collect::<Vec<_>>();
+                sparse_from(rows, &at.iter().map(|i| re[*i] - 1.0).collect::<Vec<_>>(), &jc, pick(2), (n == 4).then(|| pick(3)), false)?
+            }
+            _ => return bad(),
+        };
+        o.push((name, v));
+    }
+    if p != b.len() { bad() } else { Ok(o) }
+}
+/// Version 4 holds matrices of numbers, text and sparse matrices; gives the names of what does not fit.
+pub fn write4(vars: &[(String, Value)]) -> (Vec<u8>, Vec<String>) {
+    let (mut o, mut lost) = (vec![], vec![]);
+    for (k, v) in vars {
+        let v = if let Value::Str(s) = v { if s.data.len() == 1 { s.data[0].as_str().into() } else { v.clone() } } else { v.clone() };
+        let (kind, m, n, re, im) = match &v {
+            Value::Num(t) if t.dims.len() == 2 && matches!(t.class, Class::Double | Class::Single | Class::Logical | Class::Char) => ((t.class == Class::Char) as u32, t.dims[0], t.dims[1], t.re.clone(), t.im.clone()),
+            Value::Sparse(s) => {
+                let cols = (0..s.n).flat_map(|j| (s.ptr[j]..s.ptr[j + 1]).map(move |_| j as f64 + 1.0));
+                let mut d: Vec<f64> = s.row.iter().map(|r| *r as f64 + 1.0).chain([s.m as f64]).chain(cols).chain([s.n as f64]).chain(s.re.iter().copied()).chain([0.0]).collect();
+                if let Some(im) = &s.im {
+                    d.extend(im.iter().copied().chain([0.0]));
+                }
+                (2, s.re.len() + 1, if s.im.is_some() { 4 } else { 3 }, d, None)
+            }
+            _ => {
+                lost.push(k.clone());
+                continue;
+            }
+        };
+        for x in [kind, m as u32, n as u32, im.is_some() as u32, k.len() as u32 + 1] {
+            o.extend(x.to_le_bytes());
+        }
+        o.extend(k.bytes().chain([0]));
+        o.extend(pack(&re, 9));
+        o.extend(pack(&im.unwrap_or_default(), 9));
+    }
+    (o, lost)
+}
+/// Variables, names of those that have no counterpart here, and the cells that describe objects.
+pub type Contents = (Vec<(String, Value)>, Vec<String>, Vec<Value>);
+/// The cells that describe objects, found in the bytes at the end.
+fn described(b: &[u8], big: bool) -> R<Vec<Value>> {
+    let at = b.get(116..124).map_or(0, |x| if big { u64::from_be_bytes } else { u64::from_le_bytes }(x.try_into().unwrap())) as usize;
+    if at < 128 || at >= b.len() {
+        return Ok(vec![]);
+    }
+    let mut r = Rd { b, p: at, big };
+    let (t, d) = r.next()?;
+    let un;
+    let d = if t == 15 {
+        un = inflate(d.get(2..).unwrap_or(&[])).ok_or_else(|| MError::new("", "Corrupt compressed data in MAT-file."))?;
+        Rd { b: &un, p: 0, big }.next()?.1
+    } else {
+        d
+    };
+    let Value::Num(t) = parse_matrix(d, 0, big, false)?.1 else { return Ok(vec![]) };
+    let s: Vec<u8> = t.re.iter().map(|x| *x as u8).collect();
+    let big = s.get(2..4) == Some(b"MI");
+    if s.len() < 16 {
+        return Ok(vec![]);
+    }
+    let v = parse_matrix(Rd { b: &s, p: 8, big }.next()?.1, 0, big, true)?.1;
+    let Value::Struct(v) = v else { return Ok(vec![]) };
+    Ok(match v.get("MCOS").and_then(|m| objects::marked(m, objects::OPAQUE)) {
+        Some([_, Value::Cell(c)]) => c.data.clone(),
+        _ => vec![],
+    })
+}
+pub fn read(b: &[u8]) -> R<Contents> {
     if super::hdf5::is_hdf5(b) {
         return super::hdf5::read(b);
     }
     // Version 4 has no text header, but five small integers and then a name.
     let old = |f: fn([u8; 4]) -> u32| b.len() >= 20 && [0, 4, 8, 12, 16].iter().zip([5000, 1 << 28, 1 << 28, 2, 64]).all(|(p, top)| f(b[*p..p + 4].try_into().unwrap()) < top);
     if old(u32::from_le_bytes) || old(u32::from_be_bytes) {
-        return err_id("MATLAB:load:unableToReadMatFile", "This is a version 4 MAT-file. Load it in MATLAB or Octave and save it again with '-v7'.");
+        return Ok((read4(b, !old(u32::from_le_bytes))?, vec![], vec![]));
     }
     let big = b.get(124..128) == Some(b"\x01\x00MI");
     if !big && b.get(124..128) != Some(b"\x00\x01IM") {
@@ -311,7 +478,7 @@ pub fn read(b: &[u8]) -> R<(Vec<(String, Value)>, Vec<String>)> {
             (t, d)
         };
         if t == 14 {
-            match parse_matrix(d, 0, big) {
+            match parse_matrix(d, 0, big, false) {
                 // Unnamed trailing elements hold MATLAB's internal subsystem data.
                 Ok((n, _)) if n.is_empty() => {}
                 Ok(v) => o.push(v),
@@ -321,7 +488,16 @@ pub fn read(b: &[u8]) -> R<(Vec<(String, Value)>, Vec<String>)> {
         }
     }
     skipped.retain(|n| !n.is_empty());
-    Ok((o, skipped))
+    let cells = if o.iter().any(|v| holds(&v.1)) { described(b, big)? } else { vec![] };
+    Ok((o, skipped, cells))
+}
+/// Whether a value has objects in it.
+fn holds(v: &Value) -> bool {
+    match v {
+        Value::Cell(c) => c.data.iter().any(holds),
+        Value::Struct(s) => s.cls == Some(objects::OPAQUE) || s.elems.data.iter().flatten().any(holds),
+        _ => false,
+    }
 }
 /// The name of a matrix element, which opaque objects keep in another place than the others.
 fn name_of(d: &[u8], big: bool) -> String {

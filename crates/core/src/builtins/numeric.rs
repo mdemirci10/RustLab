@@ -714,9 +714,9 @@ pub fn register(t: &mut Table) {
         let t = num(&a[0])?;
         la::need_2d(t)?;
         let (m, c) = (t.dims[0], t.dims[1]);
-        let (mut q, mut r, p) = if n > 2 { la::qr_pivot(t) } else { let (q, r) = la::qr(t); (q, r, vec![]) };
-        if a.len() > 1 && m > c {
-            q = columns(&q, 0, c);
+        let short = a.len() > 1 && m > c;
+        let (q, mut r, p) = la::qr(t, n > 2, if n < 2 { 0 } else if short { c } else { m });
+        if short {
             r = transpose_t(&columns(&transpose_t(&r, false), 0, c), false);
         }
         if n < 2 {
@@ -851,7 +851,7 @@ pub fn register(t: &mut Table) {
         it.flush_linalg_warning();
         let p = p?;
         let r = (0..m).map(|i| (y.re[i] - polyval(&p.re, x.re[i])).powi(2)).sum::<f64>().sqrt();
-        let s = StructArr::from_pairs(vec![("R", la::qr(&v).1.into()), ("df", (m as f64 - d as f64 - 1.0).max(0.0).into()), ("normr", r.into())]);
+        let s = StructArr::from_pairs(vec![("R", la::qr(&v, false, 0).1.into()), ("df", (m as f64 - d as f64 - 1.0).max(0.0).into()), ("normr", r.into())]);
         Ok(vec![Tensor::row(p.re).into(), s.into()])
     });
     def!(t, "roots", 1, 1, |it, a, n| {
@@ -1145,32 +1145,81 @@ pub fn register(t: &mut Table) {
         }
         one(Tensor::new(x.dims.clone(), slopes(&x.re, &y.re, a[2].str()? == "pchip")?))
     });
-    def!(t, "interp2", 5, 6, |it, a, n| {
-        if a.len() == 6 && a[5].str()? != "linear" {
-            return err("INTERP2 supports only the 'linear' method.");
+    // interp2(V), interp2(V, k), interp2(V, xq, yq), interp2(X, Y, V, xq, yq), each with a method and a value outside.
+    def!(t, "interp2", 1, 7, |it, a, n| {
+        let mut out = f64::NAN;
+        let mut how = String::from("linear");
+        if let Some(k) = a.iter().position(|v| v.is_text()) {
+            how = a[k].str()?.to_lowercase();
+            if let Some(v) = a.get(k + 1) {
+                out = v.scalar()?;
+            }
+            a.truncate(k);
+        } else if a.len() == 4 || a.len() == 6 {
+            out = a.pop().unwrap().scalar()?;
         }
-        let z = num(&a[2])?;
+        if !["linear", "nearest", "cubic"].contains(&how.as_str()) {
+            return err(format!("INTERP2 does not support the method '{how}'. Use 'linear', 'nearest' or 'cubic'."));
+        }
+        let z = num(&a[if a.len() == 5 { 2 } else { 0 }])?;
+        la::need_2d(z)?;
         let (r, c) = (z.rows(), z.cols());
-        let ax = |v: &Tensor, col: bool| -> Vec<f64> { if v.is_vector() { v.re.clone() } else if col { (0..c).map(|j| v.at(0, j)).collect() } else { (0..r).map(|i| v.at(i, 0)).collect() } };
-        let (x, y) = (ax(num(&a[0])?, true), ax(num(&a[1])?, false));
+        let count = |n: usize| (1..=n).map(|i| i as f64).collect::<Vec<_>>();
+        let ax = |v: &Tensor, col: bool| -> Vec<f64> { if v.is_vector() { v.re.clone() } else if col { (0..v.cols()).map(|j| v.at(0, j)).collect() } else { (0..v.rows()).map(|i| v.at(i, 0)).collect() } };
+        let (x, y) = if a.len() == 5 { (ax(num(&a[0])?, true), ax(num(&a[1])?, false)) } else { (count(c), count(r)) };
         if x.len() != c || y.len() != r || r < 2 || c < 2 {
             return err("Grid vectors must match the size of V.");
         }
-        let (p, q) = (num(&a[3])?, num(&a[4])?);
+        let rising = |v: &[f64]| v.windows(2).all(|w| w[1] > w[0]);
+        if !rising(&x) || !rising(&y) {
+            return err("The grid vectors must increase.");
+        }
+        let finer = |n: usize, k: f64| -> Tensor { let m = 2f64.powf(k); Tensor::row((0..=((n - 1) as f64 * m) as usize).map(|i| 1.0 + i as f64 / m).collect()) };
+        let (p, q) = match a.len() {
+            1 | 2 => {
+                let k = a.get(1).map_or(Ok(1.0), |v| v.scalar())?;
+                if k.fract() != 0.0 || !(0.0..=12.0).contains(&k) {
+                    return err("The number of refinements must be a whole number from 0 to 12.");
+                }
+                let mut q = finer(r, k);
+                q.dims.reverse();
+                (finer(c, k), q)
+            }
+            3 | 5 => (num(&a[a.len() - 2])?.clone(), num(&a[a.len() - 1])?.clone()),
+            _ => return err("Not enough input arguments."),
+        };
+        let even = |v: &[f64]| v.windows(2).all(|w| ((w[1] - w[0]) - (v[1] - v[0])).abs() < 1e-9 * (v[1] - v[0]).abs());
+        if how == "cubic" && (r < 3 || c < 3 || !even(&x) || !even(&y)) {
+            return err("Cubic interpolation needs evenly spaced points, at least 3 in each direction.");
+        }
+        // Past the border the values go on as a parabola.
+        let past = |i: isize, n: usize, g: &dyn Fn(usize) -> f64| match i {
+            -1 => 3.0 * g(0) - 3.0 * g(1) + g(2),
+            i if i as usize == n => 3.0 * g(n - 1) - 3.0 * g(n - 2) + g(n - 3),
+            i => g(i as usize),
+        };
+        let keys = |t: f64| [((2.0 - t) * t - 1.0) * t / 2.0, ((3.0 * t - 5.0) * t * t + 2.0) / 2.0, ((4.0 - 3.0 * t) * t + 1.0) * t / 2.0, (t - 1.0) * t * t / 2.0];
         let f = |u: f64, v: f64| {
             if !(u >= x[0] && u <= x[c - 1] && v >= y[0] && v <= y[r - 1]) {
-                return f64::NAN;
+                return out;
             }
             let j = x.partition_point(|t| *t <= u).clamp(1, c - 1) - 1;
             let i = y.partition_point(|t| *t <= v).clamp(1, r - 1) - 1;
             let (s, t) = ((u - x[j]) / (x[j + 1] - x[j]), (v - y[i]) / (y[i + 1] - y[i]));
-            (1.0 - t) * ((1.0 - s) * z.at(i, j) + s * z.at(i, j + 1)) + t * ((1.0 - s) * z.at(i + 1, j) + s * z.at(i + 1, j + 1))
+            match how.as_str() {
+                "nearest" => z.at(i + (t >= 0.5) as usize, j + (s >= 0.5) as usize),
+                "cubic" => {
+                    let (ks, kt) = (keys(s), keys(t));
+                    (0..4).map(|b| ks[b] * past(j as isize + b as isize - 1, c, &|j| (0..4).map(|a| kt[a] * past(i as isize + a as isize - 1, r, &|i| z.at(i, j))).sum())).sum()
+                }
+                _ => (1.0 - t) * ((1.0 - s) * z.at(i, j) + s * z.at(i, j + 1)) + t * ((1.0 - s) * z.at(i + 1, j) + s * z.at(i + 1, j + 1)),
+            }
         };
         if p.dims != q.dims && p.is_vector() && q.is_vector() && p.dims[0] != q.dims[0] {
             // Row and column vectors span a query grid.
             return one(Tensor::new(vec![q.re.len(), p.re.len()], p.re.iter().flat_map(|u| q.re.iter().map(move |v| (*u, *v))).map(|(u, v)| f(u, v)).collect()));
         }
-        one(crate::ops::zip_real(p, q, f)?)
+        one(crate::ops::zip_real(&p, &q, f)?)
     });
 
     // --- functions of functions ---

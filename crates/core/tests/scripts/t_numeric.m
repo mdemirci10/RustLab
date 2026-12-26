@@ -27,3 +27,9 @@ assert(bitand(12, 10) == 8 && bitor(12, 10) == 14 && bitxor(12, 10) == 6 && bits
 assert(typecast(single(1), 'uint32') == 1065353216 && isequal(typecast(uint8([1 1]), 'uint16'), uint16(257)))
 assert(eps == 2 ^ -52 && intmax('int8') == 127 && realmax > 1e308 && isnan(NaN) && ~isequal(NaN, NaN) && isequaln(NaN, NaN))
 assert(near(norminv(0.975), 1.959963984540054) && near(normcdf(0), 0.5) && near(iqr([1 2 3 4]), 2))
+
+% interp2 in all its forms: a parabola in both directions is met exactly by the cubic method.
+[x, y] = meshgrid(0:4, 0:3); z = x.^2 - x.*y + 2*y.^2; f = @(x, y) x.^2 - x.*y + 2*y.^2;
+[p, q] = meshgrid([0 0.3 1.7 4], [0.2 2.9]); assert(norm(interp2(x, y, z, p, q, 'cubic') - f(p, q)) < 1e-12)
+assert(isequal(interp2(z), interp2(z, 1:0.5:5, (1:0.5:4)')) && isequal(size(interp2(z, 2)), [13 17]) && interp2(z, 1.4, 2.6, 'nearest') == z(3, 1))
+assert(interp2(z, 9, 9, 'linear', -1) == -1 && isnan(interp2(z, 9, 9)) && isequal(interp2(0:4, 0:3, z, 2, 1), z(2, 3)))
