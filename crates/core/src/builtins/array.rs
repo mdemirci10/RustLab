@@ -571,10 +571,25 @@ pub fn register(t: &mut Table) {
         };
         Ok(vec![mk(&|_, j, _| x[j]), mk(&|i, _, _| y[i]), mk(&|_, _, k| z[k])])
     });
-    def!(t, "ndgrid", 1, 2, |it, a, n| {
-        let x = num(&a[0])?.re.clone();
-        let y = a.get(1).map_or(Ok(x.clone()), |v| num(v).map(|t| t.re.clone()))?;
-        Ok(vec![by_rc(x.len(), y.len(), |i, _| x[i]).into(), by_rc(x.len(), y.len(), |_, j| y[j]).into()])
+    def!(t, "ndgrid", 1, 99, |it, a, n| {
+        let mut v: Vec<Tensor> = a.iter().map(|x| num(x).map(|t| t.clone())).collect::<R<_>>()?;
+        if v.len() == 1 {
+            v = vec![v[0].clone(); n.max(2)];
+        }
+        if n > v.len() {
+            return err("Too many output arguments.");
+        }
+        let d: Vec<usize> = v.iter().map(|t| t.re.len()).collect();
+        let all = d.iter().product();
+        let mut each = 1;
+        let mut o = vec![];
+        for t in &v {
+            let m = t.re.len();
+            let r = Tensor::with_class(norm_dims(d.clone()), (0..all).map(|k| t.re[k / each % m]).collect(), t.class);
+            each *= m;
+            o.push(r.into());
+        }
+        Ok(o)
     });
     def!(t, "sub2ind", 2, 99, |it, a, n| {
         let d = num(&a[0])?.re.clone();
@@ -793,7 +808,18 @@ pub fn register(t: &mut Table) {
         }
         one(Value::logical(t.dims.clone(), t.re.iter().map(|x| *x != 0.0).collect()))
     });
-    def!(t, "cast", 2, 2, |it, a, n| {
+    def!(t, "cast", 2, 3, |it, a, n| {
+        if a.len() == 3 {
+            if !a[1].str()?.eq_ignore_ascii_case("like") {
+                return err("Use cast(x, class) or cast(x, 'like', y).");
+            }
+            let (x, y) = (num(&a[0])?.clone(), num(&a[2])?);
+            let mut x = x.fit_class(y.class);
+            if y.im.is_some() && x.im.is_none() {
+                x.im = Some(vec![0.0; x.re.len()]);
+            }
+            return one(x);
+        }
         let c = Class::from_name(&a[1].str()?).ok_or_else(|| MError::new("", "Unsupported class for conversion."))?;
         one(num(&a[0])?.clone().fit_class(c))
     });

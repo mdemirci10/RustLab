@@ -355,3 +355,18 @@ new_system('dflt'); add_block('built-in/Clock', 'dflt/c'); add_block('built-in/O
 add_line('dflt', 'c/1', 'time/1'); add_line('dflt', 'c/1', 'g/1'); add_line('dflt', 'g/1', 'twice/1');
 o = sim('dflt', 'StopTime', '2'); assert(isa(o.yout, 'Simulink.SimulationData.Dataset') && o.yout.numElements == 2)
 assert(isequal(o.yout{2}.Values.Data, 2 * o.tout) && isequal(o.yout{1}.Values.Time, o.tout)); close_system('dflt', 0);
+
+% --- model workspaces ---
+new_system('wm'); w = get_param('wm', 'ModelWorkspace'); assignin(w, 'k', 3); assignin(w, 'a', [1 2; 3 4]); assert(hasVariable(w, 'k') && ~hasVariable(w, 'q') && isequal(getVariable(w, 'a'), [1 2; 3 4]) && evalin(w, 'k + 1') == 4)
+evalin(w, 'b = k * 2;'); assert(getVariable(w, 'b') == 6 && ~exist('b', 'var')); k = 100; add_block('simulink/x/Constant', 'wm/C', 'Value', 'k'); add_block('simulink/x/Outport', 'wm/O'); add_line('wm', 'C/1', 'O/1'); o = sim('wm', 'StopTime', '1'); assert(o.yout{1}.Values.Data(end) == 3)
+add_block('simulink/x/SubSystem', 'wm/S'); assert(strcmp(w.DataSource, 'Model File')); f = tempname; mkdir(f); old = cd(f);
+for e = {'slx', 'mdl'}, save_system('wm', ['wm.' e{1}]); close_system('wm', 0); load_system(['wm.' e{1}]); w = get_param('wm', 'ModelWorkspace'); assert(isequal(getVariable(w, 'a'), [1 2; 3 4])); o = sim('wm', 'StopTime', '1'); assert(o.yout{1}.Values.Data(end) == 3); end
+set_param('wm', 'ParameterArgumentNames', 'k'); save_system('wm'); new_system('wt'); add_block('simulink/x/Model', 'wt/M', 'ModelName', 'wm', 'ParameterArgumentValues', 'struct(''k'', k / 10)'); add_block('simulink/x/Outport', 'wt/O'); add_line('wt', 'M/1', 'O/1'); o = sim('wt', 'StopTime', '1'); assert(o.yout{1}.Values.Data(end) == 10)
+set_param('wt/M', 'ParameterArgumentValues', 'struct(''z'', 1)'); threw = 0; try, sim('wt'); catch e, threw = contains(e.message, 'z'); end, assert(threw); close_system('wt', 0)
+w.MATLABCode = "g = 7; k = g + 1;"; clear(w, 'k'); assert(getVariable(w, 'k') == 8 && strcmp(w.DataSource, 'MATLAB Code')); assignin(w, 'k', 1); assert(getVariable(w, 'k') == 1); reload(w); assert(getVariable(w, 'k') == 8 && numel(whos(w)) == 2); clear(w); assert(isempty(whos(w))); close_system('wm', 0); cd(old); rmdir(f, 's')
+
+% --- triggers of scopes ---
+new_system('ws'); set_param('ws', 'StopTime', '10', 'MaxStep', '0.01'); add_block('simulink/x/Sine Wave', 'ws/S', 'Frequency', '2*pi'); add_block('simulink/x/Scope', 'ws/P', 'TimeSpan', '2', 'TriggerMode', 'Normal'); add_line('ws', 'S/1', 'P/1'); sim('ws');
+open_system('ws/P'); assert(norm(xlim - [8 10]) < 1e-3); set_param('ws/P', 'TriggerPolarity', 'Falling', 'TriggerLevel', '0.5', 'TriggerPosition', '0'); open_system('ws/P'); x = xlim; assert(norm(x - 7 - 5/12 - [0 2]) < 1e-3)
+set_param('ws/P', 'TriggerMode', 'Once', 'TriggerPolarity', 'Rising', 'TriggerDelay', '0.25'); open_system('ws/P'); x = xlim; assert(abs(x(1) - 1/12 - 0.25) < 1e-3); set_param('ws/P', 'TriggerLevel', '3', 'TriggerMode', 'Normal'); open_system('ws/P'); a = gca; assert(strcmp(a.Title.String, 'Waiting for a trigger'))
+set_param('ws/P', 'TriggerMode', 'Off'); open_system('ws/P'); assert(norm(xlim - [8 10]) < 1e-6); set_param('ws/P', 'TimeSpan', 'auto'); open_system('ws/P'); assert(isequal(xlim, [0 10])); close all; close_system('ws', 0)

@@ -12,7 +12,7 @@ mod hdf5;
 mod images;
 pub mod io;
 mod lang;
-mod matfile;
+pub(crate) mod matfile;
 mod math;
 pub mod mex;
 mod numeric;
@@ -21,6 +21,7 @@ mod special;
 mod strings;
 mod symbolic;
 mod toolbox;
+mod vision;
 pub mod ui;
 
 pub use io::Files;
@@ -76,6 +77,7 @@ pub fn table() -> Table {
     ui::register(&mut t);
     special::register(&mut t);
     toolbox::register(&mut t);
+    vision::register(&mut t);
     crate::sim::commands::register(&mut t);
     t
 }

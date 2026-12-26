@@ -80,3 +80,11 @@ assert(rank(B) == 2 && near(B * null(B), zeros(5, 2)) && unitary(null(B)) && uni
 [U, S, V] = svd(B); assert(near(U * S * V', B) && unitary(U) && unitary(V))
 assert(near(rref([1i 1; 2 -2i]), [1 -1i; 0 0]) && trace([1i 2; 3 1]) == 1 + 1i && near(vecnorm([3i; 4]), 5) && isequal(cross([1i 0 0], [0 1 0]), [0 0 1i]))
 assert(near(norm([1 1i; 0 1]), (1 + sqrt(5)) / 2) && near(cond([2i 0; 0 1]), 2) && near(expm(1i * pi * eye(2)), -eye(2)))
+
+% Least squares and QR of tall and wide matrices, real and complex.
+rng(3); for k = 1:4, m = [7 4 7 4]; n = [4 7 4 7]; A = randn(m(k), n(k)); if k > 2, A = A + 1i * randn(size(A)); end, b = randn(m(k), 2) + (k > 2) * 1i;
+    [Q, R] = qr(A); assert(norm(Q * R - A) < 1e-13 && norm(Q' * Q - eye(m(k))) < 1e-13 && isequal(size(Q), m(k) * [1 1])); [Q, R, P] = qr(A, 0); assert(norm(Q * R - A(:, P)) < 1e-13 && norm(Q' * Q - eye(size(Q, 2))) < 1e-13)
+    x = A \ b; if m(k) > n(k), assert(norm(A' * (A * x - b)) < 1e-12 && norm(x - pinv(A) * b) < 1e-12); else, assert(norm(A * x - b) < 1e-12 && nnz(any(x == 0, 2)) == n(k) - m(k)); end, end
+x = (1:200000)' / 200000; near = [ones(size(x)), x, x.^2] \ (1 + 2 * x - 3 * x.^2); assert(norm(near - [1; 2; -3]) < 1e-9)
+assert(norm([1; 1i; 0] \ [1; 1i; 5] - 1) < 1e-14 && norm([1; 2] \ [1i; 2i] - 1i) < 1e-14)
+[p, q, r, s] = ndgrid(1:2, 3:5, int8([7 9]), 4); assert(isequal(size(p), [2 3 2]) && p(2, 1, 1) == 2 && q(1, 3, 2) == 5 && r(2, 2, 2) == 9 && isa(r, 'int8') && all(s(:) == 4)); [p, q, r] = ndgrid(1:3); assert(isequal(size(r), [3 3 3]) && isequal(q, permute(p, [2 1 3])))

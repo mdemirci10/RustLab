@@ -275,7 +275,7 @@ fn dilate(a: &Tensor, h: &Tensor, erode: bool) -> Tensor {
     let (lo, hi) = if class == Class::Logical { (0.0, 1.0) } else { class.int_range().unwrap_or((f64::NEG_INFINITY, f64::INFINITY)) };
     Tensor::with_class(a.dims.clone(), o.into_iter().map(|x| (x * s).clamp(lo, hi) + 0.0).collect(), class)
 }
-fn around(conn: usize) -> &'static [(isize, isize)] {
+pub(super) fn around(conn: usize) -> &'static [(isize, isize)] {
     const N: [(isize, isize); 8] = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)];
     if conn == 4 { &N[..4] } else { &N }
 }

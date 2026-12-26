@@ -125,7 +125,7 @@ function [s, map] = ssim(a, ref, varargin)
 end
 function o = imoptions_(o, a)
     n = fieldnames(o); if mod(numel(a), 2), error('images:options', 'Options come in pairs of a name and a value.'); end
-    for k = 1:2:numel(a), i = find(strncmpi(a{k}, n, numel(char(a{k})))); if ~isscalar(i), error('images:options', 'Unknown option ''%s''.', char(string(a{k}))); end, o.(n{i}) = a{k+1}; end
+    for k = 1:2:numel(a), i = find(strcmpi(a{k}, n)); if isempty(i), i = find(strncmpi(a{k}, n, numel(char(a{k})))); end, if ~isscalar(i), error('images:options', 'Unknown option ''%s''.', char(string(a{k}))); end, o.(n{i}) = a{k+1}; end
 end
 function m = mean2(a), m = mean(double(a(:))); end
 function s = std2(a), s = std(double(a(:))); end

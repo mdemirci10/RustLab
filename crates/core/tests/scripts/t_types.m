@@ -72,3 +72,5 @@ add_line('so', {'c/1', 'k/1', 's/1', 's/2'}, {'s/1', 's/2', 'y/1', 'n/1'});
 for k = 1:2, o = sim('so', 'StopTime', '3'); assert(isequal(o.yout{1}.Values.Data, [2; 6; 12; 20])); end
 set_param('so/s', 'System', 'onCleanup'); try, sim('so'); error('no'); catch e, assert(contains(e.message, 'matlab.System')); end
 close_system('so', 0);
+
+assert(isequal(class(cast(3.6, 'like', int8(1))), 'int8') && cast(3.6, 'like', int8(1)) == 4 && isreal(cast(2, 'like', 1)))

@@ -41,16 +41,16 @@ pub struct Spec {
     pub size: (f64, f64),
     pub params: &'static [Param],
 }
-const fn p(name: &'static str, default: &'static str, label: &'static str) -> Param {
+pub(super) const fn p(name: &'static str, default: &'static str, label: &'static str) -> Param {
     Param { name, default, label, choices: &[] }
 }
-const fn c(name: &'static str, default: &'static str, label: &'static str, choices: &'static [&'static str]) -> Param {
+pub(super) const fn c(name: &'static str, default: &'static str, label: &'static str, choices: &'static [&'static str]) -> Param {
     Param { name, default, label, choices }
 }
-const fn s(group: &'static str, kind: &'static str, name: &'static str, size: (f64, f64), about: &'static str, params: &'static [Param]) -> Spec {
+pub(super) const fn s(group: &'static str, kind: &'static str, name: &'static str, size: (f64, f64), about: &'static str, params: &'static [Param]) -> Spec {
     Spec { kind, name, group, about, size, params }
 }
-const ONOFF: &[&str] = &["off", "on"];
+pub(super) const ONOFF: &[&str] = &["off", "on"];
 const RELOPS: &[&str] = &["==", "~=", "<", "<=", ">=", ">"];
 const CLASSES: &[&str] = &["Inherit: Inherit via internal rule", "Inherit: Same as input", "Inherit: Inherit via back propagation", "double", "single", "int8", "uint8", "int16", "uint16", "int32", "uint32", "boolean", "fixdt(1,16)", "fixdt(1,16,0)", "fixdt(1,16,2^0,0)"];
 const EDGES: &[&str] = &["None", "Rising", "Falling", "Either", "Level"];
@@ -62,9 +62,9 @@ const ENABLED: Param = c("enabled", "on", "Enable assertion", ONOFF);
 const HALT: Param = c("stopWhenAssertionFail", "on", "Stop the simulation when the check fails", ONOFF);
 const EXPORT: Param = c("export", "off", "Output the result of the check", ONOFF);
 const TS0: Param = p("SampleTime", "0", "Sample time (0 for continuous)");
-const TS: Param = p("SampleTime", "-1", "Sample time (-1 to inherit)");
+pub(super) const TS: Param = p("SampleTime", "-1", "Sample time (-1 to inherit)");
 
-const OWN_GROUPS: &[&str] = &["Commonly Used", "Continuous", "Discontinuities", "Discrete", "Logic and Bit Operations", "Lookup Tables", "Math Operations", "Model Verification", "Ports & Subsystems", "Signal Attributes", "Signal Routing", "Sinks", "Sources", "User-Defined Functions", CTL, DSP, COM, FLP];
+const OWN_GROUPS: &[&str] = &["Commonly Used", "Continuous", "Discontinuities", "Discrete", "Logic and Bit Operations", "Lookup Tables", "Math Operations", "Model Verification", "Ports & Subsystems", "Signal Attributes", "Signal Routing", "Sinks", "Sources", "User-Defined Functions", CTL, DSP, COM, super::vision::GROUP, FLP];
 pub const GROUPS: &[&str] = &both::<&str, { OWN_GROUPS.len() + super::phys::list::GROUPS.len() }>(OWN_GROUPS, &super::phys::list::GROUPS);
 const CTL: &str = "Control System";
 const DSP: &str = "Signal Processing";
@@ -74,7 +74,7 @@ const GRAY: &[&str] = &["Gray", "Binary"];
 const BITS: &[&str] = &["Integer", "Bit"];
 const WIN: Param = p("WindowLength", "4", "Window length");
 const RUN: Param = c("run", "off", "Running: over all samples so far", ONOFF);
-const OPEN: Param = c("OpenAtSimulationStart", "on", "Show a figure at the end of the simulation", ONOFF);
+pub(super) const OPEN: Param = c("OpenAtSimulationStart", "on", "Show a figure at the end of the simulation", ONOFF);
 /// Kinds repeated in the first group.
 pub const COMMON: [&str; 16] = ["Constant", "Gain", "Sum", "Product", "Integrator", "TransferFcn", "Scope", "Step", "Sin", "Mux", "Demux", "Switch", "Saturate", "UnitDelay", "SubSystem", "Outport"];
 
@@ -106,7 +106,8 @@ const fn both<T: Copy, const N: usize>(a: &[T], b: &[T]) -> [T; N] {
     o
 }
 /// All blocks, those of physical networks last.
-pub const LIBRARY: &[Spec] = &both::<Spec, { SIGNAL_BLOCKS.len() + super::phys::list::SPECS.len() }>(SIGNAL_BLOCKS, super::phys::list::SPECS);
+pub const LIBRARY: &[Spec] = &both::<Spec, { OWN.len() + super::phys::list::SPECS.len() }>(OWN, super::phys::list::SPECS);
+const OWN: &[Spec] = &both::<Spec, { SIGNAL_BLOCKS.len() + super::vision::SPECS.len() }>(SIGNAL_BLOCKS, super::vision::SPECS);
 const SIGNAL_BLOCKS: &[Spec] = &[
     // Sources
     s(SRC, "Constant", "Constant", SQ, "Output a constant value.", &[p("Value", "1", "Constant value"), c("VectorParams1D", "on", "Interpret vector parameters as 1-D", ONOFF), p("SampleTime", "inf", "Sample time")]),
@@ -133,7 +134,7 @@ const SIGNAL_BLOCKS: &[Spec] = &[
     s(SRC, "Ground", "Ground", (20.0, 20.0), "Output zero.", &[]),
     s(SRC, "Inport", "In1", (30.0, 14.0), "Input of a subsystem or model.", &[p("Port", "1", "Port number"), p("PortDimensions", "-1", "Port dimensions (-1 to inherit)"), c("OutDataTypeStr", "Inherit: auto", "Data type", &["Inherit: auto", "double", "single", "int8", "uint8", "int16", "uint16", "int32", "uint32", "boolean"])]),
     // Sinks
-    s(SNK, "Scope", "Scope", (30.0, 32.0), "Plot signals against time. Double-click after a simulation.", &[p("NumInputPorts", "1", "Number of input ports"), c("OpenAtSimulationStart", "off", "Open when the simulation runs", ONOFF)]),
+    s(SNK, "Scope", "Scope", (30.0, 32.0), "Plot signals against time. Double-click after a simulation.", &[p("NumInputPorts", "1", "Number of input ports"), c("OpenAtSimulationStart", "off", "Open when the simulation runs", ONOFF), p("TimeSpan", "auto", "Time span (s), or auto for the whole run"), c("TriggerMode", "Off", "Trigger", &["Off", "Auto", "Normal", "Once"]), c("TriggerType", "Edge", "Trigger type", &["Edge", "Pulse Width", "Timeout"]), p("TriggerChannel", "1", "Trigger source (number of the signal)"), c("TriggerPolarity", "Rising", "Polarity", &["Rising", "Falling", "Either"]), p("TriggerLevel", "0", "Trigger level"), p("TriggerHysteresis", "0", "Hysteresis"), p("TriggerWidth", "[0 inf]", "Pulse width [min max], or time without an edge (s)"), p("TriggerPosition", "50", "Place of the trigger in the window (%)"), p("TriggerDelay", "0", "Delay (s)"), p("TriggerHoldoff", "0", "Holdoff (s)")]),
     s(SNK, "XYGraph", "XY Graph", (30.0, 38.0), "Plot the second input against the first.", &[]),
     s(SNK, "Display", "Display", (90.0, 30.0), "Show the last value of a signal.", &[]),
     s(SNK, "ToWorkspace", "To Workspace", BOX, "Store a signal in the simulation output.", &[p("VariableName", "simout", "Variable name"), c("SaveFormat", "Timeseries", "Save format", &["Timeseries", "Structure With Time", "Structure", "Array"])]),
@@ -267,7 +268,7 @@ const SIGNAL_BLOCKS: &[Spec] = &[
     s(SUB, "ForIterator", "For Iterator", (50.0, 32.0), "Run the subsystem several times at each time step.", &[c("ResetStates", "held", "States when starting", &["held", "reset"]), c("IterationSource", "internal", "Iteration limit source", &["internal", "external"]), p("IterationLimit", "5", "Iteration limit"), c("IndexMode", "One-based", "Index mode", &["One-based", "Zero-based"])]),
     s(SUB, "WhileIterator", "While Iterator", (50.0, 32.0), "Run the subsystem at each time step for as long as a condition holds.", &[p("MaxIters", "5", "Maximum number of iterations (-1 for unlimited)"), c("WhileBlockType", "while", "While loop type", &["while", "do-while"]), c("ResetStates", "held", "States when starting", &["held", "reset"])]),
     s(SUB, "FunctionCallGenerator", "Function-Call Generator", (50.0, 32.0), "Call function-call subsystems at a fixed rate.", &[p("sample_time", "1", "Sample time"), p("numberOfIterations", "1", "Number of iterations")]),
-    s(SUB, "ModelReference", "Model", (100.0, 50.0), "Another model used as a block.", &[p("ModelName", "", "Model name")]),
+    s(SUB, "ModelReference", "Model", (100.0, 50.0), "Another model used as a block.", &[p("ModelName", "", "Model name"), p("ParameterArgumentValues", "", "Model arguments: struct('name', value, ...)")]),
     // User
     s(USR, "Fcn", "Fcn", BOX, "Expression of the input vector u.", &[p("Expr", "sin(u(1)*exp(2.3*(-u(2))))", "Expression")]),
     s(USR, "MATLABFunction", "MATLAB Function", (80.0, 50.0), "A function written in the MATLAB language. Persistent variables keep their values between steps.", &[p("ParameterNames", "", "Arguments taken from the workspace instead of ports"), TS, p("Script", "function y = fcn(u)\ny = u;\nend", "Function")]),
@@ -406,7 +407,8 @@ pub static PRESETS: &[Preset] = &[
 ];
 /// Where Simulink's own library keeps blocks that are not built into it: our name, the
 /// block's path, and its mask type. Files refer to these blocks by path.
-pub const SOURCES: &[(&str, &str, &str)] = &[
+pub const SOURCES: &[(&str, &str, &str)] = &both::<(&str, &str, &str), { OWN_SOURCES.len() + super::vision::SOURCES.len() }>(OWN_SOURCES, super::vision::SOURCES);
+const OWN_SOURCES: &[(&str, &str, &str)] = &[
     ("RepeatingSequence", "simulink/Sources/Repeating\nSequence", "Repeating table"),
     ("RepeatingSequenceInterpolated", "simulink/Sources/Repeating\nSequence\nInterpolated", "Repeating Sequence Interpolated"),
     ("RepeatingSequenceStair", "simulink/Sources/Repeating\nSequence\nStair", "Repeating Sequence Stair"),

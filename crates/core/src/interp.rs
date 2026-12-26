@@ -1723,6 +1723,7 @@ const LIBS: &[&str] = &[
     include_str!("builtins/lib/base.m"),
     include_str!("sim/lib.m"),
     include_str!("builtins/lib/data.m"),
+    include_str!("builtins/lib/vision.m"),
     include_str!("builtins/lib/sparse.m"),
     include_str!("builtins/lib/control.m"),
     include_str!("builtins/lib/signal.m"),

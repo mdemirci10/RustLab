@@ -783,6 +783,14 @@ fn picture(p: &Painter, r: Rect, b: &Block, k: f32, line: Color32, paper: Color3
         "AnalogFilterDesign" | "BiquadFilter" => d.curve(None, &[(0.0, 0.85), (0.45, 0.85), (0.65, 0.15), (1.0, 0.1)]),
         "MPSKModulator" | "RectangularQAMModulator" => d.text(&format!("{}-{}", g("M"), if b.kind.starts_with("MPSK") { "PSK" } else { "QAM" })),
         "MPSKDemodulator" | "RectangularQAMDemodulator" => d.two(&format!("{}-{}", g("M"), if b.kind.starts_with("MPSK") { "PSK" } else { "QAM" }), "demod"),
+        k if rustlab_core::sim::vision::SPECS.iter().any(|s| s.kind == k) => {
+            let (i, o) = rustlab_core::sim::vision::labels(b);
+            d.ports(b, i, o);
+            match rustlab_core::sim::spec(k).map_or(k, |s| s.name).split_once(' ') {
+                Some((x, y)) => d.two(x, y),
+                None => d.text(rustlab_core::sim::spec(k).map_or(k, |s| s.name)),
+            }
+        }
         // Short names speak for themselves; long ones take two lines.
         k => match rustlab_core::sim::spec(k).map_or(k, |s| s.name).split_once(' ') {
             Some((x, y)) => d.two(x, y),
