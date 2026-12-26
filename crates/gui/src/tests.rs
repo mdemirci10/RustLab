@@ -41,6 +41,9 @@ fn shot(h: &mut H, name: &str) {
     if let Some(d) = std::env::var_os("RUSTLAB_SHOTS") {
         h.run_steps(3);
         std::fs::create_dir_all(&d).expect("folder for pictures");
+        // One picture at a time: without a graphics card, several at once outlast the time a picture may take.
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         h.render().expect("render").save(Path::new(&d).join(format!("{name}.png"))).expect("save");
     }
 }
