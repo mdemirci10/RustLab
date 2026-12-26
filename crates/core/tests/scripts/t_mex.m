@@ -36,6 +36,18 @@ mex('-R2018a', fullfile(src, 'mx_new.c'), '-outdir', d); assert(isequal(mx_new([
 % compiling again replaces the loaded function; mistakes are reported
 w = fullfile(d, 'mx_ver.c'); h = '#include "mex.h"'; t = 'void mexFunction(int l, mxArray *p[], int r, const mxArray *q[]) { p[0] = mxCreateDoubleScalar(%d); }';
 for k = 1:2, i = fopen(w, 'w'); fprintf(i, ['%s\n' t '\n'], h, k); fclose(i); mex(w, '-outdir', d); assert(mx_ver() == k); end
+% the interface of C++
+mex('-outdir', d, fullfile(src, 'mx_plus.cpp'), '-silent');
+A = [1 2; 3 4]; B = mx_plus('scale', 2, A); assert(isequal(B, [2 4; 106 8]) && isequal(A, [1 2; 3 4]) && isequal(mx_plus("sum", [1 2 3; 4 5 6]), [5 7 9]) && isequal(size(mx_plus('sum', zeros(0, 3))), [1 3]))
+assert(isequal(mx_plus('complex', [1 + 2i, 3 - 1i]), conj([1 + 2i, 3 - 1i]) * 1i))
+[c, q] = mx_plus('text', ["ab" "ğü"; "" missing]); assert(isequal(c, {'ab!', '!', 'ğü!', 'none'}) && isstring(q) && isequal(size(q), [2 2]) && q(1) == "changed ğ" && ismissing(q(4)))
+q = mx_plus('struct', struct('name', {'a', "b"}, 'value', {1, 2})); assert(isequal(size(q), [1 2]) && q(2).value == 4 && isstring(q(2).name) && isa(q(1).count, 'int32') && q(1).count == 2)
+z = sparse([1 3 2], [1 1 4], [5 6 7], 3, 5); assert(isequal(mx_plus('sparse', z), z' * 10) && issparse(mx_plus('sparse', z)))
+[m, k, h, v] = mx_plus('call', [3 9 4]); assert(m == 9 && k == 2 && h == 5 && isequal(v, int16([1 2 3])) && isa(v, 'int16')); assert(strcmp(mx_plus('catch'), 'a:b|inside'))
+q = mx_plus('share', [1 2 3]); assert(isequal(q, {[1 2 3], [-1 2 3], 5, "word"})); g = mx_plus('same', @(x) x + 1); assert(g(1) == 2 && isequal(mx_plus('same', {1, {true, single(2)}, uint64(7)}), {1, {true, single(2)}, uint64(7)}) && isequal(size(mx_plus('same', zeros(2, 0, 3))), [2 0 3]))
+assert(mx_plus('calls') > 10); try, mx_plus('nothing'); error('x'); catch e, assert(strcmp(e.identifier, 'RustLab:test') && strcmp(e.message, 'Unknown name nothing')); end
+for q = {{'wrong', 1}, {'index', 1:3}, {'struct', 5}}, try, mx_plus(q{1}{:}); error('x'); catch e, assert(strcmp(e.identifier, 'MATLAB:mex:CppMexException')); end, end
+
 i = fopen(w, 'w'); fprintf(i, 'this is not C\n'); fclose(i);
 try, mex(w, '-outdir', d); error('x'); catch e, assert(contains(e.message, 'mx_ver.c')); end
 try, mex('nosuch.c'); error('x'); catch e, assert(contains(e.message, 'does not exist')); end
