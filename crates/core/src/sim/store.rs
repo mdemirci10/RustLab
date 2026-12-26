@@ -106,7 +106,7 @@ impl Reading<'_> {
             n.given_conns = Some((c("lconn"), c("rconn")));
         }
         // Where the settings tell the ports, a second source would only disagree.
-        if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference"].contains(&n.kind.as_str()) {
+        if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference", "MATLABSystem"].contains(&n.kind.as_str()) {
             (n.given, n.given_conns) = (None, None);
         }
         n.sid = get("SID").map(String::from);
@@ -277,7 +277,7 @@ fn corners(path: &[[f64; 2]], end: (f64, f64)) -> Vec<[f64; 2]> {
 }
 /// Settings that other versions of the format write in another way.
 fn choice<'a>(kind: &str, k: &str, v: &'a str) -> &'a str {
-    let Some(p) = param(kind, k).filter(|p| !p.choices.is_empty()) else { return v };
+    let Some(p) = param(kind, k).filter(|p| !p.choices.is_empty() && !p.open()) else { return v };
     if let Some(c) = p.choices.iter().find(|c| c.eq_ignore_ascii_case(v)) {
         return c;
     }

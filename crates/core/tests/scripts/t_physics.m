@@ -299,7 +299,7 @@ add_line('deep', h.RConn(1), g.LConn(1));
 add_line('deep', {'V/RConn1', 'S/RConn1', 'I/RConn1'}, {'G/LConn1', 'G/LConn1', 'Y/LConn1'});
 add_line('deep', 'Y/1', 'O/1');
 assert(isequal(get_param('deep/RC', 'Ports'), [0 0 0 0 0 1 1]));
-set_param('deep', 'StopTime', '3', 'RelTol', '1e-9', 'AbsTol', '1e-9', 'SaveFormat', 'Array');
+set_param('deep', 'StopTime', '3', 'RelTol', '1e-9', 'AbsTol', '1e-9', 'SaveFormat', 'Array', 'SimscapeLogType', 'all', 'SimscapeLogName', 'inner');
 r = sim('deep');
 near(r.yout, 2500 * exp(-2 * r.tout), 1e-4);
 d = tempname;
@@ -310,6 +310,7 @@ for ext = {'.slx', '.mdl'}
     close_system('deep', 0);
     load_system(f);
     q = sim('deep');
+    assert(isequal(q.inner.RC.R.i.series.values, r.inner.RC.R.i.series.values));
     assert(isequal(q.yout, r.yout) && strcmp(get_param('deep/RC/R', 'BlockType'), 'Resistor') && strcmp(get_param('deep/RC/n', 'Side'), 'Right'));
 end
 s = fileread(f);

@@ -133,23 +133,31 @@ pub(super) enum Rate {
 #[derive(Clone)]
 pub(super) struct Fit {
     pub class: Class,
+    pub fix: Option<Fix>,
     pub saturate: bool,
     pub round: fn(f64) -> f64,
+    /// Take the type of the first input.
+    pub same: bool,
+    /// The number is the stored integer, not the value it stands for.
+    pub stored: bool,
 }
 impl Fit {
     fn apply(&self, v: f64) -> f64 {
+        if let Some(f) = self.fix {
+            let q = (self.round)(if self.stored { v } else { (v - f.bias) / f.slope });
+            return self.within(if q.is_nan() { 0.0 } else { q }, f.range()) * f.slope + f.bias;
+        }
         match self.class.int_range() {
             None if self.class == Class::Logical => (v != 0.0) as u8 as f64,
             None if self.class == Class::Single => v as f32 as f64,
             None => v,
             Some(_) if v.is_nan() => 0.0,
-            Some((lo, hi)) if self.saturate || v.is_infinite() => (self.round)(v).min(hi).max(lo),
-            // Numbers beyond the range wrap around.
-            Some((lo, hi)) => {
-                let (r, span) = ((self.round)(v), hi - lo + 1.0);
-                if r >= lo && r <= hi { r } else { (r - lo).rem_euclid(span) + lo }
-            }
+            Some(range) => self.within((self.round)(v), range),
         }
+    }
+    /// Numbers beyond the range saturate or wrap around.
+    fn within(&self, r: f64, (lo, hi): (f64, f64)) -> f64 {
+        if self.saturate || r.is_infinite() { r.min(hi).max(lo) } else if r >= lo && r <= hi { r } else { (r - lo).rem_euclid(hi - lo + 1.0) + lo }
     }
 }
 pub(super) struct Node {
@@ -168,6 +176,8 @@ pub(super) struct Node {
     /// Output cannot change between major steps.
     pub held: bool,
     pub fit: Option<Fit>,
+    /// Saturation and rounding asked for, whatever the type.
+    pub how: (bool, fn(f64) -> f64),
     /// The same block as a program, for signals the fast path does not know.
     pub formula: Option<(String, Vec<Value>)>,
 }
@@ -274,7 +284,7 @@ pub struct Sim {
 }
 impl Node {
     pub fn new(op: Op, path: &str, ins: usize) -> Node {
-        Node { op, path: path.into(), ins: vec![OPEN_INPUT; ins], gate: None, unit: None, rate: Rate::Inherit, x: 0..0, d: vec![], last: 0.0, held: false, fit: None, formula: None }
+        Node { op, path: path.into(), ins: vec![OPEN_INPUT; ins], gate: None, unit: None, rate: Rate::Inherit, x: 0..0, d: vec![], last: 0.0, held: false, fit: None, how: (false, f64::floor), formula: None }
     }
 }
 pub(super) const OPEN_INPUT: usize = usize::MAX;
@@ -468,7 +478,14 @@ impl Sim {
             // Arithmetic on other classes rounds and wraps as they do.
             let class = self.ty[i].class;
             if nd.fit.is_none() && class != Class::Double && self.ty[i].bus.is_none() && !matches!(nd.op, Op::Wire | Op::Out { .. } | Op::Kernel(_) | Op::Slice(_) | Op::Constant(..) | Op::Compare(..) | Op::Logic(_)) {
-                nd.fit = Some(Fit { class, saturate: false, round: f64::floor });
+                nd.fit = Some(Fit { class, fix: None, saturate: nd.how.0, round: nd.how.1, same: false, stored: false });
+            }
+            // Initial values of a fixed-point signal must be numbers it can hold.
+            if let (None, Some(_), Op::Delay { .. } | Op::Memory { .. } | Op::Merge { .. }) = (&nd.fit, self.ty[i].fix, &nd.op) {
+                nd.fit = Some(Fit { class, fix: self.ty[i].fix, saturate: true, round: f64::round, same: false, stored: false });
+            }
+            if let Some(f) = nd.fit.as_mut().filter(|f| f.same) {
+                (f.class, f.fix) = (class, self.ty[i].fix);
             }
             nd.x = self.nx..self.nx + nx;
             nd.d = d;
@@ -481,7 +498,11 @@ impl Sim {
         let t = self.raw_ty(it, i, w).map_err(|e| from(&self.nodes[i].path, e))?;
         let f = &self.nodes[i].fit;
         Ok(t.map(|t| match f {
-            Some(f) if t.bus.is_none() => Ty { class: f.class, ..t },
+            Some(f) if f.same => match self.nodes[i].ins.first().and_then(|k| w[*k].as_ref()) {
+                Some(u) if t.bus.is_none() => Ty { class: u.class, fix: u.fix, ..t },
+                _ => t,
+            },
+            Some(f) if t.bus.is_none() => Ty { class: f.class, fix: f.fix, ..t },
             _ => t,
         }))
     }
@@ -737,6 +758,7 @@ impl Sim {
         }).collect();
         // The fastest sampled input sets the pace of what inherits.
         let mut pace: Vec<Option<(f64, f64)>> = self.nodes.iter().map(|n| if let Rate::Every(a, b) = n.rate { Some((a, b)) } else { None }).collect();
+        let ratio = |o: &Op| if let Op::Kernel(k) = o { k.pace() } else { 1.0 };
         loop {
             let mut moved = false;
             for i in 0..n {
@@ -748,7 +770,7 @@ impl Sim {
                     smooth[i] = true;
                     moved = true;
                 }
-                let r = nd.ins.iter().filter_map(|k| pace[*k]).min_by(|a, b| a.0.total_cmp(&b.0));
+                let r = nd.ins.iter().filter_map(|k| pace[*k]).min_by(|a, b| a.0.total_cmp(&b.0)).map(|r| (r.0 * ratio(&nd.op), r.1));
                 if r.is_some() && pace[i].is_none_or(|p| r.unwrap().0 < p.0) {
                     pace[i] = r;
                     moved = true;
@@ -760,6 +782,8 @@ impl Sim {
         }
         for i in 0..n {
             if let (true, Rate::Inherit, false, Some((a, b))) = (sampled(&self.nodes[i].op), self.nodes[i].rate, smooth[i], pace[i]) {
+                // A slower output still needs every input.
+                let a = if ratio(&self.nodes[i].op) > 1.0 { self.nodes[i].ins.iter().filter_map(|k| pace[*k]).map(|r| r.0).fold(f64::INFINITY, f64::min) } else { a };
                 self.nodes[i].rate = Rate::Every(a, b);
             }
         }
@@ -781,6 +805,9 @@ impl Sim {
             }
         }
         if self.config.contains_key("Pure") {
+            if let Some(nd) = self.nodes.iter().find(|n| ratio(&n.op) != 1.0) {
+                return err_id("Simulink:SampleTime:Inherited", format!("Block '{}' changes the rate of its input, which has no sample time. Set the sample time of the source.", nd.path));
+            }
             // Nothing sets a rate: count in steps as a discrete model does.
             let h = self.step_setting("FixedStep")?.unwrap_or(0.2);
             for nd in &mut self.nodes {
@@ -833,8 +860,8 @@ impl Sim {
                     },
                     Op::Compare(..) | Op::Logic(_) | Op::Jump(_) | Op::Relay { .. } | Op::Quantizer(_) if free => nd.ins.iter().all(|k| held[*k]),
                     Op::Constant(..) | Op::Store(..) | Op::Write(_) | Op::Count | Op::Step { .. } | Op::Pulse { .. } | Op::Square { .. } | Op::Hold | Op::Delay { .. } | Op::DiscreteLinear(_) | Op::Accumulate { .. } | Op::Random { .. } | Op::Compare(..) | Op::Logic(_) | Op::Jump(_) | Op::Relay { .. } | Op::Quantizer(_) | Op::Gate { .. } | Op::Memory { .. } | Op::Derivative => true,
-                    Op::Sine { .. } | Op::Clock => matches!(nd.rate, Rate::Every(..)),
-                    Op::External { .. } | Op::Ramp { .. } | Op::Sawtooth { .. } | Op::Repeat { .. } | Op::Chirp { .. } | Op::Table { .. } | Op::Transport { .. } | Op::Integrator { .. } | Op::StatePort(_) | Op::Linear(_) | Op::RateLimit { .. } => false,
+                    Op::Sine { .. } | Op::Clock | Op::Table { .. } | Op::Sawtooth { .. } | Op::Ramp { .. } | Op::Repeat { .. } | Op::Chirp { .. } => matches!(nd.rate, Rate::Every(..)),
+                    Op::External { .. } | Op::Transport { .. } | Op::Integrator { .. } | Op::StatePort(_) | Op::Linear(_) | Op::RateLimit { .. } => false,
                     _ => nd.ins.iter().all(|k| held[*k]),
                 };
                 if held[i] && !own {
@@ -2052,14 +2079,14 @@ impl Sim {
 }
 
 /// The classic multiplicative generator with modulus 2^31 - 1.
-struct Lehmer(f64);
+pub(super) struct Lehmer(pub f64);
 impl Lehmer {
-    fn next(&mut self) -> f64 {
+    pub fn next(&mut self) -> f64 {
         let s = if self.0 < 1.0 { 1_144_108_930.0 } else { self.0 % 2_147_483_647.0 };
         self.0 = (s * 16807.0) % 2_147_483_647.0;
         self.0 / 2_147_483_647.0
     }
-    fn normal(&mut self) -> f64 {
+    pub fn normal(&mut self) -> f64 {
         let (a, b) = (self.next(), self.next());
         (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()
     }

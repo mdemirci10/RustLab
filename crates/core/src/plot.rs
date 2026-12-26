@@ -169,6 +169,66 @@ impl Figure {
         Some([a.pos[0] * w, top + a.pos[1] * (h - top), a.pos[2] * w, a.pos[3] * (h - top)])
     }
 }
+/// The box of flat axes, with limits as logarithms where the scale is logarithmic.
+pub struct Frame {
+    /// Left, top, width and height.
+    pub rect: [f64; 4],
+    pub x: (f64, f64),
+    pub y: (f64, f64),
+    pub log: [bool; 2],
+    rev: bool,
+    xt: Vec<f64>,
+    yt: Vec<f64>,
+    ylab: Vec<String>,
+    /// Room for the labels of the y axis.
+    tw: f64,
+}
+impl Frame {
+    /// The data at a point of the drawing.
+    pub fn data(&self, x: f64, y: f64) -> (f64, f64) {
+        let [l, t, w, h] = self.rect;
+        let fy = if self.rev { (y - t) / h } else { (t + h - y) / h };
+        let back = |v: f64, log: bool| if log { 10f64.powf(v) } else { v };
+        (back(self.x.0 + (x - l) / w * (self.x.1 - self.x.0), self.log[0]), back(self.y.0 + fy * (self.y.1 - self.y.0), self.log[1]))
+    }
+    /// Where data lies in the drawing.
+    pub fn at(&self, x: f64, y: f64) -> (f64, f64) {
+        let [l, t, w, h] = self.rect;
+        let lg = |v: f64, log: bool| if log { v.log10() } else { v };
+        let fy = (lg(y, self.log[1]) - self.y.0) / (self.y.1 - self.y.0);
+        (l + (lg(x, self.log[0]) - self.x.0) / (self.x.1 - self.x.0) * w, if self.rev { t + fy * h } else { t + h - fy * h })
+    }
+    pub fn holds(&self, x: f64, y: f64) -> bool {
+        let [l, t, w, h] = self.rect;
+        x >= l && x <= l + w && y >= t && y <= t + h
+    }
+}
+/// Value of a line at `x`, between its points; none beyond its ends.
+pub fn value_at(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
+    let i = xs.windows(2).position(|w| w[0] <= x && x <= w[1] && w[1] > w[0])?;
+    let f = (x - xs[i]) / (xs[i + 1] - xs[i]);
+    Some(if f == 0.0 { ys[i] } else if f == 1.0 { ys[i + 1] } else { ys[i] + f * (ys[i + 1] - ys[i]) })
+}
+/// Measurements of a line between two places: least, greatest, mean and root mean square over x.
+pub fn measure(xs: &[f64], ys: &[f64], a: f64, b: f64) -> Option<[f64; 4]> {
+    let (a, b) = (a.min(b), a.max(b));
+    let mut p: Vec<(f64, f64)> = value_at(xs, ys, a).map(|v| (a, v)).into_iter().collect();
+    p.extend(xs.iter().zip(ys).filter(|q| *q.0 > a && *q.0 < b && q.1.is_finite()).map(|q| (*q.0, *q.1)));
+    p.extend(value_at(xs, ys, b).map(|v| (b, v)));
+    let (first, last) = (p.first()?, p.last()?);
+    let span = last.0 - first.0;
+    if !(span > 0.0) {
+        return None;
+    }
+    // Straight pieces: the square of one integrates to (u^2 + u v + v^2) / 3.
+    let (m, s) = p.windows(2).fold((0.0, 0.0), |(m, s), w| {
+        let (h, u, v) = (w[1].0 - w[0].0, w[0].1, w[1].1);
+        (m + h * (u + v) / 2.0, s + h * (u * u + u * v + v * v) / 3.0)
+    });
+    let lo = p.iter().map(|q| q.1).fold(f64::INFINITY, f64::min);
+    let hi = p.iter().map(|q| q.1).fold(f64::NEG_INFINITY, f64::max);
+    Some([lo, hi, m / span, (s / span).sqrt()])
+}
 #[derive(Clone, Default)]
 pub struct Graphics {
     pub figs: BTreeMap<u32, Figure>,
@@ -602,7 +662,11 @@ impl Figure {
         }
     }
 
-    fn draw2(&self, a: &Axes, r: [f64; 4], o: &mut Vec<Prim>) {
+    /// Where the box of flat axes lies in a drawing of the given size, and what it spans.
+    pub fn frame(&self, a: &Axes, w: f64, h: f64) -> Option<Frame> {
+        self.axes_rect(a, w, h).filter(|_| !a.is3d).map(|r| self.frame_in(a, r))
+    }
+    fn frame_in(&self, a: &Axes, r: [f64; 4]) -> Frame {
         let fs = a.font;
         let b = bounds(a);
         let (mt, mb) = if a.inner { (0.0, 0.0) } else { (if a.title.is_empty() { 14.0 } else { fs + 21.0 }, fs * 1.6 + if a.labels[0].is_empty() { 10.0 } else { fs * 1.6 + 10.0 }) };
@@ -644,6 +708,11 @@ impl Figure {
         } else {
             (xt, yt, ylab)
         };
+        Frame { rect: [px, py, pw, ph], x: xl, y: yl, log: [a.log[0], a.log[1]], rev: a.ydir_rev, xt, yt, ylab, tw }
+    }
+    fn draw2(&self, a: &Axes, r: [f64; 4], o: &mut Vec<Prim>) {
+        let fs = a.font;
+        let Frame { rect: [px, py, pw, ph], x: xl, y: yl, xt, yt, ylab, tw, .. } = self.frame_in(a, r);
         if self.color != [255; 3] && !a.off {
             o.push(Prim::Poly { pts: vec![(px, py), (px + pw, py), (px + pw, py + ph), (px, py + ph)], fill: Some(([255; 3], 1.0)), stroke: None });
         }
@@ -1092,5 +1161,32 @@ impl Figure {
             }
         }
         o + "</svg>\n"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn measurements() {
+        let (x, y) = ([0.0, 1.0, 1.0, 3.0], [0.0, 2.0, 5.0, 5.0]);
+        assert_eq!((value_at(&x, &y, 0.5), value_at(&x, &y, 2.0), value_at(&x, &y, 3.5)), (Some(1.0), Some(5.0), None));
+        let m = measure(&x, &y, 3.0, 0.0).unwrap();
+        assert_eq!((m[0], m[1]), (0.0, 5.0));
+        assert!((m[2] - 11.0 / 3.0).abs() < 1e-12 && (m[3] - ((4.0 / 3.0 + 50.0) / 3.0f64).sqrt()).abs() < 1e-12);
+        assert!(measure(&x, &y, 2.0, 2.0).is_none());
+    }
+    #[test]
+    fn frames_turn_points_into_data() {
+        let mut f = Figure::new(1);
+        let mut a = Axes::new(1, [0.0, 0.0, 1.0, 1.0]);
+        (a.lim, a.log) = ([Some((1.0, 100.0)), Some((-1.0, 3.0)), None], [true, false, false]);
+        f.axes.push(a);
+        let q = f.frame(&f.axes[0], 500.0, 400.0).unwrap();
+        for (x, y) in [(1.0, -1.0), (10.0, 0.5), (100.0, 3.0)] {
+            let p = q.at(x, y);
+            let d = q.data(p.0, p.1);
+            assert!(q.holds(p.0, p.1) && (d.0 - x).abs() < 1e-9 * x && (d.1 - y).abs() < 1e-9, "{d:?}");
+        }
     }
 }

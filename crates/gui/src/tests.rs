@@ -430,7 +430,7 @@ fn every_block_draws() {
     click(&mut h, "Fit View");
     shot(&mut h, "model-blocks");
     if std::env::var_os("RUSTLAB_SHOTS").is_some() {
-        for (i, c) in [(300.0, 200.0), (850.0, 200.0), (300.0, 560.0), (850.0, 560.0), (300.0, 920.0), (850.0, 920.0), (300.0, 1250.0), (850.0, 1250.0), (300.0, 1500.0), (850.0, 1500.0)].iter().enumerate() {
+        for (i, c) in [(300.0, 200.0), (850.0, 200.0), (300.0, 560.0), (850.0, 560.0), (300.0, 920.0), (850.0, 920.0), (300.0, 1280.0), (850.0, 1280.0), (300.0, 1540.0), (850.0, 1540.0), (300.0, 1800.0), (850.0, 1800.0)].iter().enumerate() {
             h.state_mut().diagrams[0].look_at(egui::pos2(c.0, c.1), 1.7);
             shot(&mut h, &format!("blocks-{i}"));
         }
@@ -478,6 +478,35 @@ fn models_from_the_toolstrip() {
     h.state_mut().close_model(0);
     h.run_steps(2);
     assert!(h.state().models.is_empty());
+}
+
+#[test]
+fn zoom_and_cursors() {
+    let mut h = start();
+    console(&mut h, "t = 0:0.01:10; subplot(2,1,1); plot(t, sin(t), t, 2*t); legend('sine', 'ramp'); subplot(2,1,2); plot(t, cos(t)); grid on");
+    h.run_steps(4);
+    click(&mut h, "Cursors");
+    h.state_mut().figs.get_mut(&1).unwrap().cursors = Some([2.0, 6.0]);
+    h.run_steps(3);
+    shot(&mut h, "figure-cursors");
+    // sine, ramp and cosine at the first cursor, and the mean of the ramp
+    for v in ["0.9093", "4", "-0.41615", "8"] {
+        assert!(h.query_all_by_label(v).next().is_some(), "{v}");
+    }
+    click(&mut h, "Zoom");
+    let r = h.query_all_by_label("Cursors").next().unwrap().rect();
+    let (a, b) = (egui::pos2(r.max.x + 60.0, r.max.y + 200.0), egui::pos2(r.max.x + 160.0, r.max.y + 240.0));
+    h.drag_at(a);
+    h.run_steps(2);
+    h.hover_at(b);
+    h.run_steps(2);
+    h.drop_at(b);
+    h.run_steps(3);
+    shot(&mut h, "figure-zoom");
+    let l = h.state().figs[&1].fig.axes.iter().map(|a| a.lim[0]).collect::<Vec<_>>();
+    assert!(l[0].is_some() && l[0] == l[1], "{l:?}");
+    click(&mut h, "Reset View");
+    assert!(h.state().figs[&1].fig.axes.iter().all(|a| a.lim[0].is_none()));
 }
 
 #[test]

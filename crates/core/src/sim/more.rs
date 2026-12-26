@@ -588,6 +588,10 @@ pub(super) fn other(a: &mut Args, ni: usize) -> R<Option<Boxed>> {
         "SineLookup" => Box::new(fun(each(None), |_, u, o| (0..o.len()).for_each(|k| o[k] = (std::f64::consts::TAU * u.at(0, k)).sin()))),
         "CosineLookup" => Box::new(fun(each(None), |_, u, o| (0..o.len()).for_each(|k| o[k] = (std::f64::consts::TAU * u.at(0, k)).cos()))),
         // The output data type does the work.
+        "DataTypeConversion" if b.get("ConvertRealWorld").starts_with("Stored") => Box::new(fun(|u| Ok(Ty { fix: None, ..u[0].clone() }), |_, u, o| match u.ty(0).fix {
+            Some(f) => o.iter_mut().zip(u.u(0)).for_each(|(o, v)| *o = ((v - f.bias) / f.slope).round()),
+            None => o.copy_from_slice(u.u(0)),
+        })),
         "DataTypeConversion" => Box::new(fun(|u| Ok(u[0].clone()), copy)),
         "SignalSpecification" => {
             let d = a.vec("Dimensions")?;
@@ -625,7 +629,7 @@ pub(super) fn other(a: &mut Args, ni: usize) -> R<Option<Boxed>> {
             };
             Box::new(Check { test: Box::new(test), enabled: b.on("enabled"), halt: b.on("stopWhenAssertionFail"), code: String::new(), old: vec![], failed: false, path: a.path.into() })
         }
-        _ => return Ok(None),
+        _ => return super::addon::kernel(a),
     }))
 }
 /// One at the instant a signal reaches a value.

@@ -223,7 +223,7 @@ impl Sim {
                 v.resize(v.len().max(k + 1), PortInfo::default());
                 let t = &s.ty[*n];
                 let dims = if t.dims.len() > 1 { t.dims.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("x") } else { t.numel().to_string() };
-                let kind = if t.bus.is_some() { "bus".to_string() } else { format!("{}{}", t.class.name(), if t.complex { " (c)" } else { "" }) };
+                let kind = if t.bus.is_some() { "bus".to_string() } else { format!("{}{}", t.fix.map_or(t.class.name().to_string(), |f| f.text()), if t.complex { " (c)" } else { "" }) };
                 v[*k] = PortInfo { wide: t.len() > 1, dims, kind, step: r[*n] };
             }
             it.sim.control.ports.lock().unwrap().extend(o);
@@ -385,6 +385,46 @@ impl Builder<'_> {
             e.outs.insert((id, i), n);
         }
         Ok(())
+    }
+    /// The output data type a block asks for. The best scaling for `v` replaces one left open.
+    fn data_type(&mut self, b: &Block, vars: &Vars, path: &str, v: &[f64]) -> R<Option<(Class, Option<Fix>)>> {
+        let s = b.get("OutDataTypeStr").trim();
+        if s.is_empty() || s.starts_with("Inherit") || s.starts_with("Bus:") {
+            return Ok(None);
+        }
+        if s == "boolean" {
+            return Ok(Some((Class::Logical, None)));
+        }
+        if let Some(c) = Class::from_name(s).filter(|c| *c != Class::Char) {
+            return Ok(Some((c, None)));
+        }
+        // An expression, a variable, or the plain name of a type.
+        let r = eval_in(self.it, vars, &format!("typespec_({s})")).or_else(|e| eval_in(self.it, vars, &format!("typespec_('{}')", s.replace('\'', "''"))).map_err(|_| e));
+        let r = match r {
+            Ok(r) => r,
+            Err(e) if e.id == "RustLab:interrupt" => return Err(e),
+            Err(e) => return err_id("Simulink:DataType:Invalid", format!("Error in '{path}': invalid data type '{s}'. {}", e.msg)),
+        };
+        if r.is_text() {
+            return Ok(Class::from_name(&r.str()?).map(|c| (c, None)));
+        }
+        let q = r.tensor()?.re.clone();
+        let mut f = Fix { signed: q[0] != 0.0, bits: q[1] as u32, slope: q[2], bias: q[3] };
+        if f.slope == 0.0 {
+            let top = v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            let mut e = if top > 0.0 && top.is_finite() { top.log2().floor() as i32 + 1 + f.signed as i32 - f.bits as i32 } else { 0 };
+            // Rounding may carry into one more bit.
+            if e != 0 && (top / 2f64.powi(e)).round() > f.range().1 {
+                e += 1;
+            }
+            f.slope = 2f64.powi(e);
+        }
+        if f.slope == 1.0 && f.bias == 0.0 {
+            if let Some(c) = Class::from_name(&format!("{}int{}", if f.signed { "" } else { "u" }, f.bits)) {
+                return Ok(Some((c, None)));
+            }
+        }
+        Ok(Some((Class::Double, Some(f))))
     }
     fn block(&mut self, id: u32, b: &Block, path: &str, sys: &System, place: &Place, e: &mut Ends) -> R<()> {
         let (ni, no) = b.ports();
@@ -620,6 +660,7 @@ impl Builder<'_> {
                 Op::Linear(realize(&num, &poly(&q), path)?)
             }
             "StateSpace" => Op::Linear(a.linear()?),
+            "LTISystem" | "AnalogFilterDesign" => super::addon::linear(&mut a, &mut rate)?,
             "PIDController" | "PIDController2DOF" | "DiscretePIDController" => Op::Kernel(Box::new(pid(&mut a)?)),
             "TransportDelay" => {
                 let delay = a.num("DelayTime")?;
@@ -895,6 +936,27 @@ impl Builder<'_> {
                 f.source = Some(src.into());
                 Op::Kernel(Box::new(f))
             }
+            "MATLABSystem" => {
+                let class = b.get("System");
+                let Some(c) = a.it.class(class).map_err(|e| from(path, e))?.filter(|c| c.is_a("matlab.System")) else { return a.fail(&format!("'{class}' is not a class derived from matlab.System.")) };
+                let list = |p: &str, n: usize| (1..=n).map(|i| format!("{p}{i}")).collect::<Vec<_>>().join(",");
+                let (u, y) = (list("u", ni), list("y", no));
+                let comma = if ni > 0 { "," } else { "" };
+                let src = format!("function [{y}] = step_({u}{comma}c, p)\npersistent o\nif isempty(o), o = feval(c); for k = 1:2:numel(p), o.(p{{k}}) = p{{k + 1}}; end, end\n[{y}] = step(o{comma}{u});\nend");
+                let mut props = vec![];
+                for (n, v) in b.params.iter().filter(|p| c.props.iter().any(|q| *q.name == *p.0)) {
+                    props.push(n.as_str().into());
+                    // Text settings of a class are not expressions.
+                    props.push(match eval_in(a.it, a.vars, v) {
+                        Err(e) if e.id == "RustLab:interrupt" => return Err(e),
+                        r => r.unwrap_or(v.as_str().into()),
+                    });
+                }
+                let mut f = Calls::new(crate::interp::function_from(&src).map_err(|e| from(path, e))?, no);
+                f.fixed = vec![(usize::MAX, class.into()), (usize::MAX, Value::cell_row(props))];
+                (f.keeps, f.source) = (true, Some(src));
+                Op::Kernel(Box::new(f))
+            }
             "S-Function" => {
                 let (f, r) = sfun::level1(a.it, a.vars, b, path)?;
                 rate = r;
@@ -1011,7 +1073,8 @@ impl Builder<'_> {
                     x if x > 0.0 && x.is_finite() => Rate::Every(x, v.get(1).copied().unwrap_or(0.0)),
                     x if x == 0.0 && k == "Sin" => Rate::Continuous,
                     x if x == -1.0 => Rate::Inherit,
-                    x if x == 0.0 && matches!(k, "MATLABFunction" | "Chart" | "RateTransition") => Rate::Inherit,
+                    x if x == 0.0 && matches!(k, "MATLABFunction" | "Chart" | "RateTransition" | "Step" | "SignalGenerator" | "FromWorkspace" | "FromFile" | "FromSpreadsheet" | "Constant") => Rate::Inherit,
+                    x if x == f64::INFINITY && k == "Constant" => Rate::Inherit,
                     _ => return a.fail("the sample time must be positive, or -1 to inherit it."),
                 };
             }
@@ -1019,38 +1082,26 @@ impl Builder<'_> {
         if k == "Clock" {
             rate = Rate::Continuous;
         }
-        if matches!(&op, Op::Random { .. }) && k == "SignalGenerator" {
+        if matches!(&op, Op::Random { .. }) && k == "SignalGenerator" && rate == Rate::Inherit {
             rate = Rate::Every(0.1, 0.0);
         }
-        // Output data type, where one is asked for.
-        let class = b.get("OutDataTypeStr").trim().to_string();
-        let fit = match class.as_str() {
-            "" => None,
-            s if s.starts_with("Inherit") => None,
-            "boolean" => Some(Class::Logical),
-            s => {
-                let c = Class::from_name(s).filter(|c| *c != Class::Char);
-                if c.is_none() {
-                    self.s.warnings.push(format!("The data type '{s}' of '{path}' is not supported; the block computes with the type of its inputs."));
-                }
-                c
-            }
-        };
+        let kind = self.data_type(b, &vars, path, if let Op::Constant(v, _) = &op { v } else { &[] })?;
         let n = self.node(op, path, ni, place);
         let nd = &mut self.s.nodes[n];
         (nd.rate, nd.formula) = (rate, formula);
-        nd.fit = fit.map(|class| Fit {
-            class,
-            saturate: b.on("SaturateOnIntegerOverflow"),
-            round: match b.get("RndMeth") {
-                "Ceiling" => f64::ceil,
-                "Convergent" => |x: f64| x.round_ties_even(),
-                "Nearest" => |x: f64| (x + 0.5).floor(),
-                "Round" => f64::round,
-                "Zero" | "Simplest" => f64::trunc,
-                _ => f64::floor,
-            },
-        });
+        let round: fn(f64) -> f64 = match b.get("RndMeth") {
+            "Ceiling" => f64::ceil,
+            "Convergent" => |x: f64| x.round_ties_even(),
+            "Nearest" => |x: f64| (x + 0.5).floor(),
+            "Round" => f64::round,
+            "Zero" | "Simplest" => f64::trunc,
+            _ => f64::floor,
+        };
+        // Parameters go to the nearest number of the type.
+        nd.how = if k == "Constant" { (true, f64::round) } else { (b.on("SaturateOnIntegerOverflow"), round) };
+        let same = matches!(b.get("OutDataTypeStr"), "Inherit: Same as input" | "Inherit: Same as first input");
+        let stored = k == "DataTypeConversion" && b.get("ConvertRealWorld").starts_with("Stored");
+        nd.fit = kind.or(same.then_some((Class::Double, None))).map(|(class, fix)| Fit { class, fix, saturate: nd.how.0, round: nd.how.1, same, stored });
         for i in 0..ni {
             e.ins.insert((id, i), vec![(n, i)]);
         }
