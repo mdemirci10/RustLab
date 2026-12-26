@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "rustlab"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ctrlc",
  "rustlab-core",
@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "rustlab-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gif",
  "image",
@@ -2993,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "rustlab-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui_kittest",

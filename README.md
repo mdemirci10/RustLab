@@ -17,10 +17,12 @@ What RustLab offers for each part of the work:
 | Work | In RustLab |
 | --- | --- |
 | Orbits | Equations of motion with perturbations, solved with `ode45`, `ode113` and other solvers; 3-D plots |
+| Environment and coordinates | Gravity, atmosphere, rotations and quaternions, as functions and blocks; an orbit propagator block |
 | Attitude control | `ss`, `lqr`, `place`, `pidtune`, `bode` and `margin`, and closed loops as block diagrams |
 | Operating modes | State charts, such as detumbling, pointing and safe mode |
 | Sensors and telemetry | Filter design, spectra, statistics and curve fitting; CSV, MAT and HDF5 files |
 | Existing C and C++ code | Called from programs through `mex` |
+| Code from a model | C99 or safe Rust, from models with a fixed step |
 
 An orbit whose plane follows the Sun, which turns about 0.986 degrees a day:
 
@@ -52,10 +54,10 @@ fprintf('Settles in %.0f s\n', info.SettlingTime);
 
 Save either one as a `.m` file and run it in the editor or with `rustlab file.m`.
 
-Not in this version: ready-made blocks and functions for orbits, attitude, sensors and the space
-environment, so these models are written as above; and generating flight code in Rust from a
-model for RTEMS, FreeRTOS or Linux. RustLab is for design and study, and its results have not
-been validated for flight.
+Not in this version: blocks for star trackers, reaction wheels, magnetorquers and other
+satellite equipment; and code from models that contain aerospace blocks. Generated C and Rust
+code has been run on desktop computers only, not on RTEMS, FreeRTOS or flight hardware.
+RustLab is for design and study, and its results have not been validated for flight.
 
 ## Download
 
