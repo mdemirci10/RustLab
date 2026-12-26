@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 #[path = "parts.rs"]
 pub mod parts;
+#[path = "addons.rs"]
+mod addons;
 
 struct Ink<'a> {
     p: &'a Painter,
@@ -265,7 +267,7 @@ fn picture(p: &Painter, r: Rect, b: &Block, k: f32, line: Color32, paper: Color3
             return masked(&d, b, &v);
         }
     }
-    if parts::picture(&d, b) {
+    if parts::picture(&d, b) || addons::picture(&d, b, shown) {
         return;
     }
     match b.kind.as_str() {

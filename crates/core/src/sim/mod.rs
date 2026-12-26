@@ -3,6 +3,7 @@
 //! `store` turns models into trees that `mdl` and `slx` keep in files, and `commands`
 //! exposes all of it to programs.
 mod addon;
+pub mod aero;
 mod cfun;
 pub mod chart;
 mod chart_code;
@@ -266,6 +267,7 @@ impl Block {
             "SimulinkPSConverter" => (1, 0),
             "PSSimulinkConverter" => (0, 1),
             k if phys::part(k).is_some() => (0, 0),
+            k if aero::def(k).is_some() => aero::ports(self).map_or((0, 0), |p| (p.0.len(), p.1.len())),
             _ => self.given.unwrap_or((1, 1)),
         }
     }

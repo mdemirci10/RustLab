@@ -419,6 +419,27 @@ fn model_editing() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Aerospace and radar blocks, with room between them.
+#[test]
+fn addon_blocks_draw() {
+    let mut h = start();
+    let mut s = String::from("new_system('air');");
+    let n = rustlab_core::sim::LIBRARY.iter().filter(|b| rustlab_core::sim::aero::def(b.kind).is_some()).enumerate().map(|(i, b)| {
+        let (x, y) = (40 + 150 * (i % 8), 40 + 175 * (i / 8));
+        s += &format!("add_block('built-in/{}', 'air/{}', 'Position', [{x} {y} {} {}]);", b.kind, b.name.replace('/', "//"), x as f64 + b.size.0, y as f64 + b.size.1);
+    }).count();
+    s += "add_block('built-in/Constant','air/c','Value','1234'); add_line('air','c/1','Altimeter Indicator/1'); add_block('built-in/Constant','air/k','Value','[15;10]'); add_line('air','k/1','Artificial Horizon/1'); open_system('air')";
+    console(&mut h, &s);
+    assert_eq!(h.state().diagrams[0].model.root.blocks.len(), n + 2, "{}", text(&h));
+    click(&mut h, "Hide Library Browser");
+    for (i, y) in (0..n.div_ceil(8)).step_by(4).enumerate() {
+        for x in [0, 1] {
+            h.state_mut().diagrams[0].look_at(egui::pos2(320.0 + 600.0 * x as f32, 300.0 + 175.0 * y as f32), 1.3);
+            shot(&mut h, &format!("addons-{i}{x}"));
+        }
+    }
+}
+
 #[test]
 fn every_block_draws() {
     let mut h = start();

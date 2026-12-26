@@ -1731,6 +1731,7 @@ const LIBS: &[&str] = &[
     include_str!("builtins/lib/optim.m"),
     include_str!("builtins/lib/simtypes.m"),
     include_str!("builtins/lib/comm.m"),
+    include_str!("builtins/lib/aero.m"),
     include_str!("builtins/lib/dialogs.m"),
 ];
 /// Functions of every library file. The files are parsed when first used.

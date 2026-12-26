@@ -276,11 +276,17 @@ pub fn simulate(it: &mut Interp, m: &Model, input: Option<Table3>) -> R<engine::
     c.stop.store(false, Ordering::Relaxed);
     // Asked to go step by step from the start.
     c.pause.store(c.steps.load(Ordering::Relaxed) > 0, Ordering::Relaxed);
-    let r = simulate_now(it, m, input);
-    c.running.store(false, Ordering::Relaxed);
-    c.pause.store(false, Ordering::Relaxed);
-    c.steps.store(0, Ordering::Relaxed);
-    r
+    // Also when something goes badly wrong inside.
+    struct End(std::sync::Arc<Control>);
+    impl Drop for End {
+        fn drop(&mut self) {
+            self.0.running.store(false, Ordering::Relaxed);
+            self.0.pause.store(false, Ordering::Relaxed);
+            self.0.steps.store(0, Ordering::Relaxed);
+        }
+    }
+    let _end = End(c);
+    simulate_now(it, m, input)
 }
 type Table3 = (Vec<f64>, Vec<f64>, usize);
 fn simulate_now(it: &mut Interp, m: &Model, mut input: Option<Table3>) -> R<engine::Outcome> {

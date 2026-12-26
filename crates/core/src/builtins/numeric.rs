@@ -806,9 +806,9 @@ pub fn register(t: &mut Table) {
         }
         one(reduce(&crate::ops::zip_real(x, y, |p, q| p * q)?, dim_arg(&a, 2)?, |v| v.iter().sum()))
     });
-    def!(t, "cross", 2, 2, |it, a, n| {
+    def!(t, "cross", 2, 3, |it, a, n| {
         let (x, y) = (num(&a[0])?, num(&a[1])?);
-        let f = if x.dims == y.dims { x.dims.iter().position(|d| *d == 3) } else if x.re.len() == 3 && y.re.len() == 3 { Some(first_dim(&x.dims)) } else { None };
+        let f = if let (Some(d), true) = (dim_arg(&a, 2)?, x.dims == y.dims) { Some(d).filter(|d| x.dims.get(*d) == Some(&3)) } else if x.dims == y.dims { x.dims.iter().position(|d| *d == 3) } else if x.re.len() == 3 && y.re.len() == 3 { Some(first_dim(&x.dims)) } else { None };
         let Some(d) = f else { return err("A and B must be of length 3 in the dimension in which the cross product is taken.") };
         let mut r = x.clone();
         let mut im = vec![0.0; x.re.len()];
@@ -821,7 +821,7 @@ pub fn register(t: &mut Table) {
                 im[s + k * st] = p.1 - q.1;
             }
         }
-        r.im = Some(im);
+        r.im = (x.im.is_some() || y.im.is_some()).then_some(im);
         r.simplify();
         one(r)
     });

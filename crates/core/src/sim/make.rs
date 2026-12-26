@@ -488,7 +488,7 @@ impl Builder<'_> {
             own = v;
             a.vars = &own;
         }
-        let mut rate = Rate::Inherit;
+        let (mut rate, mut made) = (Rate::Inherit, None);
         let mut formula: Option<(String, Vec<Value>)> = None;
         let op = match k {
             "EnablePort" | "TriggerPort" | "ActionPort" | "ResetPort" => return Ok(()),
@@ -1073,6 +1073,12 @@ impl Builder<'_> {
             }
             "FunctionCallGenerator" => Op::Kernel(Box::new(Caller(a.num("numberOfIterations")?))),
             "AlgebraicConstraint" => Op::Constraint(a.vec("InitialGuess")?),
+            k if aero::shows(k) => Op::Sink,
+            k if aero::def(k).is_some() => {
+                let m = aero::make(&mut a, aero::def(k).unwrap(), &mut rate)?;
+                made = Some((m.late, m.order));
+                Op::Kernel(m.main)
+            }
             _ => match other(&mut a, ni)? {
                 Some(k) => Op::Kernel(k),
                 None => return err_id("Simulink:Engine:Unsupported", format!("Block '{path}' of type '{k}' is not supported.")),
@@ -1151,7 +1157,26 @@ impl Builder<'_> {
             "ToWorkspace" => self.s.stores.push((stored(b.get("VariableName"), b.get("SaveFormat"), To::Variable), n)),
             "ToFile" => self.s.stores.push((stored(b.get("MatrixName"), b.get("SaveFormat"), To::File(b.get("Filename").trim_matches('\'').into())), n)),
             "Stop" => self.s.stops.push(n),
+            k if aero::shows(k) => self.s.displays.push((path.into(), n)),
             _ => {}
+        }
+        if let Some((late, order)) = made.filter(|m| m.1.len() > 1) {
+            // Outputs that need the inputs at once come from a node of their own, which also gets the others.
+            let mut from = [n; 2];
+            if let Some(f) = late {
+                from[1] = self.node(Op::Kernel(f), path, ni + 1, place);
+                self.s.nodes[from[1]].ins[ni] = n;
+                self.s.nodes[from[1]].src = self.s.nodes[n].src.clone();
+                for i in 0..ni {
+                    e.ins.get_mut(&(id, i)).unwrap().push((from[1], i));
+                }
+            }
+            for (i, (late, part)) in order.into_iter().enumerate() {
+                let q = self.node(Op::Slice(part), path, 1, place);
+                self.s.nodes[q].ins[0] = from[late as usize];
+                e.outs.insert((id, i), q);
+            }
+            return Ok(());
         }
         if k == "Integrator" && no == 2 {
             let q = self.node(Op::StatePort(n), path, 0, place);
