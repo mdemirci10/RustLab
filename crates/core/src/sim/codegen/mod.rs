@@ -113,6 +113,10 @@ pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
     let name = ident(&m.name);
     let ert = m.get("SystemTargetFile") == Some("ert.tlc");
     let p = generate(it, &s, &name)?;
+    let steps = (p.tf - p.t0) / p.h;
+    if steps.is_finite() && (steps - steps.round()).abs() > 1e-6 {
+        it.warn("RTW:buildProcess:stopTime", "The stop time is not a multiple of the fixed step; the program ends at the last step before it.");
+    }
     let kind = if ert { "ert" } else { "grt" };
     let folder = dir.join(format!("{name}_{kind}_rtw"));
     let main = format!("{kind}_main.c");

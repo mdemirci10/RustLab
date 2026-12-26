@@ -207,6 +207,7 @@ impl Tr<'_, '_> {
             let mut v = vec![];
             for x in &a {
                 v.push(match x {
+                    V::Num(n) if n.konst.is_some() => self.known(x).unwrap(),
                     V::Num(n) => {
                         let mut t = Tensor::with_class(n.dims.clone(), vec![0.0; n.len()], n.class);
                         t.im = n.im.as_ref().map(|_| vec![1.0; n.len()]);
@@ -420,6 +421,24 @@ impl Tr<'_, '_> {
                         Self::stored(c, String::new(), &ty)
                     }
                 }
+            }
+            ("conv", Some(x)) if a.len() == 2 => {
+                let y = self.one(&a, 1)?;
+                self.real(&[&x, &y])?;
+                let zero = |n: &Num| Value::from(Tensor::new(n.dims.clone(), vec![0.0; n.len()]));
+                let dims = self.g.it.call("conv", vec![zero(&x), zero(&y)], 1).or_else(|e| self.fail(&e.msg))?[0].dims();
+                let (x, y) = (self.once(&x), self.once(&y));
+                let (f, g, n, m) = (x.num(), y.num(), x.len(), y.len());
+                let c = self.unique("conv_");
+                let w = n + m - 1;
+                if w == 1 {
+                    return Ok(Some(vec![self.binary(BinOp::Mul, V::Num(x), V::Num(y))?]));
+                }
+                self.f.decls.push((c.clone(), format!("real_T {c}[{w}];")));
+                let at = if n == 1 { "j" } else if m == 1 { "i" } else { "i + j" };
+                let add = format!("{c}[{at}] += {} * {};\n", p(&f("i")), p(&g("j")));
+                self.mark(&c.clone(), &format!("{}{}", looped(w, "i", &format!("{c}[i] = 0.0;\n")), looped(n, "i", &looped(m, "j", &add))));
+                Self::stored(c, String::new(), &Ty::new(dims, Class::Double))
             }
             ("var" | "std", Some(x)) if a.len() == 1 && x.vector() => {
                 self.real(&[&x])?;

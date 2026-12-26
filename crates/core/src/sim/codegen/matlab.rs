@@ -281,7 +281,7 @@ fn assigned(b: &Block, o: &mut Vec<Rc<str>>) {
     }
 }
 /// Functions without side effects that the interpreter can compute from constants.
-const PURE: &str = " sin cos tan sec csc cot asin acos atan sinh cosh tanh asinh acosh atanh sind cosd tand asind acosd atand exp expm1 log log2 log10 log1p sqrt cbrt gamma gammaln erf erfc deg2rad rad2deg floor ceil fix round sign abs real imag conj angle complex mod rem idivide atan2 atan2d hypot nthroot factorial gcd lcm nchoosek bitand bitor bitxor bitshift bitget sum prod mean median var std range any all nnz max min cumsum cumprod diff find sort double single int8 int16 int32 int64 uint8 uint16 uint32 uint64 logical cast isnan isinf isfinite xor and or not plus minus times rdivide ldivide mtimes mrdivide mldivide power mpower uminus uplus transpose ctranspose eq ne lt le gt ge zeros ones eye true false pi eps Inf inf NaN nan e i j realmax realmin intmax intmin flintmax linspace logspace colon repmat reshape permute squeeze circshift fliplr flipud flip rot90 diag triu tril kron horzcat vertcat cat size numel length ndims isempty isscalar isvector isrow iscolumn ismatrix issquare isreal isnumeric islogical isfloat isinteger ischar isa isequal strcmp strcmpi class dot cross norm det inv trace rank polyval polyfit interp1 toeplitz hankel magic hilb vander meshgrid ndgrid expm sub2ind ind2sub cumtrapz trapz conv deconv roots poly primes isprime unique ismember fft ifft pinv null orth chol lu qr eig svd numel strlength num2str upper lower ";
+const PURE: &str = " sin cos tan sec csc cot asin acos atan sinh cosh tanh asinh acosh atanh sind cosd tand asind acosd atand exp expm1 log log2 log10 log1p sqrt cbrt gamma gammaln erf erfc deg2rad rad2deg floor ceil fix round sign abs real imag conj angle complex mod rem idivide atan2 atan2d hypot nthroot factorial gcd lcm nchoosek bitand bitor bitxor bitshift bitget sum prod mean median var std range any all nnz max min cumsum cumprod diff find sort double single int8 int16 int32 int64 uint8 uint16 uint32 uint64 logical cast isnan isinf isfinite xor and or not plus minus times rdivide ldivide mtimes mrdivide mldivide power mpower uminus uplus transpose ctranspose eq ne lt le gt ge zeros ones eye true false pi eps Inf inf NaN nan e i j realmax realmin intmax intmin flintmax linspace logspace colon repmat reshape permute squeeze circshift fliplr flipud flip rot90 diag triu tril kron horzcat vertcat cat size numel length ndims isempty isscalar isvector isrow iscolumn ismatrix issquare isreal isnumeric islogical isfloat isinteger ischar isa isequal strcmp strcmpi class dot cross norm det inv trace rank polyval polyfit interp1 toeplitz hankel magic hilb vander meshgrid ndgrid expm sub2ind ind2sub cumtrapz trapz conv deconv roots poly primes isprime unique ismember fft ifft pinv null orth chol lu qr eig svd numel strlength num2str upper lower bartlett blackman boxcar chebwin hamming hann kaiser triang ";
 /// Those that look only at the size and class of numbers.
 const SHAPE: &str = " size numel length ndims isempty isscalar isvector isrow iscolumn ismatrix issquare isreal isnumeric islogical isfloat isinteger ischar isa class isstruct iscell isstring ";
 /// Those that only move elements around.
@@ -493,6 +493,9 @@ impl Tr<'_, '_> {
             let t = f("i");
             let v = s.into_class(n, class, &t);
             let at = if len == 1 { to.to_string() } else { match to.strip_prefix('&').and_then(|s| s.strip_suffix(']')) { Some(s) => format!("{s} + i]"), None => format!("{to}[i]") } };
+            if at == v {
+                return;
+            }
             o += &looped(len, "i", &format!("{at} = {v};\n"));
         };
         let re = n.re.clone();
@@ -502,7 +505,9 @@ impl Tr<'_, '_> {
             let t = im("i");
             let v = if class == Class::Double { t } else { self.into_class(&re, class, &t) };
             let at = if len == 1 { to.1.clone() } else { match to.1.strip_prefix('&').and_then(|s| s.strip_suffix(']')) { Some(s) => format!("{s} + i]"), None => format!("{}[i]", to.1) } };
-            o += &looped(len, "i", &format!("{at} = {v};\n"));
+            if at != v {
+                o += &looped(len, "i", &format!("{at} = {v};\n"));
+            }
         }
         self.mark(&to.0, &o);
     }
@@ -1393,6 +1398,11 @@ impl Tr<'_, '_> {
                 t.join(" + ")
             });
             let costly = at("i").contains("rt_index");
+            if costly && n.len() == 1 {
+                // One number is read without its index.
+                let t = looped(total, "i", &format!("(void)({});\n", at("i")));
+                self.emit(&t);
+            }
             let go = |f: El| -> El {
                 let at = at.clone();
                 Rc::new(move |k| f(&at(k)))
@@ -1441,13 +1451,14 @@ impl Tr<'_, '_> {
             o
         };
         if let [V::Num(m)] = &subs[..] {
-            if m.class == Class::Logical && m.len() > 1 && m.konst.is_none() {
-                if m.len() != n || v.len() != 1 {
+            if m.class == Class::Logical && m.konst.is_none() {
+                if m.len() != n && m.len() != 1 || v.len() != 1 {
                     return self.fail("a condition as index needs the size of the array, and a scalar on the right.");
                 }
                 let m = if Self::clash(m, to) { self.tmp(m) } else { m.clone() };
-                let b = set(self, "i", "0");
-                let t = looped(n, "i", &format!("if ({}) {{\n{b}}}\n", (m.re)("i")));
+                let w = m.len();
+                let b = set(self, if w == 1 { "0" } else { "i" }, "0");
+                let t = looped(w, "i", &format!("if ({}) {{\n{b}}}\n", (m.re)("i")));
                 self.mark(&to.0, &t);
                 return Ok(());
             }
@@ -1480,7 +1491,11 @@ impl Tr<'_, '_> {
         let wide: Vec<usize> = (0..ch.len()).filter(|k| ch[*k].0 > 1).collect();
         // With one direction its counter serves for the values as well.
         let k = if !count { "0".to_string() } else if wide.len() == 1 { format!("i{}", wide[0]) } else { "n".into() };
-        let mut b = set(self, &t.join(" + "), &k);
+        let at = t.join(" + ");
+        let mut b = set(self, &at, &k);
+        if n == 1 && at.contains("rt_index") {
+            b = format!("(void)({at});\n{b}");
+        }
         if k == "n" {
             b += "n++;\n";
         }

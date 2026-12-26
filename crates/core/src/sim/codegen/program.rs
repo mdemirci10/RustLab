@@ -790,7 +790,9 @@ pub struct Program {
     pub data: String,
     pub columns: Vec<(String, String)>,
     pub inputs: Vec<(String, usize)>,
+    pub t0: f64,
     pub tf: f64,
+    pub h: f64,
 }
 
 /// Generate the code of a model that the engine has prepared.
@@ -938,6 +940,8 @@ impl Gen<'_> {
             c += &format!("/* Memory for the next step */\nstatic void {m}_update(void)\n{{\n{update}}}\n\n");
         }
         if s.nx > 0 {
+            // One stage needs no values between steps.
+            let minor = if solver == "ode1" { "" } else { minor };
             if !minor.is_empty() {
                 c += &format!("/* Signals that follow the solver between steps */\nstatic void {m}_minor_outputs(void)\n{{\n{minor}}}\n\n");
             }
@@ -990,7 +994,7 @@ impl Gen<'_> {
         };
         let inputs = s.nodes.iter().enumerate().filter_map(|(i, n)| if let Op::External { port } = n.op { Some((port, i)) } else { None }).collect::<std::collections::BTreeMap<_, _>>();
         let inputs = inputs.values().map(|i| (self.at[*i].clone(), self.len(*i))).collect();
-        Program { header: pretty(&header), code: pretty(&c), data: pretty(&data), columns: self.columns, inputs, tf: self.tf }
+        Program { header: pretty(&header), code: pretty(&c), data: pretty(&data), columns: self.columns, inputs, t0: self.t0, tf: self.tf, h: self.h }
     }
     /// The functions that something calls.
     pub fn called(&mut self, c: &str) -> String {

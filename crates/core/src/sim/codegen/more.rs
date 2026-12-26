@@ -129,6 +129,8 @@ impl Gen<'_> {
                 c.major = if n == 1 { format!("{{\n{b}}}\n") } else { looped(n, "i", &b) };
                 c.update = looped(n, "i", &format!("(void)rt_random(&{});\n", d.at("i")));
             }
+            // They only show signals.
+            "SpectrumAnalyzer" | "ArrayPlot" => {}
             _ => return Ok(None),
         }
         Ok(Some(c))
