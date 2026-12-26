@@ -49,9 +49,16 @@ pub fn route(a: Pos2, da: Vec2, b: Pos2, db: Vec2, below: f32, shift: f32) -> Ve
         } else {
             v.extend([a1, pos2(b1.x, a1.y), b1]);
         }
-    } else {
+    } else if da.y == db.y {
         let y = if da.y > 0.0 { a1.y.max(b1.y) } else { a1.y.min(b1.y) };
         v.extend([pos2(a.x, y), pos2(b.x, y)]);
+    } else if (b1.y - a1.y) * da.y >= -S {
+        let y = (a.y + b.y) / 2.0;
+        v.extend([pos2(a.x, y), pos2(b.x, y)]);
+    } else {
+        // The ports face away from each other: pass between the blocks, or beside both.
+        let x = if (a.x - b.x).abs() > 80.0 { (a.x + b.x) / 2.0 } else { a.x.max(b.x) + 40.0 } + shift;
+        v.extend([a1, pos2(x, a1.y), pos2(x, b1.y), b1]);
     }
     v.push(b);
     v.dedup();
@@ -216,6 +223,14 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn upright_ports_that_face_away() {
+        let (up, down) = (vec2(0.0, -1.0), vec2(0.0, 1.0));
+        let v = route(pos2(100.0, 50.0), up, pos2(95.0, 200.0), down, 300.0, 0.0);
+        assert!(v[1].y < 50.0 && v[v.len() - 2].y > 200.0 && v[2].x > 120.0, "{v:?}");
+        let v = route(pos2(100.0, 50.0), down, pos2(95.0, 200.0), up, 300.0, 0.0);
+        assert_eq!(v, [pos2(100.0, 50.0), pos2(100.0, 125.0), pos2(95.0, 125.0), pos2(95.0, 200.0)]);
     }
     #[test]
     fn forks() {

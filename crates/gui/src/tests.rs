@@ -1054,3 +1054,13 @@ fn model_charts_with_parallel_states() {
     assert_eq!(on, ["P", "P.P1", "Q", "Q.R", "S", "S.S1"]);
     shot(&mut h, "chart-parallel");
 }
+#[test]
+fn physical_turned_dark() {
+    let mut h = start();
+    h.ctx.set_theme(egui::Theme::Dark);
+    console(&mut h, "new_system('c'); r = {'right','down','left','up'}; \
+        for i = 1:4, add_block('Resistor', ['c/R' num2str(i)], 'Position', [80+110*i 60 130+110*i 96], 'Orientation', r{i}); add_block('Voltage Sensor', ['c/U' num2str(i)], 'Position', [80+110*i 160 120+110*i 200], 'Orientation', r{i}); add_line('c', ['R' num2str(i) '/RConn1'], ['U' num2str(i) '/LConn1']); end, open_system('c')");
+    h.run_steps(3);
+    shot(&mut h, "physical-turned");
+    assert_eq!(root(&h).wires.len(), 4, "{}", text(&h));
+}
