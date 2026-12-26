@@ -669,24 +669,43 @@ fn assume_cond(e: &S, clear: bool) -> R<()> {
                 _ => return fail(),
             };
             let mut s = if clear { Assume::default() } else { assumed(v) };
-            s.real = true;
+            let mut ends = if clear { Bounds::default() } else { bounds(v) };
+            if has_var(c) {
+                return fail();
+            }
+            let at = c.clone();
             let c = sign_of(c);
             match (o, less, c) {
-                (Rl::Ne, _, Some(0)) => { s.zero = false; s.real = !clear && assumed(v).real; }
-                (Rl::Lt | Rl::Le, true, Some(c)) if c <= 0 => { s.sign = -1; s.zero = c == 0 && *o == Rl::Le; }
-                (Rl::Lt | Rl::Le, false, Some(c)) if c >= 0 => { s.sign = 1; s.zero = c == 0 && *o == Rl::Le; }
-                (Rl::Lt | Rl::Le, ..) => {}
+                (Rl::Ne, _, Some(0)) => s.zero = false,
+                (Rl::Lt | Rl::Le, _, Some(c)) => {
+                    s.real = true;
+                    let open = *o == Rl::Lt;
+                    if less && c <= 0 {
+                        s.sign = -1;
+                        s.zero = c == 0 && !open;
+                    } else if !less && c >= 0 {
+                        s.sign = 1;
+                        s.zero = c == 0 && !open;
+                    }
+                    let end = &mut ends[less as usize];
+                    // The tighter of two ends counts.
+                    let tighter = end.as_ref().is_none_or(|(old, was)| match sign_of(&(&at - old)) { Some(0) => open || !was, Some(k) => (k > 0) != less, None => true });
+                    if tighter {
+                        *end = (c != 0).then_some((at, open));
+                    }
+                }
                 _ => return fail(),
             }
-            if c != Some(0) {
-                crate::linalg::WARN.with(|w| *w.borrow_mut() = Some(format!("Only the sign of '{v}' is remembered from this assumption, not the bound itself.")));
-            }
             assume(v, Some(s));
+            set_bounds(v, ends);
         }
         Sx::Fun(g, a) if &**g == "in" => {
             let Some(v) = a[0].as_var() else { return fail() };
             let mut s = if clear { Assume::default() } else { assumed(v) };
             assumption(&text(&a[1]), &mut s);
+            if clear {
+                assume(v, None);
+            }
             assume(v, Some(s));
         }
         _ => return fail(),
@@ -696,19 +715,26 @@ fn assume_cond(e: &S, clear: bool) -> R<()> {
 fn assumptions(only: Option<&S>) -> Vec<S> {
     let set = |v: &S, s: &str| raw("in", vec![v.clone(), var(s)]);
     all_assumed().into_iter().filter(|(v, _)| only.is_none_or(|e| vars(e).contains(v))).flat_map(|(v, a)| {
+        let [lo, hi] = bounds(&v);
         let v = mk(Sx::Var(v));
         let mut o = vec![];
         if a.int {
             o.push(set(&v, "integer"));
         } else if a.rational {
             o.push(set(&v, "rational"));
-        } else if a.real && a.sign == 0 {
+        } else if a.real && a.sign == 0 && lo.is_none() && hi.is_none() {
             o.push(set(&v, "real"));
         }
         let r = if a.zero { Rl::Le } else { Rl::Lt };
-        match a.sign {
-            1 => o.push(rel(r, &n(0), &v)),
-            -1 => o.push(rel(r, &v, &n(0))),
+        let of = |open: bool| if open { Rl::Lt } else { Rl::Le };
+        match (lo, a.sign) {
+            (Some((b, open)), _) => o.push(rel(of(open), &b, &v)),
+            (None, 1) => o.push(rel(r, &n(0), &v)),
+            _ => {}
+        }
+        match (hi, a.sign) {
+            (Some((b, open)), _) => o.push(rel(of(open), &v, &b)),
+            (None, -1) => o.push(rel(r, &v, &n(0))),
             _ => {}
         }
         o
@@ -716,11 +742,7 @@ fn assumptions(only: Option<&S>) -> Vec<S> {
 }
 
 fn solve_call(it: &mut Interp, mut a: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
-    if let Some(v) = take_opt(&mut a, "ReturnConditions") {
-        if v.is_true()? {
-            return err("solve: 'ReturnConditions' is not supported in RustLab.");
-        }
-    }
+    let conditions = match take_opt(&mut a, "ReturnConditions") { Some(v) => v.is_true()?, None => false };
     let real = match take_opt(&mut a, "Real") { Some(v) => v.is_true()?, None => false };
     let principal = match take_opt(&mut a, "PrincipalValue") { Some(v) => v.is_true()?, None => false };
     for o in ["MaxDegree", "IgnoreAnalyticConstraints", "IgnoreProperties"] {
@@ -730,6 +752,9 @@ fn solve_call(it: &mut Interp, mut a: Vec<Value>, nargout: usize) -> R<Vec<Value
     if eq.is_empty() {
         return err("Not enough input arguments.");
     }
+    if eq.iter().any(|e| e.any(&mut |k| matches!(&**k, Sx::Rel(Rl::Lt | Rl::Le | Rl::Ne, ..)))) {
+        return inequalities(it, &eq, &x, conditions, nargout);
+    }
     let (ex, p): (Vec<S>, Vec<Option<u32>>) = eq.iter().map(|e| eq_zero(e).map(|e| exact(&e))).collect::<R<Vec<_>>>()?.into_iter().unzip();
     let prec = p.into_iter().flatten().min();
     let x = if x.is_empty() { if ex.len() == 1 { vec![default_var(&ex, None)] } else { let mut v = symvar(&ex); if v.len() > ex.len() { v.sort_by_key(distance); v.truncate(ex.len()); v.sort(); } v } } else { x };
@@ -737,14 +762,25 @@ fn solve_call(it: &mut Interp, mut a: Vec<Value>, nargout: usize) -> R<Vec<Value
     let hid: Vec<(S, S)> = x.iter().enumerate().filter(|(_, v)| v.as_var().is_none()).map(|(i, v)| (v.clone(), hidden(&format!("f{i}")))).collect();
     let ex: Vec<S> = ex.iter().map(|e| subs(e, &hid)).collect();
     let xs: Vec<S> = x.iter().map(|v| hid.iter().find(|h| h.0 == *v).map_or(v.clone(), |h| h.1.clone())).collect();
+    if conditions && ex.len() == 1 && xs.len() == 1 && !real {
+        // Waves have solutions without end: all of them are given with a parameter.
+        if let Some((first, period)) = cond::periodic(&ex[0], &xs[0]).filter(|(v, _)| !v.is_empty()) {
+            let k = var(if has_named(&ex, "k") { "l" } else { "k" });
+            let v = first.iter().map(|a| vec![a + &period * &k]).collect::<Vec<_>>();
+            let c = vec![raw("in", vec![k.clone(), var("integer")]); v.len()];
+            return with_conditions(&x, v, vec![k], c, nargout);
+        }
+    }
+    let mut every = false;
     let mut sols: Option<Vec<Vec<S>>> = if ex.len() == 1 && xs.len() == 1 { solve::solve(&ex[0], &xs[0]).map(|v| v.into_iter().map(|r| vec![r]).collect()) } else { solve::system(&ex, &xs) };
     if ex.len() == 1 && xs.len() == 1 && sols.as_ref().is_some_and(|s| s.iter().any(|s| s[0] == xs[0])) {
         // Every number solves the equation.
+        every = true;
         sols = Some(vec![vec![n(0)]]);
     }
     if let Some(v) = &mut sols {
         let is_re = |r: &S| has_var(r) || r.rat().is_some() || eval::number(r, 20).is_none_or(|c| c.is_real());
-        v.retain(|s| (!real || s.iter().all(is_re)) && s.iter().zip(&xs).all(|(r, x)| { let a = x.as_var().map(|v| assumed(v)).unwrap_or_default(); (!a.real || is_re(r)) && (a.sign == 0 || sign_of(r).is_none_or(|s| s == a.sign as i32 || s == 0 && a.zero)) }));
+        v.retain(|s| (!real || s.iter().all(is_re)) && s.iter().zip(&xs).all(|(r, x)| { let a = x.as_var().map(|v| assumed(v)).unwrap_or_default(); (!a.real || is_re(r)) && (a.sign == 0 || sign_of(r).is_none_or(|s| s == a.sign as i32 || s == 0 && a.zero)) && x.as_var().is_none_or(|v| { let [lo, hi] = bounds(v); let ok = |e: Option<(S, bool)>, k: i32| e.is_none_or(|(b, open)| sign_of(&(r - b)).is_none_or(|s| s == k || s == 0 && !open)); ok(lo, 1) && ok(hi, -1) }) }));
         if principal {
             v.truncate(1);
         }
@@ -767,9 +803,81 @@ fn solve_call(it: &mut Interp, mut a: Vec<Value>, nargout: usize) -> R<Vec<Value
             }
         }
     };
+    if conditions {
+        if every {
+            return with_conditions(&x, vec![vec![x[0].clone()]], vec![x[0].clone()], vec![raw("symtrue", vec![])], nargout);
+        }
+        // Denominators of a solution must not vanish.
+        let c = sols.iter().map(|s| {
+            let mut l: Vec<S> = vec![];
+            for e in s {
+                for d in poly::numden(e).1.factors() {
+                    let d = if let Sx::Pow(b, _) = &*d { b.clone() } else { d };
+                    let r = rel(Rl::Ne, &d, &n(0));
+                    if has_var(&d) && !positive(&d) && !l.contains(&r) {
+                        l.push(r);
+                    }
+                }
+            }
+            match l.len() { 0 => raw("symtrue", vec![]), 1 => l.remove(0), _ => fun("and", l) }
+        }).collect();
+        return with_conditions(&x, sols, vec![], c, nargout);
+    }
     let fin = |e: &S| match prec { Some(p) => eval::vpa(e, p), None => e.clone() };
     let cols: Vec<Value> = (0..x.len()).map(|j| col(sols.iter().map(|s| fin(&s[j])).collect())).collect();
     outputs(&x, cols, nargout)
+}
+fn has_named(e: &[S], k: &str) -> bool {
+    e.iter().any(|e| vars(e).iter().any(|v| &**v == k))
+}
+/// The unknowns, then the parameters of the solutions and what must hold for each.
+fn with_conditions(x: &[S], sols: Vec<Vec<S>>, par: Vec<S>, c: Vec<S>, nargout: usize) -> R<Vec<Value>> {
+    let mut o: Vec<Value> = (0..x.len()).map(|j| col(sols.iter().map(|s| s[j].clone()).collect())).collect();
+    o.extend([row(par), col(c)]);
+    if nargout > 1 {
+        if nargout > o.len() {
+            return err("Too many output arguments.");
+        }
+        return Ok(o);
+    }
+    let names = x.iter().map(|v| match &**v { Sx::Fun(g, _) => g.to_string(), _ => text(v) }).chain(["parameters".into(), "conditions".into()]).collect::<Vec<String>>();
+    Ok(vec![StructArr::from_pairs(names.iter().map(|s| s.as_str()).zip(o).collect()).into()])
+}
+fn inequalities(it: &mut Interp, eq: &[S], x: &[S], conditions: bool, nargout: usize) -> R<Vec<Value>> {
+    let eq: Vec<S> = eq.iter().map(|e| if matches!(&**e, Sx::Rel(..) | Sx::Fun(..)) { exact(e).0 } else { rel(Rl::Eq, e, &n(0)) }).collect();
+    let x = if x.is_empty() { vec![default_var(&eq, None)] } else { x.to_vec() };
+    let found = if x.len() == 1 && symvar(&eq).iter().all(|v| *v == x[0]) { cond::ranges(&eq, &x[0]) } else { None };
+    let Some(mut r) = found else {
+        it.warn("symbolic:solve:warnmsg3", "Unable to find explicit solution. For options, see help.");
+        let none = vec![vec![]; 0];
+        return if conditions { with_conditions(&x, none, vec![], vec![], nargout) } else { outputs(&x, x.iter().map(|_| col(vec![])).collect(), nargout) };
+    };
+    // Assumptions about the unknown cut the ranges.
+    if let Some(v) = x[0].as_var() {
+        let (a, [lo, hi]) = (assumed(v), bounds(v));
+        let mut more = eq.clone();
+        more.extend(lo.map(|(b, open)| rel(if open { Rl::Lt } else { Rl::Le }, &b, &x[0])));
+        more.extend(hi.map(|(b, open)| rel(if open { Rl::Lt } else { Rl::Le }, &x[0], &b)));
+        if a.sign != 0 {
+            let o = if a.zero { Rl::Le } else { Rl::Lt };
+            more.push(if a.sign > 0 { rel(o, &n(0), &x[0]) } else { rel(o, &x[0], &n(0)) });
+        }
+        if more.len() > eq.len() {
+            if let Some(q) = cond::ranges(&more, &x[0]) {
+                r = q;
+            }
+        }
+    }
+    if conditions {
+        let free = r.iter().any(|r| r.point().is_none());
+        let s = r.iter().map(|r| vec![r.point().unwrap_or(&x[0]).clone()]).collect();
+        let c = r.iter().map(|r| if r.point().is_some() { raw("symtrue", vec![]) } else { r.text(&x[0]) }).collect();
+        return with_conditions(&x, s, if free { x.clone() } else { vec![] }, c, nargout);
+    }
+    if r.iter().any(|r| r.point().is_none()) {
+        it.warn("symbolic:solve:ParametrizedInequalities", &format!("Only one number from each range is returned. To get the ranges, set 'ReturnConditions' to true. The unknown is '{}'.", text(&x[0])));
+    }
+    outputs(&x, vec![col(r.iter().map(|r| r.point().cloned().unwrap_or_else(|| r.inside())).collect())], nargout)
 }
 /// Several unknowns: one struct, or one output for each.
 fn outputs(x: &[S], cols: Vec<Value>, nargout: usize) -> R<Vec<Value>> {
@@ -1461,6 +1569,9 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
                     if !assumption(&w, &mut s) {
                         return err(format!("Unknown set '{w}'."));
                     }
+                    if clear {
+                        assume(v, None);
+                    }
                     assume(v, (s != Assume::default()).then_some(s));
                 }
             } else {
@@ -1662,6 +1773,17 @@ fn run(it: &mut Interp, name: &str, mut a: Vec<Value>, nargout: usize, fp: Optio
         }
 
         // ---- arrays and linear algebra ----
+        "besselj" | "bessely" | "besseli" | "besselk" | "airy" => {
+            need(if name == "airy" { 1 } else { 2 })?;
+            extra(2)?;
+            let (k, x) = if a.len() == 1 { (Arr::new(vec![1, 1], vec![n(0)]), mat(&a[0])?) } else { (mat(&a[0])?, mat(&a[1])?) };
+            if name == "airy" && k.data.iter().any(|k| !k.int().is_some_and(|k| (0..4).contains(&k))) {
+                return err_id("MATLAB:airy:kind", "K must be 0, 1, 2 or 3.");
+            }
+            let (d, v) = crate::ops::broadcast(&k.dims, &x.dims, |i, j| fun(name, vec![k.data[i].clone(), x.data[j].clone()]))?;
+            ok(Arr::new(d, v).into())
+        }
+        "symtrue" | "symfalse" => ok(scalar(raw(name, vec![]))),
         "mod" | "rem" | "atan2" | "nchoosek" | "hypot" | "power" => {
             need(2)?;
             let (p, r) = (mat(&a[0])?, mat(&a[1])?);

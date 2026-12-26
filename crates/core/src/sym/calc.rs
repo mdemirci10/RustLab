@@ -84,6 +84,15 @@ fn diff_fun(e: &S, name: &str, a: &[S], x: &S) -> S {
         ("dirac", [k, u]) => fun("dirac", vec![k + n(1), u.clone()]) * diff(u, x),
         ("mod" | "rem", [u, v]) if !depends(v, x) => diff(u, x),
         ("lambertw", [k, u]) if !depends(k, x) => e / (u * (e + n(1))) * diff(u, x),
+        ("besselj" | "bessely" | "besseli" | "besselk", [k, u]) if !depends(k, x) => {
+            let next = fun(name, vec![k + n(1), u.clone()]);
+            (k / u * e + if name == "besseli" { next } else { -next }) * diff(u, x)
+        }
+        // Kinds 1 and 3 are the derivatives of kinds 0 and 2.
+        ("airy", [k, u]) if k.int().is_some() => {
+            let i = k.int().unwrap();
+            (if i % 2 == 0 { fun(name, vec![n(i + 1), u.clone()]) } else { u * fun(name, vec![n(i - 1), u.clone()]) }) * diff(u, x)
+        }
         ("piecewise", _) => fun(name, a.iter().enumerate().map(|(i, t)| if i % 2 == 1 || i + 1 == a.len() { diff(t, x) } else { t.clone() }).collect()),
         ("int", [g, v]) if v == x => g.clone(),
         ("int", [g, v]) => raw("int", vec![diff(g, x), v.clone()]),

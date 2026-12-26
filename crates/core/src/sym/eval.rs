@@ -368,6 +368,90 @@ pub fn fun_num(name: &str, z: &Cx, p: u32) -> Option<Cx> {
     };
     Some(is_flt(&r, p))
 }
+/// The same number carried with more digits.
+fn widen(c: &Cx, w: u32) -> Cx {
+    let up = |r: &Re| match r { F(f) => F(f.with(w)), Q(_) => F(r.flt(w)) };
+    Cx { re: up(&c.re), im: if c.im.is_zero() { Q(Rat::zero()) } else { up(&c.im) } }
+}
+/// J or I (`up`) of order v from the series, with w digits.
+fn bessel_series(v: &Cx, z: &Cx, up: bool, w: u32) -> Option<Cx> {
+    let half = z.mul(&fl(2, w).inv());
+    let sq = half.mul(&half);
+    let sq = if up { sq } else { sq.neg() };
+    let one = fl(1, w);
+    let g = gamma(&v.add(&one), w)?;
+    let s = series(one.clone(), one, w, |k, t| {
+        let t = t.mul(&sq).mul(&fl(k, w).mul(&v.add(&fl(k, w))).inv());
+        (t.clone(), t)
+    })?;
+    Some(cpow(&half, v, w)?.mul(&g.inv()).mul(&s))
+}
+fn bessel(f: &str, v: &Cx, z: &Cx, p: u32) -> Option<Cx> {
+    let size = abs(z, 20).to_f64();
+    if size > 2000.0 || abs(v, 20).to_f64() > 1000.0 {
+        return None;
+    }
+    let (up, second) = (matches!(f, "besseli" | "besselk"), matches!(f, "bessely" | "besselk"));
+    // Digits that cancel: in the series and, for the second kind, between two of them.
+    let mut w = p + 20 + (size * if f == "besselk" { 0.9 } else { 0.45 }) as u32;
+    let whole = if v.im.is_zero() { let r = v.re.to_f64(); (r.fract().abs() < 1e-12).then_some(r as i64) } else { None };
+    if z.is_zero() {
+        return match (second, whole) { (false, Some(0)) => Some(fl(1, p)), (false, _) if v.re.to_f64() > 0.0 => Some(fl(0, p)), _ => None };
+    }
+    if !second {
+        // The orders n and -n differ only in the sign.
+        return match whole {
+            Some(k) if k < 0 => { let r = bessel_series(&fl(-k, w), &widen(z, w), up, w)?; Some(if up || k % 2 == 0 { r } else { r.neg() }) }
+            _ => bessel_series(&widen(v, w), &widen(z, w), up, w),
+        };
+    }
+    let mut v = v.clone();
+    if let Some(k) = whole {
+        // Whole orders are the limit of others: a small step costs its digits twice, near the poles of gamma and in the quotient.
+        let step = p + 10;
+        w += 2 * step + 5;
+        v = fl(k, w).add(&cpow(&fl(10, w), &fl(-(step as i64), w), w)?);
+    }
+    let (v, z) = (widen(&v, w), widen(z, w));
+    let (a, b) = (bessel_series(&v, &z, up, w)?, bessel_series(&v.neg(), &z, up, w)?);
+    let pi = re(Flt::pi(w));
+    let (s, c) = sin_cos(&v.mul(&pi), w)?;
+    let s = s.inv();
+    Some(if up { sub(&b, &a).mul(&s).mul(&pi).mul(&fl(2, w).inv()) } else { sub(&a.mul(&c), &b).mul(&s) })
+}
+/// Airy functions Ai, Ai', Bi and Bi' for kinds 0 to 3.
+fn airy(kind: i64, z: &Cx, p: u32) -> Option<Cx> {
+    let size = abs(z, 20).to_f64();
+    if size > 400.0 {
+        return None;
+    }
+    let w = p + 20 + (size.powf(1.5) * 0.6) as u32;
+    let z = widen(z, w);
+    let cube = z.mul(&z).mul(&z);
+    let slope = kind % 2 == 1;
+    // f = 1 + z^3/(2*3) + ..., g = z + z^4/(3*4) + ..., or their derivatives.
+    let sum = |first: i64| -> Option<Cx> {
+        let start = match (first, slope) { (0, false) | (1, true) => fl(1, w), (0, true) => z.mul(&z).mul(&fl(2, w).inv()), _ => z.clone() };
+        let off = if first == 0 && slope { 1 } else { 0 };
+        if start.is_zero() {
+            return Some(start);
+        }
+        series(start.clone(), start, w, |k, t| {
+            // The power of z in the term of the function itself.
+            let m = 3 * (k + off) + first;
+            let mut t = t.mul(&cube).mul(&fl((m - 1) * m, w).inv());
+            if slope {
+                t = t.mul(&fl(m, w)).mul(&fl(m - 3, w).inv());
+            }
+            (t.clone(), t)
+        })
+    };
+    let third = |k: i64| fl(k, w).mul(&fl(3, w).inv());
+    let c1 = cpow(&fl(3, w), &third(2), w)?.mul(&gamma(&third(2), w)?).inv();
+    let c2 = cpow(&fl(3, w), &third(1), w)?.mul(&gamma(&third(1), w)?).inv();
+    let (a, b) = (sum(0)?.mul(&c1), sum(1)?.mul(&c2));
+    Some(if kind < 2 { sub(&a, &b) } else { a.add(&b).mul(&sqrt(&fl(3, w), w)) })
+}
 fn lambert(branch: i64, z: &Cx, p: u32) -> Option<Cx> {
     if z.is_zero() {
         return (branch == 0).then(|| fl(0, p));
@@ -561,6 +645,10 @@ pub fn at(e: &S, env: &[(S, Cx)], p: u32) -> Option<Cx> {
                 Some(sub(&x, &y.mul(&k)))
             }
             ("lambertw", [k, x]) => lambert(k.int()?, &at(x, env, p)?, p),
+            (f @ ("besselj" | "bessely" | "besseli" | "besselk"), [k, x]) => bessel(f, &at(k, env, p + 5)?, &at(x, env, p + 5)?, p),
+            ("airy", [k, x]) => airy(k.int()?, &at(x, env, p + 5)?, p),
+            ("symtrue", []) => Some(fl(1, p)),
+            ("symfalse", []) => Some(fl(0, p)),
             (f, [x]) => {
                 let x = at(x, env, p)?;
                 fun_num(f, &x, p)

@@ -279,6 +279,7 @@ fn function(f: &str, a: &[S], st: Style) -> (String, u8) {
             let s = if f == "and" { " & " } else { " | " };
             return (a.iter().map(|x| match &**x { Sx::Fun(g, _) if (&**g == "or" || &**g == "and") && &**g != f => format!("({})", show(x, st).0), _ => show(x, st).0 }).collect::<Vec<_>>().join(s), 0);
         }
+        "symtrue" | "symfalse" if st == Style::Sym => return (f.into(), ATOM),
         "not" if st == Style::Sym => return (format!("~{}", paren(show(&a[0], st), 1)), ATOM),
         "abs" if st == Style::C => return (format!("fabs({})", list(a, ",")), ATOM),
         "gamma" if st == Style::C => return (format!("tgamma({})", list(a, ",")), ATOM),

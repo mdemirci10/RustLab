@@ -9,7 +9,7 @@ pub fn known(f: &str) -> bool {
         f,
         "sin" | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "coth" | "asinh" | "acosh" | "atanh" | "exp" | "log" | "abs" | "sign" | "real" | "imag" | "conj" | "angle" | "gamma" | "factorial" | "erf" | "erfc" | "erfi"
             | "heaviside" | "dirac" | "floor" | "ceil" | "round" | "fix" | "mod" | "rem" | "atan2" | "sinint" | "cosint" | "ei" | "logint" | "fresnels" | "fresnelc" | "lambertw" | "zeta" | "psi" | "nchoosek" | "piecewise" | "and" | "or" | "not" | "int"
-            | "diff" | "limit" | "subs" | "symsum" | "symprod" | "root" | "laplace" | "ilaplace" | "fourier" | "ifourier" | "ztrans" | "iztrans" | "kroneckerDelta"
+            | "diff" | "limit" | "subs" | "symsum" | "symprod" | "root" | "laplace" | "ilaplace" | "fourier" | "ifourier" | "ztrans" | "iztrans" | "kroneckerDelta" | "besselj" | "bessely" | "besseli" | "besselk" | "airy"
     ) || f.starts_with("D(")
 }
 /// Unknown functions of one variable, as f(t).
@@ -160,12 +160,57 @@ fn linear(co: &[S], rhs: &S, t: &S) -> Option<S> {
         let scale = e[k].clone();
         let e: Vec<S> = e.iter().map(|c| simplify::normal(&(c / &scale))).collect();
         if e.iter().any(|c| depends(c, t)) {
-            return None;
+            return if k == 2 { special(&co[1], &co[0], lead, t).and_then(|b| from_basis(b, rhs, lead, t)) } else { None };
         }
         let ch = add(e.iter().enumerate().map(|(k, c)| c * mul((0..k as i64).map(|j| &r - n(j)).collect())).collect());
         let l = f("log", t);
         exponents(&poly::expand(&ch), &r)?.into_iter().map(|(a, b, m)| { let p = l.powi(m as i64) * pow(t, &a); match b { None => p, Some((b, true)) => p * f("cos", &(b * &l)), Some((b, false)) => p * f("sin", &(b * &l)) } }).collect()
     };
+    from_basis(basis, rhs, lead, t)
+}
+/// Two solutions of c2 y'' + c1 y' + c0 y = 0 made of Airy or Bessel functions.
+fn special(c1: &S, c0: &S, c2: &S, t: &S) -> Option<Vec<S>> {
+    let p = simplify::normal(&(c1 / c2));
+    let q0 = simplify::normal(&(c0 / c2));
+    if p.is_zero() {
+        // y'' = (a t + b) y
+        let a = simplify::normal(&-diff(&q0, t));
+        if !a.is_zero() && !depends(&a, t) {
+            let b = simplify::normal(&(-&q0 - &a * t));
+            let root = if sign_of(&a) == Some(-1) { -pow(&-&a, &q(1, 3)) } else { pow(&a, &q(1, 3)) };
+            let u = simplify::light(&(root * (t + b / a)));
+            return Some([0, 2].iter().map(|k| fun("airy", vec![n(*k), u.clone()])).collect());
+        }
+    }
+    // y'' + (1-2a)/t y' + (b^2 c^2 t^(2c-2) + (a^2 - v^2 c^2)/t^2) y = 0 has the solutions t^a J_v(b t^c).
+    let a = simplify::normal(&((n(1) - p * t) / n(2)));
+    if depends(&a, t) {
+        return None;
+    }
+    let w = poly::expand(&simplify::normal(&(q0 * t.powi(2))));
+    let (free, with): (Vec<S>, Vec<S>) = w.terms().into_iter().partition(|x| !depends(x, t));
+    let with = simplify::normal(&add(with));
+    // The exponent of the only power of t.
+    let twice = simplify::normal(&(t * diff(&with, t) / &with));
+    if depends(&twice, t) || twice.is_zero() {
+        return None;
+    }
+    let m = simplify::normal(&(&with / pow(t, &twice)));
+    if depends(&m, t) {
+        return None;
+    }
+    let c = &twice / n(2);
+    let size = if sign_of(&c) == Some(-1) { -&c } else { c.clone() };
+    let v = simplify::simplify(&(pow(&simplify::normal(&(a.powi(2) - add(free))), &q(1, 2)) / &size));
+    let grows = sign_of(&m) == Some(-1);
+    let b = simplify::simplify(&(pow(&if grows { -m } else { m }, &q(1, 2)) / &size));
+    let u = simplify::light(&(b * pow(t, &c)));
+    let names = if grows { ["besseli", "besselk"] } else { ["besselj", "bessely"] };
+    Some(names.iter().map(|k| pow(t, &a) * fun(k, vec![v.clone(), u.clone()])).collect())
+}
+/// All solutions of the equation from those without its right side.
+fn from_basis(basis: Vec<S>, rhs: &S, lead: &S, t: &S) -> Option<S> {
+    let k = basis.len();
     let mut sol: Vec<S> = basis.iter().enumerate().map(|(i, b)| constant(i + 1) * b).collect();
     if !rhs.is_zero() {
         // Variation of parameters

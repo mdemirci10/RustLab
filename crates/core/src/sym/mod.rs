@@ -5,6 +5,7 @@
 mod api;
 pub mod big;
 mod calc;
+mod cond;
 mod eval;
 mod int;
 mod limit;
@@ -211,6 +212,8 @@ impl Cx {
 thread_local! {
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static ASSUMED: RefCell<BTreeMap<Rc<str>, Assume>> = const { RefCell::new(BTreeMap::new()) };
+    /// Assumed ends other than zero.
+    static BOUNDS: RefCell<BTreeMap<Rc<str>, Bounds>> = const { RefCell::new(BTreeMap::new()) };
     static DIGITS: Cell<u32> = const { Cell::new(32) };
 }
 const BUDGET: Duration = Duration::from_millis(3500);
@@ -259,8 +262,46 @@ pub struct Assume {
 pub fn assume(v: &str, a: Option<Assume>) {
     ASSUMED.with_borrow_mut(|m| match a {
         Some(a) => drop(m.insert(v.into(), a)),
-        None => drop(m.remove(v)),
+        None => {
+            m.remove(v);
+            BOUNDS.with_borrow_mut(|b| b.remove(v));
+        }
     })
+}
+/// Lower and upper end, each with whether the end itself is left out.
+pub type Bounds = [Option<(S, bool)>; 2];
+pub fn bounds(v: &str) -> Bounds {
+    BOUNDS.with_borrow(|m| m.get(v).cloned().unwrap_or_default())
+}
+pub fn set_bounds(v: &str, b: Bounds) {
+    BOUNDS.with_borrow_mut(|m| if b == Bounds::default() { m.remove(v) } else { m.insert(v.into(), b) });
+}
+/// An end of a sum of variables with known ends (0: the lower one).
+fn end_of(e: &S, side: usize) -> Option<(S, bool)> {
+    match &**e {
+        Sx::Num(c) if c.is_real() => Some((e.clone(), false)),
+        Sx::Const(k) if *k != K::NaN && e.as_inf().is_none() => Some((e.clone(), false)),
+        Sx::Var(v) => bounds(v)[side].clone().or_else(|| {
+            let a = assumed(v);
+            (a.sign == if side == 0 { 1 } else { -1 }).then(|| (n(0), !a.zero))
+        }),
+        Sx::Add(v) => {
+            let mut open = false;
+            let l = v.iter().map(|x| end_of(x, side).map(|(x, o)| { open |= o; x })).collect::<Option<Vec<S>>>()?;
+            Some((add(l), open))
+        }
+        Sx::Mul(v) if has_var(e) => {
+            let (c, x): (Vec<S>, Vec<S>) = v.iter().cloned().partition(|k| !has_var(k));
+            let c = mul(c);
+            let s = sign_num(&c)?;
+            let (b, open) = end_of(&mul(x), if s > 0 { side } else { 1 - side })?;
+            (s != 0).then(|| (c * b, open))
+        }
+        _ => None,
+    }
+}
+fn bounded() -> bool {
+    BOUNDS.with_borrow(|m| !m.is_empty())
 }
 pub fn assumed(v: &str) -> Assume {
     ASSUMED.with_borrow(|m| m.get(v).copied().unwrap_or_default())
@@ -310,7 +351,7 @@ pub fn nonneg(e: &S) -> bool {
         Sx::Var(v) => assumed(v).sign == 1,
         Sx::Pow(b, x) => nonneg(b) && is_real(x) || is_real(b) && x.int().is_some_and(|k| k % 2 == 0),
         Sx::Mul(v) => v.iter().all(nonneg) || !has_var(e) && sign_num(e) == Some(1),
-        Sx::Add(v) => v.iter().all(nonneg) || !has_var(e) && sign_num(e) == Some(1),
+        Sx::Add(v) => v.iter().all(nonneg) || !has_var(e) && sign_num(e) == Some(1) || bounded() && has_var(e) && end_of(e, 0).is_some_and(|(b, _)| sign_num(&b).is_some_and(|s| s >= 0)),
         Sx::Fun(n, a) => match &**n {
             "exp" | "cosh" => is_real(&a[0]),
             "abs" => true,
@@ -328,7 +369,7 @@ pub fn positive(e: &S) -> bool {
         Sx::Var(v) => { let a = assumed(v); a.sign == 1 && !a.zero }
         Sx::Pow(b, x) => positive(b) && is_real(x),
         Sx::Mul(v) if has_var(e) => v.iter().all(positive),
-        Sx::Add(v) if has_var(e) => v.iter().all(nonneg) && v.iter().any(positive),
+        Sx::Add(v) if has_var(e) => v.iter().all(nonneg) && v.iter().any(positive) || bounded() && end_of(e, 0).is_some_and(|(b, open)| sign_num(&b).is_some_and(|s| s > 0 || s == 0 && open)),
         Sx::Fun(n, a) if matches!(&**n, "exp" | "cosh") => is_real(&a[0]),
         _ => !has_var(e) && sign_num(e) == Some(1),
     }
@@ -1004,6 +1045,9 @@ pub fn decide(e: &S) -> Option<bool> {
             "and" => { let v: Vec<_> = a.iter().map(decide).collect(); if v.contains(&Some(false)) { Some(false) } else if v.iter().all(|x| *x == Some(true)) { Some(true) } else { None } }
             "or" => { let v: Vec<_> = a.iter().map(decide).collect(); if v.contains(&Some(true)) { Some(true) } else if v.iter().all(|x| *x == Some(false)) { Some(false) } else { None } }
             "not" => decide(&a[0]).map(|b| !b),
+            "symtrue" => Some(true),
+            "symfalse" => Some(false),
+            "in" => { let v = &a[0]; let w = v.rat(); match (a[1].as_var().map_or("", |v| &**v), w) { ("integer", Some(r)) => Some(r.d.is_one()), ("rational", Some(_)) => Some(true), ("real", _) if is_real(v) => Some(true), ("integer", _) if is_integer(v) => Some(true), _ => None } }
             _ => None,
         },
         _ => None,
@@ -1538,6 +1582,31 @@ fn fun1(name: &str, u: &S) -> Option<S> {
 }
 fn funn(name: &str, a: &[S]) -> Option<S> {
     match (name, a) {
+        ("besselj" | "bessely" | "besseli" | "besselk" | "airy", [k, u]) => {
+            let l: Vec<&Cx> = [k, u].into_iter().filter_map(|x| x.cx()).filter(|c| !c.exact()).collect();
+            if !l.is_empty() {
+                return eval::at(&raw(name, a.to_vec()), &[], eval::precision(&l)).map(cx);
+            }
+            if u.is_zero() && name != "airy" {
+                let r = k.rat()?;
+                return match name { "bessely" => Some(-inf()), "besselk" => Some(inf()), _ if r.is_zero() => Some(n(1)), _ if !r.is_neg() || k.int().is_some() => Some(n(0)), _ => None };
+            }
+            // Order one half gives waves and exponentials.
+            if name != "airy" && k.rat().is_some_and(|r| *r == Rat::of(1, 2) || *r == Rat::of(-1, 2)) {
+                let plus = !k.rat().unwrap().is_neg();
+                let c = sqrt(&(n(2) / (pi() * u)));
+                return Some(match (name, plus) {
+                    ("besselj", true) => c * f("sin", u),
+                    ("besselj", false) => c * f("cos", u),
+                    ("bessely", true) => -(c * f("cos", u)),
+                    ("bessely", false) => c * f("sin", u),
+                    ("besseli", true) => c * f("sinh", u),
+                    ("besseli", false) => c * f("cosh", u),
+                    _ => sqrt(&(pi() / (n(2) * u))) * f("exp", &-u),
+                });
+            }
+            None
+        }
         ("atan2", [y, x]) => {
             let (sy, sx) = (sign_of(y), sign_of(x));
             match (sy, sx) {
