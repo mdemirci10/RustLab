@@ -8,7 +8,7 @@ B = {{'s', 'Sources/Sine Wave', 'Frequency', '[1 2 3]'}, {'g', 'Math Operations/
   {'c', 'Math Operations/Real-Imag to Complex'}, {'y', 'Sinks/Out1'}, {'y2', 'Sinks/Out1'}, {'sc', 'Sinks/Scope'}, {'ds', 'Sinks/Display'}, {'w', 'Sinks/To Workspace', 'VariableName', 'w', 'SaveFormat', 'Array'}, {'w2', 'Sinks/To Workspace', 'VariableName', 'w2', 'SaveFormat', 'Structure With Time'}};
 for b = B, add_block(['simulink/' b{1}{2}], ['a1/' b{1}{1}], b{1}{3:end}); end
 add_line('a1', {'s/1', 'g/1', 'x/1', 's/1', 'd/1', 'g/1', 'x/1', 's/1', 'd/1', 'i/1', 'c/1', 'x/1'}, {'g/1', 'x/1', 'y/1', 'd/1', 'i/1', 'sc/1', 'c/1', 'c/2', 'y2/1', 'w/1', 'w2/1', 'ds/1'});
-a = sim('a1'); u = get_param('a1/ds', 'RuntimeObject'); modes = {'accelerator', 'rapid-accelerator'};
+a = sim('a1'); modes = {'accelerator', 'rapid-accelerator'};
 for m = modes
   lastwarn(''); b = sim('a1', 'SimulationMode', m{1}); assert(isempty(lastwarn), '%s', lastwarn); near(a, b)
   % Another value needs no new code; another structure does.

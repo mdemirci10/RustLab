@@ -131,15 +131,24 @@ pub fn fast(it: &mut Interp, s: &Sim, m: &str, seen: &[usize]) -> R<Fast> {
     parts.extend(list);
     Ok(Fast { files, parts, params, inputs, width, h: p.h, tf: p.tf })
 }
-/// Compile files in their folder; as a library that this program can load, or as a program.
-pub fn compile(folder: &Path, files: &[String], to: &Path, library: bool) -> R<()> {
+#[derive(Clone, Copy, PartialEq, Hash)]
+pub enum Kind {
+    /// This program loads it.
+    Library,
+    /// The program of the rapid accelerator.
+    Program,
+    /// The program of external mode.
+    Server,
+}
+/// Compile files in their folder.
+fn compile(folder: &Path, files: &[String], to: &Path, kind: Kind) -> R<()> {
     let (cc, ms) = crate::builtins::mex::c_compiler()?;
     let mut c = std::process::Command::new(&cc);
     c.current_dir(folder);
     if ms {
-        c.args(["/nologo", "/O2"]).args(if library { &["/LD"][..] } else { &["/DRL_PROGRAM"] }).args(files).arg(format!("/Fe{}", to.display()));
+        c.args(["/nologo", "/O2"]).args(match kind { Kind::Library => &["/LD"][..], Kind::Program => &["/DRL_PROGRAM"], Kind::Server => &[] }).args(files).arg(format!("/Fe{}", to.display()));
     } else {
-        c.args(["-std=c99", "-O2", "-ffp-contract=off", "-w"]).args(if library { &["-shared", "-fPIC"][..] } else { &["-DRL_PROGRAM"] }).args(files).arg("-o").arg(to).arg("-lm");
+        c.args(["-std=c99", "-O2", "-ffp-contract=off", "-w"]).args(match kind { Kind::Library => &["-shared", "-fPIC"][..], Kind::Program => &["-DRL_PROGRAM"], Kind::Server => &[] }).args(files).arg("-o").arg(to).arg("-lm");
     }
     crate::builtins::mex::quiet(&mut c);
     let o = c.output().map_err(|e| MError::new("RTW:makertw:compile", format!("Unable to run '{cc}': {e}")))?;
@@ -172,16 +181,16 @@ pub fn cache() -> R<PathBuf> {
     Ok(d)
 }
 /// The compiled form of a model: from the cache, or made now. The name tells the content.
-pub fn built(f: &Fast, m: &str, library: bool) -> R<PathBuf> {
+pub fn built(files: &[(String, String)], parts: &[String], m: &str, kind: Kind) -> R<PathBuf> {
     use std::hash::{Hash, Hasher};
     let dir = cache()?;
     let mut name = format!("{m}_");
     for round in 0..2u8 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (round, &f.files, library, env!("CARGO_PKG_VERSION")).hash(&mut h);
+        (round, files, kind, env!("CARGO_PKG_VERSION")).hash(&mut h);
         name += &format!("{:016x}", h.finish());
     }
-    let to = dir.join(format!("{name}{}", if library { std::env::consts::DLL_SUFFIX } else if cfg!(windows) { ".exe" } else { ".run" }));
+    let to = dir.join(format!("{name}{}", if kind == Kind::Library { std::env::consts::DLL_SUFFIX } else if cfg!(windows) { ".exe" } else { ".run" }));
     if to.is_file() {
         return Ok(to);
     }
@@ -193,9 +202,9 @@ pub fn built(f: &Fast, m: &str, library: bool) -> R<PathBuf> {
     }
     let work = dir.join(format!("{name}_{}", std::process::id()));
     let r = (|| {
-        super::write(&work, &f.files)?;
+        super::write(&work, files)?;
         let made = work.join(to.file_name().unwrap());
-        compile(&work, &f.parts, &made, library)?;
+        compile(&work, parts, &made, kind)?;
         std::fs::rename(&made, &to).map_err(|e| MError::new("Simulink:Accelerator:Cache", format!("Cannot write '{}': {e}", to.display())))
     })();
     let _ = std::fs::remove_dir_all(&work);

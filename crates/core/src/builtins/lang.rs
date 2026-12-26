@@ -566,6 +566,14 @@ pub fn register(t: &mut Table) {
     def!(t, "ismac", 0, 0, |it, a, n| one(cfg!(target_os = "macos")));
     def!(t, "isunix", 0, 0, |it, a, n| one(cfg!(unix)));
     def!(t, "getenv", 1, 1, |it, a, n| one(&*std::env::var(a[0].str()?).unwrap_or_default()));
+    def!(t, "setenv", 1, 2, |it, a, n| {
+        let (k, v) = (a[0].str()?, a.get(1).map_or(Ok(String::new()), |v| v.str())?);
+        if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+            return err_id("MATLAB:setenv:InvalidName", format!("'{k}' cannot be the name of an environment variable, or its value is not valid."));
+        }
+        if a.len() > 1 { std::env::set_var(k, v) } else { std::env::remove_var(k) }
+        Ok(vec![])
+    });
     def!(t, "system" | "unix", 1, 1, |it, a, n| {
         let c = a[0].str()?;
         let o = if cfg!(windows) { std::process::Command::new("cmd").args(["/C", &c]).output() } else { std::process::Command::new("sh").args(["-c", &c]).output() };

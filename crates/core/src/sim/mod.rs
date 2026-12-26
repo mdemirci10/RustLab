@@ -12,6 +12,7 @@ mod chart_run;
 pub mod codegen;
 pub mod commands;
 pub mod engine;
+pub mod external;
 mod kernel;
 mod library;
 mod make;
@@ -682,6 +683,10 @@ pub const CONFIG: &[Param] = &[
     p("Description", "", "Description"),
     c("SystemTargetFile", "grt.tlc", "Kind of C code", &["grt.tlc", "ert.tlc"]),
     c("SimulationMode", "normal", "Simulation mode", &["normal", "accelerator", "rapid-accelerator", "external"]),
+    c("ExtMode", "off", "External mode: the program talks to the editor", ONOFF),
+    p("ExtModeHost", "127.0.0.1", "Address of the program in external mode"),
+    p("ExtModePort", "17725", "Port of the program in external mode"),
+    c("ExtModeRealTime", "on", "Run in real time in external mode", ONOFF),
     c("TargetLang", "C", "Language of the code", &["C", "Rust"]),
     c("GenCodeOnly", "off", "Generate code only, without building the program", ONOFF),
 ];
@@ -749,6 +754,8 @@ pub struct Control {
     pub running: std::sync::atomic::AtomicBool,
     /// Steps to take although paused.
     pub steps: std::sync::atomic::AtomicU32,
+    /// Models connected to a program in external mode, and whether it runs.
+    pub links: std::sync::Mutex<BTreeMap<String, bool>>,
     /// Programs of the rapid accelerator that were started.
     pub runs: std::sync::atomic::AtomicU32,
     /// The present time, as bits of an f64.

@@ -53,6 +53,8 @@ pub enum Event {
     Quit,
 }
 enum Cmd {
+    /// Take what programs in external mode have sent.
+    Poll,
     /// Typed at the prompt; may be unfinished.
     Prompt(String),
     /// A whole program.
@@ -189,13 +191,17 @@ impl Engine {
                 let _ = itx.send((it.interrupt.clone(), it.sim.control.clone()));
                 q2.push(done(&mut it, false));
                 loop {
+                    // Programs in external mode send all the time.
+                    let linked = !it.sim.control.links.lock().unwrap().is_empty();
+                    let often = Duration::from_millis(100);
                     let c = match it.next_timer() {
-                        None => match rx.recv() {
+                        None if !linked => match rx.recv() {
                             Ok(c) => c,
                             Err(_) => break,
                         },
-                        Some(t) => match rx.recv_timeout(t) {
+                        t => match rx.recv_timeout(t.map_or(often, |t| if linked { t.min(often) } else { t })) {
                             Ok(c) => c,
+                            Err(RecvTimeoutError::Timeout) if linked && it.next_timer().is_none_or(|t| !t.is_zero()) => Cmd::Poll,
                             Err(RecvTimeoutError::Timeout) => Cmd::Ui,
                             Err(_) => break,
                         },
@@ -224,6 +230,18 @@ impl Engine {
                             }
                             let Event::Done { vars, names, .. } = done(&mut it, false) else { unreachable!() };
                             q2.push(Event::Ready { vars, names });
+                            continue;
+                        }
+                        Cmd::Poll => {
+                            let before = it.sim.control.links.lock().unwrap().clone();
+                            if let Err(e) = it.guarded(sim::external::poll) {
+                                q2.push(Event::Error(e.report()));
+                            }
+                            // The results of a finished run are new variables.
+                            if *it.sim.control.links.lock().unwrap() != before {
+                                let Event::Done { vars, names, .. } = done(&mut it, false) else { unreachable!() };
+                                q2.push(Event::Ready { vars, names });
+                            }
                             continue;
                         }
                         Cmd::Model(stamp, was, m) => {

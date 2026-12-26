@@ -7,6 +7,7 @@
 pub(super) mod accel;
 mod blocks;
 mod clang;
+pub(super) mod external;
 pub(super) mod matlab;
 mod more;
 mod ops;
@@ -139,8 +140,9 @@ fn main_file(p: &Program, m: &str, input: Option<&(Vec<f64>, Vec<f64>, usize)>) 
 pub fn folder(m: &Model) -> String {
     format!("{}_{}_rtw", ident(&m.name), if m.get("TargetLang") == Some("Rust") { "rust" } else if m.get("SystemTargetFile") == Some("ert.tlc") { "ert" } else { "grt" })
 }
-/// Generate the code of a model into a folder below `dir`, and build the program.
-pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
+/// Prepare a model and generate its code: the engine's form, the external input, the code and
+/// the prefix of its names.
+pub(super) fn prepare(it: &mut Interp, m: &Model) -> R<(Sim, Option<Input>, Program, String)> {
     let mut own = m.clone();
     commands::settle(it, &mut own);
     let m = &own;
@@ -162,17 +164,23 @@ pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
         s.x0 = Some(given(it, "InitialState")?.tensor()?.re.clone());
     }
     let name = ident(&m.name);
-    let ert = m.get("SystemTargetFile") == Some("ert.tlc");
     let p = generate(it, &s, &name, None)?;
+    Ok((s, input, p, name))
+}
+type Input = (Vec<f64>, Vec<f64>, usize);
+/// Generate the code of a model into a folder below `dir`, and build the program.
+pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
+    let (_, input, p, name) = prepare(it, m)?;
     let steps = (p.tf - p.t0) / p.h;
     if steps.is_finite() && (steps - steps.round()).abs() > 1e-6 {
         it.warn("RTW:buildProcess:stopTime", "The stop time is not a multiple of the fixed step; the program ends at the last step before it.");
     }
     let folder = dir.join(folder(m));
     let only = only || m.get("GenCodeOnly") == Some("on");
+    let external = m.get("ExtMode") == Some("on");
     if m.get("TargetLang") == Some("Rust") {
-        if !p.sfuns.is_empty() {
-            return err_id("RTW:codegen:Unsupported", format!("Rust code cannot be generated for '{}': it contains S-functions in C. Choose the language C.", m.name));
+        if external || !p.sfuns.is_empty() {
+            return err_id("RTW:codegen:Unsupported", format!("Rust code cannot be generated for '{}': {}. Choose the language C.", m.name, if external { "external mode (ExtMode) is there in C only" } else { "it contains S-functions in C" }));
         }
         let files = rust::model(&p, &name, &quiet(&m.name), input.as_ref())?;
         write(&folder, &files)?;
@@ -181,27 +189,40 @@ pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
         let program = if only { Ok(None) } else { compile_rust(&folder, &rust::crate_name(&name)).map(Some) };
         return finished(it, m, folder, files, program);
     }
-    let kind = if ert { "ert" } else { "grt" };
+    if external && input.is_some() && !p.inputs.is_empty() {
+        it.warn("RTW:buildProcess:ExtModeInput", "The program of external mode does not read ExternalInput; its inputs stay at zero.");
+    }
+    let (files, list) = sources(&p, &name, m, input.as_ref(), external)?;
+    write(&folder, &files)?;
+    let program = if only { Ok(None) } else { compile(&folder, &list, &name).map(Some) };
+    let files = files.into_iter().map(|f| f.0).collect();
+    finished(it, m, folder, files, program)
+}
+/// The files of a C program, and those of them that are compiled.
+pub(super) fn sources(p: &Program, name: &str, m: &Model, input: Option<&Input>, external: bool) -> R<(Vec<(String, String)>, Vec<String>)> {
+    let kind = if m.get("SystemTargetFile") == Some("ert.tlc") { "ert" } else { "grt" };
     let main = format!("{kind}_main.c");
     let mut files = vec![(format!("{name}.h"), p.header.clone()), (format!("{name}.c"), p.code.clone())];
-    let data = !p.data.is_empty();
-    if data {
+    if !p.data.is_empty() {
         files.push((format!("{name}_data.c"), p.data.clone()));
     }
-    files.push((main.clone(), main_file(&p, &name, input.as_ref())?));
+    let text = if external {
+        let at = super::external::address(m)?;
+        external::main_file(p, name, &external::Place { host: &at.ip().to_string(), port: at.port(), real_time: m.get("ExtModeRealTime") != Some("off") })
+    } else {
+        main_file(p, name, input)?
+    };
+    files.push((main, text));
     files.push(("rtwtypes.h".into(), pretty(runtime::TYPES)));
     let mut list: Vec<String> = files.iter().map(|f| f.0.clone()).filter(|f| f.ends_with(".c")).collect();
-    let (more, parts) = sfun::files(&p.sfuns, &name)?;
+    let (more, parts) = sfun::files(&p.sfuns, name)?;
     files.extend(more);
     list.extend(parts);
     let src = list.join(" ");
     let objects = src.replace(".c", ".o");
     files.push(("Makefile".into(), format!("# Builds the program {name}. -ffp-contract=off keeps the numbers equal to those of the simulation.\nCC ?= cc\nCFLAGS ?= -O2\nCFLAGS += -std=c99 -Wall -Wextra -ffp-contract=off\n\n{name}: {objects}\n\t$(CC) $(CFLAGS) -o $@ {objects} -lm\n\n{objects}: {name}.h rtwtypes.h\n\nclean:\n\trm -f {name} {objects}\n\n.PHONY: clean\n")));
     files.push(("CMakeLists.txt".into(), format!("cmake_minimum_required(VERSION 3.10)\nproject({name} C)\nset(CMAKE_C_STANDARD 99)\nadd_executable({name} {src})\nif(NOT MSVC)\n  target_compile_options({name} PRIVATE -ffp-contract=off)\n  target_link_libraries({name} m)\nendif()\n")));
-    write(&folder, &files)?;
-    let program = if only { Ok(None) } else { compile(&folder, &list, &name).map(Some) };
-    let files = files.into_iter().map(|f| f.0).collect();
-    finished(it, m, folder, files, program)
+    Ok((files, list))
 }
 fn finished(it: &mut Interp, m: &Model, folder: PathBuf, files: Vec<String>, program: R<Option<PathBuf>>) -> R<Built> {
     it.rescan();

@@ -605,7 +605,7 @@ impl Diagram {
     pub fn ui(&mut self, ui: &mut Ui, busy: bool) -> Vec<Act> {
         let s = skin(ui.visuals().dark_mode);
         let uid = self.uid;
-        if self.running {
+        if self.running || self.link() == Some(true) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
             let v = self.control.values.lock().unwrap();
             self.displays.extend(v.0.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -626,8 +626,8 @@ impl Diagram {
                 });
             }
             ui.horizontal(|ui| {
-                ui.weak(if self.paused() { "Paused" } else if self.running { "Running…" } else if busy { "Waiting for the command window…" } else { "Ready" });
-                if self.running {
+                ui.weak(if self.paused() { "Paused" } else if self.running { "Running…" } else if self.link() == Some(true) { "The program runs…" } else if self.link().is_some() { "Connected" } else if busy { "Waiting for the command window…" } else { "Ready" });
+                if self.running || self.link() == Some(true) {
                     ui.weak(format!("T = {}", blocks::number(f64::from_bits(self.control.time.load(Relaxed)))));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -817,14 +817,23 @@ impl Diagram {
                 if big(ui, Icon::RunSection, "Pause", true, "Hold the simulation (Ctrl+T)") {
                     self.control.pause.store(true, Relaxed);
                 }
-            } else if big(ui, Icon::Run, "Run", !busy, "Run the simulation (Ctrl+T)") {
+            } else if big(ui, Icon::Run, "Run", !busy && self.link() != Some(true), "Run the simulation (Ctrl+T)") {
                 self.acts.push(Act::Run);
             }
-            if big(ui, Icon::Forward, "Step|Forward", self.paused() || !busy, "Go one step further and hold") {
+            if self.model.get("SimulationMode") == Some("external") {
+                let on = self.link().is_some();
+                if big(ui, Icon::Import, if on { "Disconnect" } else { "Connect" }, !busy, if on { "End the connection to the program" } else { "Connect to the generated program of the model; without one on this computer it is built and started" }) {
+                    self.simulation(if on { "disconnect" } else { "connect" });
+                }
+            } else if big(ui, Icon::Forward, "Step|Forward", self.paused() || !busy, "Go one step further and hold") {
                 self.forward();
             }
-            if big(ui, Icon::Stop, "Stop", self.running, "Stop the simulation") {
-                self.acts.push(Act::Stop);
+            if big(ui, Icon::Stop, "Stop", self.running || self.link() == Some(true), "Stop the simulation") {
+                if self.link() == Some(true) && !self.running {
+                    self.simulation("stop");
+                } else {
+                    self.acts.push(Act::Stop);
+                }
             }
         });
         let mut scopes = vec![];
@@ -845,8 +854,15 @@ impl Diagram {
     }
     /// Build the model without running it, to see its errors and what its lines carry.
     fn compile(&mut self) {
+        self.simulation("update");
+    }
+    fn simulation(&mut self, what: &str) {
         self.error.clear();
-        self.acts.push(Act::Command(format!("set_param('{}', 'SimulationCommand', 'update')", self.model.name)));
+        self.acts.push(Act::Command(format!("set_param('{}', 'SimulationCommand', '{what}')", self.model.name)));
+    }
+    /// Whether a program is connected in external mode, and if it runs.
+    fn link(&self) -> Option<bool> {
+        self.control.links.lock().unwrap().get(&self.model.name).copied()
     }
     /// Names of the diagrams around this one; each can be clicked.
     fn trail(&mut self, ui: &mut Ui) {

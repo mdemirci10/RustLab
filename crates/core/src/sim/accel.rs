@@ -1,6 +1,6 @@
 //! Accelerator and rapid accelerator: the model runs as compiled C code. What it gives goes
 //! through the same records as in normal mode, so results, scopes and displays are the same.
-use super::codegen::accel::{built, fast, Fast};
+use super::codegen::accel::{built, fast, Fast, Kind};
 use super::codegen::program::ident;
 use super::engine::{Outcome, Sim, Watch};
 use crate::builtins::mex::os;
@@ -85,7 +85,7 @@ impl Sim {
         if steps.is_finite() && (steps - steps.round()).abs() > 1e-6 {
             return err("the stop time is not a multiple of the fixed step");
         }
-        let at = built(&f, &m, !rapid)?;
+        let at = built(&f.files, &f.parts, &m, if rapid { Kind::Program } else { Kind::Library })?;
         if BUSY.with(|b| b.borrow().contains(&at)) {
             return err("the same model is already running");
         }

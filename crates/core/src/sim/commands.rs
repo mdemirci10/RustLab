@@ -284,6 +284,9 @@ pub fn simulate(it: &mut Interp, m: &Model, input: Option<Table3>) -> R<engine::
 }
 type Table3 = (Vec<f64>, Vec<f64>, usize);
 fn simulate_now(it: &mut Interp, m: &Model, mut input: Option<Table3>) -> R<engine::Outcome> {
+    if m.get("SimulationMode") == Some("external") {
+        return super::external::run(it, m);
+    }
     let mut own = m.clone();
     settle(it, &mut own);
     let m = &own;
@@ -325,6 +328,11 @@ fn simulate_now(it: &mut Interp, m: &Model, mut input: Option<Table3>) -> R<engi
         it.warn("Simulink:Engine:Warning", &w);
     }
     let r = r?;
+    publish(it, m, &r)?;
+    Ok(r)
+}
+/// Keep the results of a run for scopes and displays.
+pub(super) fn publish(it: &mut Interp, m: &Model, r: &engine::Outcome) -> R<()> {
     let own = format!("{}/", m.name);
     it.sim.traces.retain(|k, _| !k.starts_with(&own));
     it.sim.displays.retain(|k, _| !k.starts_with(&own));
@@ -345,7 +353,7 @@ fn simulate_now(it: &mut Interp, m: &Model, mut input: Option<Table3>) -> R<engi
         open_scope(it, &p)?;
     }
     callback(it, m, "StopFcn")?;
-    Ok(r)
+    Ok(())
 }
 /// Save one signal as a variable of a MAT-file.
 fn to_file(it: &mut Interp, name: &str, f: &Stored, t: &[f64]) -> R<()> {
@@ -507,7 +515,7 @@ fn formatted(r: &engine::Outcome, d: &[f64], all: usize, parts: &[(String, Strin
     StructArr::from_pairs(vec![("time", if format == "Structure" { Value::empty() } else { Tensor::col(r.t.clone()).into() }), ("signals", sig.into())]).into()
 }
 /// The result with tout, yout and stored signals.
-fn output(m: &Model, r: &engine::Outcome) -> Value {
+pub(super) fn output(m: &Model, r: &engine::Outcome) -> Value {
     let mut s = StructArr::from_pairs(vec![("tout", Tensor::col(r.t.clone()).into())]);
     s.cls = Some(OUTPUT);
     let format = m.get("SaveFormat").unwrap_or("Dataset");
@@ -618,6 +626,10 @@ pub fn method(it: &mut Interp, m: &str, mut a: Vec<Value>) -> R<Vec<Value>> {
 /// Run from a button: results go to `out` in the base workspace.
 pub fn start(it: &mut Interp, name: &str) -> R<()> {
     let Some(m) = it.sim.models.get(name).cloned() else { return no_model(name) };
+    // The program runs on its own; its results come in while it does.
+    if m.get("SimulationMode") == Some("external") {
+        return super::external::start(it, &m);
+    }
     let r = simulate(it, &m, None)?;
     let v = output(&m, &r);
     it.frames[0].set(&"out".into(), v);
@@ -954,6 +966,13 @@ pub fn register(t: &mut Table) {
                 if k.eq_ignore_ascii_case("SimulationCommand") {
                     let c = it.sim.control.clone();
                     match q[1].str()?.as_str() {
+                        "connect" => {
+                            let x = it.sim.models[&m].clone();
+                            super::external::connect(it, &x)?;
+                        }
+                        "disconnect" => super::external::disconnect(it, &m)?,
+                        "stop" if super::external::connected(&m) => super::external::stop(it, &m)?,
+                        "pause" | "continue" | "step" if super::external::connected(&m) => return err_id("Simulink:ExtMode:Command", "A program in external mode cannot be paused; stop it instead."),
                         "start" => run = true,
                         "stop" => c.stop.store(true, Ordering::Relaxed),
                         "pause" => c.pause.store(true, Ordering::Relaxed),
@@ -994,6 +1013,7 @@ pub fn register(t: &mut Table) {
         if !at.is_empty() && a[1..].iter().step_by(2).any(|k| k.str_opt().is_some_and(|k| ["functionname", "parameters", "modelname", "system"].contains(&k.to_lowercase().as_str()))) {
             ports_of(it, &p)?;
         }
+        super::external::poll(it)?;
         if run {
             start(it, &m)?;
         }
@@ -1018,6 +1038,15 @@ pub fn register(t: &mut Table) {
                 let names: Vec<String> = ends.iter().map(|(b, q)| format!("{up}/{}{}", s.blocks[b].name.replace('/', "//"), if low.ends_with("porthandle") { format!("\u{1}{q}") } else { String::new() })).collect();
                 return one(Tensor::col(names.iter().map(|n| handle(it, n)).collect()));
             }
+        }
+        if at.is_empty() && low == "simulationstatus" {
+            let c = it.sim.control.clone();
+            return one(match super::external::status(it, &m)? {
+                Some(s) => s,
+                None if !c.running.load(Ordering::Relaxed) => "stopped",
+                None if c.pause.load(Ordering::Relaxed) => "paused",
+                None => "running",
+            });
         }
         let model = &it.sim.models[&m];
         let Some((id, up)) = at.split_last() else {
