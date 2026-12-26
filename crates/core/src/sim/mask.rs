@@ -183,16 +183,19 @@ impl Mask {
     }
 }
 /// Run statements in a workspace of their own, and return what it then holds.
-fn run(it: &mut Interp, code: &str, v: Vars) -> R<Vars> {
+pub(super) fn run(it: &mut Interp, code: &str, v: Vars) -> R<Vars> {
+    run_for(it, code, v, 0).map(|r| r.1)
+}
+/// The same for an expression with `n` results.
+pub(super) fn run_for(it: &mut Interp, code: &str, v: Vars, n: usize) -> R<(Vec<Value>, Vars)> {
     let mut f = Frame::default();
     f.vars.extend(v);
     it.frames.push(f);
     let depth = it.frames.len();
-    let r = it.call("eval", vec![code.into()], 0);
+    let r = it.call("eval", vec![code.into()], n);
     it.frames.truncate(depth);
     let f = it.frames.pop().unwrap();
-    r?;
-    Ok(f.vars.into_iter().filter(|x| !x.0.starts_with('#')).collect())
+    Ok((r?, f.vars.into_iter().filter(|x| !x.0.starts_with('#')).collect()))
 }
 
 /// One stroke of a mask's picture. Places are from 0 to 1, upwards.

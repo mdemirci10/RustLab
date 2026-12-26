@@ -11,7 +11,7 @@ mod limit;
 mod matrix;
 mod ode;
 mod poly;
-mod print;
+pub(crate) mod print;
 mod simplify;
 mod solve;
 mod trans;

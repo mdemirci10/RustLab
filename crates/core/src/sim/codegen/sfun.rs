@@ -142,7 +142,7 @@ pub fn files(v: &[Source], m: &str) -> R<(Vec<(String, String)>, Vec<String>)> {
     if v.is_empty() {
         return Ok((vec![], vec![]));
     }
-    let mut o: Vec<(String, String)> = HEADERS.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    let mut o: Vec<(String, String)> = HEADERS.iter().filter(|(n, _)| !n.ends_with(".hpp")).map(|(n, t)| (n.to_string(), t.to_string())).collect();
     let mut list = vec![format!("{m}_mex.c")];
     o.push((list[0].clone(), format!("{GLUE}{HOST}")));
     for q in v {

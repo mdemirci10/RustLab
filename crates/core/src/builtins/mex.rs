@@ -12,13 +12,17 @@ pub mod block;
 
 /// Extension of compiled files. Not MATLAB's own, whose files need its libraries.
 pub const EXT: &str = "mexrl";
-pub(crate) const HEADERS: [(&str, &str); 6] = [
+pub(crate) const HEADERS: [(&str, &str); 10] = [
     ("mex.h", include_str!("mex/mex.h")),
     ("matrix.h", include_str!("mex/matrix.h")),
     ("tmwtypes.h", include_str!("mex/tmwtypes.h")),
     ("simstruc.h", include_str!("mex/simstruc.h")),
     ("simulink.c", include_str!("mex/simulink.c")),
     ("cg_sfun.h", include_str!("mex/cg_sfun.h")),
+    ("mex.hpp", include_str!("mex/mex.hpp")),
+    ("mexAdapter.hpp", include_str!("mex/mexAdapter.hpp")),
+    ("MatlabDataArray.hpp", include_str!("mex/MatlabDataArray.hpp")),
+    ("rl_data.hpp", include_str!("mex/rl_data.hpp")),
 ];
 pub(crate) const GLUE: &str = include_str!("mex/glue.c");
 
@@ -641,6 +645,11 @@ fn build(it: &mut Interp, args: &[String]) -> R<()> {
     let out = std::path::absolute(&out).unwrap_or(out);
     let any = files.iter().any(|f| plus(f));
     let (c, cc) = (compiler(any)?, compiler(false)?);
+    // The C++ interface keeps both parts of complex numbers together, as `-R2018a` does.
+    let modern = files.iter().filter(|f| plus(f)).any(|f| std::fs::read(f).is_ok_and(|b| { let s = String::from_utf8_lossy(&b); ["mex.hpp", "mexAdapter.hpp", "MatlabDataArray.hpp"].iter().any(|h| s.contains(h)) }));
+    if modern && !flags.iter().any(|f| f.contains("MX_HAS_INTERLEAVED_COMPLEX")) {
+        flags.push("-DMX_HAS_INTERLEAVED_COMPLEX=1".into());
+    }
 
     static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let tmp = std::env::temp_dir().join(format!("rustlab-mex-{}-{}", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -664,11 +673,14 @@ fn build(it: &mut Interp, args: &[String]) -> R<()> {
             let o = tmp.join(format!("{i}.{}", if who.ms { "obj" } else { "o" }));
             let mut s = Command::new(&who.program);
             if who.ms {
-                s.args(["/nologo", "/c", "/MD", "/EHsc", "/DMATLAB_MEX_FILE=1"]).arg(if debug { "/Zi" } else { "/O2" }).arg(format!("/I{}", tmp.display())).args(flags.iter().map(|f| f.replacen('-', "/", 1))).arg(format!("/Fo{}", o.display())).arg(f);
+                s.args(["/nologo", "/c", "/MD", "/EHsc", "/Zc:__cplusplus", "/DMATLAB_MEX_FILE=1"]).arg(if debug { "/Zi" } else { "/O2" }).arg(format!("/I{}", tmp.display())).args(flags.iter().map(|f| f.replacen('-', "/", 1))).arg(format!("/Fo{}", o.display())).arg(f);
             } else {
                 s.arg("-c").arg("-DMATLAB_MEX_FILE=1").arg(if debug { "-g" } else { "-O2" });
                 if !cfg!(windows) {
                     s.arg("-fPIC");
+                }
+                if modern && plus(f) && !flags.iter().any(|f| f.starts_with("-std")) {
+                    s.arg("-std=c++14");
                 }
                 s.arg("-I").arg(&tmp).args(&flags).arg(f).arg("-o").arg(&o);
             }

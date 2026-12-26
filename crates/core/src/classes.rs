@@ -265,6 +265,10 @@ impl ObjArr {
             _ => false,
         })
     }
+    /// Names and values of the properties of the first element that a file keeps.
+    pub fn stored(&self) -> Vec<(String, Value)> {
+        self.cls.props.iter().enumerate().filter(|p| !p.1.constant && !p.1.dependent).map(|(i, p)| (p.name.to_string(), self.slot(i))).collect()
+    }
     /// Sizes of everything stored in the object.
     pub fn values(&self) -> Vec<Value> {
         self.elems.data.iter().flat_map(|e| if let Inst::Val(p) = e { p.clone() } else { vec![] }).collect()
@@ -371,6 +375,24 @@ const LIB: &[(&str, &str)] = &[
     ("fittype", include_str!("builtins/classes/fittype.m")),
     ("cfit", include_str!("builtins/classes/cfit.m")),
     ("strel", include_str!("builtins/classes/strel.m")),
+    ("geotform_", include_str!("builtins/classes/geotform_.m")),
+    ("affine2d", include_str!("builtins/classes/affine2d.m")),
+    ("projective2d", include_str!("builtins/classes/projective2d.m")),
+    ("affinetform2d", include_str!("builtins/classes/affinetform2d.m")),
+    ("projtform2d", include_str!("builtins/classes/projtform2d.m")),
+    ("rigidtform2d", include_str!("builtins/classes/rigidtform2d.m")),
+    ("simtform2d", include_str!("builtins/classes/simtform2d.m")),
+    ("imref2d", include_str!("builtins/classes/imref2d.m")),
+    ("cornerPoints", include_str!("builtins/classes/cornerPoints.m")),
+    ("opticalFlow", include_str!("builtins/classes/opticalFlow.m")),
+    ("opticalFlowHS", include_str!("builtins/classes/opticalFlowHS.m")),
+    ("opticalFlowLK", include_str!("builtins/classes/opticalFlowLK.m")),
+    ("cameraIntrinsics", include_str!("builtins/classes/cameraIntrinsics.m")),
+    ("vision.KalmanFilter", include_str!("builtins/classes/KalmanFilter.m")),
+    ("vision.ForegroundDetector", include_str!("builtins/classes/ForegroundDetector.m")),
+    ("vision.BlobAnalysis", include_str!("builtins/classes/BlobAnalysis.m")),
+    ("vision.VideoPlayer", include_str!("builtins/classes/VideoPlayer.m")),
+    ("Simulink.ModelWorkspace", include_str!("builtins/classes/ModelWorkspace.m")),
     ("LinearModel", include_str!("builtins/classes/LinearModel.m")),
 ];
 
@@ -749,6 +771,14 @@ impl Interp {
             Some(r) => Ok(r),
             None => self.call_builtin(m, args, nargout),
         }
+    }
+
+    /// The value of an expression that sees only these variables.
+    pub(crate) fn eval_with(&mut self, e: &Expr, vars: Vec<(Rc<str>, Value)>) -> R<Value> {
+        self.frames.push(Frame { vars: vars.into_iter().collect(), ..Default::default() });
+        let r = self.eval(e);
+        self.frames.pop();
+        r
     }
 
     // ---- enumerations ----

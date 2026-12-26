@@ -386,6 +386,17 @@ impl App {
             self.cur = i;
             return;
         }
+        // The program of an app opens as a new file, since only App Designer can write the app itself.
+        if p.extension().is_some_and(|e| e == "mlapp") {
+            match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| rustlab_core::interp::app_code(&b).map_err(|e| e.msg)) {
+                Ok(t) => {
+                    self.new_doc();
+                    self.docs[self.cur].text = t;
+                }
+                Err(e) => self.message = Some(format!("Cannot open {}: {e}", p.display())),
+            }
+            return;
+        }
         let text = match std::fs::read_to_string(&p) {
             Ok(t) => t.replace("\r\n", "\n"),
             // `edit newname` starts a new file.
@@ -404,7 +415,7 @@ impl App {
         self.cur = self.docs.len() - 1;
     }
     fn open_dialog(&mut self) {
-        if let Some(v) = rfd::FileDialog::new().set_directory(&self.cwd).add_filter("MATLAB code and models", &["m", "slx", "mdl"]).add_filter("All files", &["*"]).pick_files() {
+        if let Some(v) = rfd::FileDialog::new().set_directory(&self.cwd).add_filter("MATLAB code and models", &["m", "slx", "mdl", "mlapp"]).add_filter("All files", &["*"]).pick_files() {
             for p in v {
                 self.open_doc(&p);
             }
@@ -511,7 +522,7 @@ impl App {
         let (mut go, mut pick) = (None, None);
         egui::ScrollArea::vertical().id_salt("files").auto_shrink(false).show_rows(ui, panels::ROW, self.files.len(), |ui, r| {
             for (n, dir) in &self.files[r] {
-                let code = n.ends_with(".m");
+                let code = n.ends_with(".m") || n.ends_with(".mlapp");
                 let icon = if *dir {
                     Icon::Folder
                 } else if code {
