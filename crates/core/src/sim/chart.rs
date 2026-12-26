@@ -468,6 +468,9 @@ pub fn import(c: &Elem) -> String {
 
 // ---- running ----
 
+#[path = "codegen/chart.rs"]
+pub(super) mod code;
+
 /// Compiled code: the function, its arguments, and the data it may change.
 struct Code {
     f: Value,
@@ -984,6 +987,9 @@ impl Kernel for Machine {
     }
     fn event(&self, t: f64) -> f64 {
         self.wake.iter().copied().filter(|w| *w > t + 1e-10 * t.abs().max(1e-3)).fold(f64::INFINITY, f64::min)
+    }
+    fn chart(&self) -> Option<&Machine> {
+        Some(self)
     }
     fn active(&self) -> Option<Vec<String>> {
         Some(self.s.active.iter().map(|i| self.c.path(*i)).collect())

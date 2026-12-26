@@ -166,9 +166,13 @@ fn within(inner: &str, outer: &str) -> bool {
 impl Sim {
     /// Prepare a model for running.
     pub fn new(it: &mut Interp, m: &Model) -> R<Sim> {
+        Sim::build(it, m, false)
+    }
+    /// With `keep`, nodes remember the blocks they come from.
+    pub(super) fn build(it: &mut Interp, m: &Model, keep: bool) -> R<Sim> {
         let config: HashMap<String, String> = CONFIG.iter().map(|p| (p.name.to_string(), m.get(p.name).unwrap().to_string())).collect();
         let mut s = Sim::default();
-        (s.config, s.model) = (config, m.name.clone());
+        (s.config, s.model, s.keep) = (config, m.name.clone(), keep);
         let solver = &s.config["Solver"];
         if !commands::SOLVERS.contains(&solver.as_str()) {
             return err_id("Simulink:Commands:SetParamInvArg", format!("Unknown solver '{solver}'. Use one of: {}.", commands::SOLVERS.join(", ")));
@@ -1027,9 +1031,11 @@ impl Builder<'_> {
                 c
             }
         };
+        let src = self.s.keep.then(|| Rc::new((b.clone(), a.vars.clone())));
         let n = self.node(op, path, ni, place);
         let nd = &mut self.s.nodes[n];
         (nd.rate, nd.formula) = (rate, formula);
+        nd.src = src;
         nd.fit = fit.map(|class| Fit {
             class,
             saturate: b.on("SaturateOnIntegerOverflow"),
@@ -1332,6 +1338,9 @@ struct Branch {
     n: usize,
 }
 impl Kernel for Branch {
+    fn calls(&self) -> Vec<&Calls> {
+        self.tests.iter().collect()
+    }
     fn ty(&mut self, it: &mut Interp, u: &[Option<&Ty>]) -> R<Option<Ty>> {
         for t in &mut self.tests {
             if t.ty(it, u)?.is_none() {

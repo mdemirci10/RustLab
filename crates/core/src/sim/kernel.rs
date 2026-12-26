@@ -301,6 +301,13 @@ pub trait Kernel {
     fn active(&self) -> Option<Vec<String>> {
         None
     }
+    /// For the code generator: the programs it runs, and the chart.
+    fn calls(&self) -> Vec<&Calls> {
+        vec![]
+    }
+    fn chart(&self) -> Option<&super::chart::Machine> {
+        None
+    }
 }
 pub type Boxed = Box<dyn Kernel>;
 
@@ -479,7 +486,7 @@ pub struct Calls {
     pub source: Option<String>,
     /// It keeps variables, so it only runs at major steps.
     pub keeps: bool,
-    ty: Option<Ty>,
+    pub ty: Option<Ty>,
 }
 impl Calls {
     pub fn new(f: Value, outs: usize) -> Calls {
@@ -521,6 +528,9 @@ impl Calls {
     }
 }
 impl Kernel for Calls {
+    fn calls(&self) -> Vec<&Calls> {
+        vec![self]
+    }
     fn ty(&mut self, it: &mut Interp, u: &[Option<&Ty>]) -> R<Option<Ty>> {
         // A trial with zeros shows the sizes; its warnings mean nothing.
         it.warnings_off.push("all".into());
@@ -687,6 +697,10 @@ impl Kernel for Pid {
         Ok(())
     }
     fn commit(&mut self, c: &mut Ctx, u: &In, _: &[f64], _: &[f64]) -> R<()> {
+        // Between its samples a discrete controller rests.
+        if !c.hit {
+            return Ok(());
+        }
         if self.reset.is_some() {
             self.old = u.at(self.data(), 0);
         }

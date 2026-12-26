@@ -11,6 +11,7 @@ use crate::linalg as la;
 use crate::value::*;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -170,6 +171,8 @@ pub(super) struct Node {
     pub fit: Option<Fit>,
     /// The same block as a program, for signals the fast path does not know.
     pub formula: Option<(String, Vec<Value>)>,
+    /// The block and the variables around it, kept for the code generator.
+    pub src: Option<Rc<(Block, super::mask::Vars)>>,
 }
 /// A subsystem that may run several times within one step.
 pub(super) struct Unit {
@@ -188,7 +191,7 @@ pub(super) enum Loop {
     For { count: usize, limit: Option<f64>, base: f64 },
     While { count: usize, max: f64, before: bool },
 }
-enum Item {
+pub(super) enum Item {
     Node(usize),
     /// An algebraic loop: nodes in order, and those whose outputs are guessed.
     Loop { order: Vec<usize>, tears: Vec<usize> },
@@ -242,12 +245,12 @@ struct Watch {
 pub struct Sim {
     pub(super) model: String,
     pub(super) nodes: Vec<Node>,
-    order: Vec<Item>,
+    pub(super) order: Vec<Item>,
     pub(super) ty: Vec<Ty>,
     pub(super) y: Vec<Vec<f64>>,
     pub nx: usize,
     pub(super) units: Vec<Unit>,
-    rates: Vec<(f64, f64, i64)>,
+    pub(super) rates: Vec<(f64, f64, i64)>,
     pub(super) scopes: Vec<ScopeAt>,
     pub(super) stores: Vec<(Stored, usize)>,
     pub(super) displays: Vec<(String, usize)>,
@@ -259,6 +262,8 @@ pub struct Sim {
     pub external: Vec<Vec<f64>>,
     pub(super) external_ty: Vec<Ty>,
     pub(super) config: HashMap<String, String>,
+    /// Keep the blocks behind the nodes.
+    pub(super) keep: bool,
     pub warnings: Vec<String>,
     /// States to start from.
     pub x0: Option<Vec<f64>>,
@@ -272,7 +277,7 @@ pub struct Sim {
 }
 impl Node {
     pub fn new(op: Op, path: &str, ins: usize) -> Node {
-        Node { op, path: path.into(), ins: vec![OPEN_INPUT; ins], gate: None, unit: None, rate: Rate::Inherit, x: 0..0, d: vec![], last: 0.0, held: false, fit: None, formula: None }
+        Node { op, path: path.into(), ins: vec![OPEN_INPUT; ins], gate: None, unit: None, rate: Rate::Inherit, x: 0..0, d: vec![], last: 0.0, held: false, fit: None, formula: None, src: None }
     }
 }
 pub(super) const OPEN_INPUT: usize = usize::MAX;
@@ -465,7 +470,7 @@ impl Sim {
             }
             // Arithmetic on other classes rounds and wraps as they do.
             let class = self.ty[i].class;
-            if nd.fit.is_none() && class != Class::Double && self.ty[i].bus.is_none() && !matches!(nd.op, Op::Wire | Op::Out { .. } | Op::Kernel(_) | Op::Slice(_) | Op::Constant(..) | Op::Compare(..) | Op::Logic(_)) {
+            if nd.fit.is_none() && class != Class::Double && self.ty[i].bus.is_none() && !matches!(nd.op, Op::Wire | Op::Out { .. } | Op::Constant(..) | Op::Compare(..) | Op::Logic(_)) && !(class == Class::Logical && matches!(nd.op, Op::Kernel(_) | Op::Slice(_))) {
                 nd.fit = Some(Fit { class, saturate: false, round: f64::floor });
             }
             nd.x = self.nx..self.nx + nx;
@@ -853,11 +858,11 @@ impl Sim {
     pub(super) fn fixed(&self) -> bool {
         super::solver::FIXED.contains(&self.config["Solver"].as_str())
     }
-    fn step_setting(&self, n: &str) -> R<Option<f64>> {
+    pub(super) fn step_setting(&self, n: &str) -> R<Option<f64>> {
         self.config.get(&format!("={n}")).map_or(Ok(None), |v| v.parse().map(Some).map_err(|_| MError::new("", format!("Invalid setting for '{n}'."))))
     }
     /// Evaluate the numeric settings of the solver.
-    fn settings(&mut self, it: &mut Interp) -> R<()> {
+    pub(super) fn settings(&mut self, it: &mut Interp) -> R<()> {
         for n in ["StartTime", "StopTime", "FixedStep", "MaxStep", "InitialStep", "RelTol", "AbsTol", "MaxOrder", "ExtrapolationOrder"] {
             let s = self.config[n].clone();
             if s.trim() == "auto" {
@@ -1064,7 +1069,8 @@ impl Sim {
                 if v.len() != 1 && v.len() != n {
                     return err_id("Simulink:Engine:Dimensions", format!("Error in '{}': the data store has {n} elements, but the signal has width {}.", nd.path, v.len()));
                 }
-                self.y[s].iter_mut().enumerate().for_each(|(k, o)| *o = at(&v, k));
+                let f = self.nodes[s].fit.clone();
+                self.y[s].iter_mut().enumerate().for_each(|(k, o)| *o = f.as_ref().map_or(at(&v, k), |f| f.apply(at(&v, k))));
             }
             return Ok(());
         }
@@ -1783,8 +1789,9 @@ impl Sim {
                 end = end.min(r.1 + r.2 as f64 * r.0);
             }
             if fixed {
-                let grid = t0 + ((t - t0) / hfix + 1e-9).floor() * hfix + hfix;
-                end = end.min(grid);
+                let grid = t0 + (((t - t0) / hfix + 1e-9).floor() + 1.0) * hfix;
+                // A sample time that falls on the grid must not differ from it by rounding.
+                end = if (end - grid).abs() < 1e-9 * hfix { grid } else { end.min(grid) };
                 if (end - tf).abs() < 1e-9 * hfix {
                     end = tf;
                 }
