@@ -36,5 +36,6 @@ scripts!(images, matfiles);
 scripts!(control, signal, stats, optim, imaging);
 scripts!(slx, blocks, types, addons, physics, physics_parts, physics_three, physics_solver, physics_fluids, physics_drive, physics_bodies, physics_lines);
 scripts!(charts, charts2, charts3, charts4, vision, excel, objects);
+scripts!(control2, signal2, learn, optim2, comm2, deep);
 scripts!(ui, mex, sfun, codegen);
 scripts!(aero, radar);

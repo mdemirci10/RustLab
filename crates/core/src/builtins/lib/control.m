@@ -39,17 +39,19 @@ function p = ltiroots_(r)
     if ~isreal(p) && norm(sort(imag(r)) + fliplr(sort(imag(r)))) <= 1e-8 * max(abs(r)), p = real(p); end
 end
 function k = ltirank_(g)
-    k = find(strcmp(class(g), {'pid', 'tf', 'zpk', 'ss'}));
+    if isa(g, 'idmodel'), g = plainmodel(g); end
+    k = find(strcmp(class(g), {'pid', 'tf', 'zpk', 'ss', 'frd'}));
     if isempty(k)
         k = 0;
         if ~isnumeric(g) || ndims(g) > 2, error('Control:ltiobject:operand', 'Models can only be combined with models and numeric matrices.'); end
     end
 end
 function s = ltikind_(g)
-    s = {'PID controller', 'Transfer function', 'Zero-pole-gain model', 'State-space model'}{ltirank_(g)};
+    s = {'PID controller', 'Transfer function', 'Zero-pole-gain model', 'State-space model', 'Frequency response data model'}{ltirank_(g)};
 end
 function g = ltias_(g, k)
     % Convert to the class of rank k.
+    if isa(g, 'idmodel'), g = plainmodel(g); end
     if k == ltirank_(g), return, end
     switch k
         case {1, 2}, g = tf(g);
@@ -60,13 +62,16 @@ end
 function g = ltineed_(g)
     if isnumeric(g) && ~isempty(g), g = ss(double(g)); end
     if ~isa(g, 'lti'), error('Control:ltiobject:needsModel', 'The argument must be a dynamic system model such as tf, zpk or ss.'); end
+    if isa(g, 'idmodel'), g = plainmodel(g); end
 end
 function s = ltisize_(g)
+    if isa(g, 'idmodel'), g = plainmodel(g); end
     switch class(g)
         case 'tf', s = size(g.Numerator);
         case 'zpk', s = size(g.K);
         case 'ss', s = [size(g.C, 1), size(g.B, 2)];
         case 'pid', s = [1 1];
+        case 'frd', s = [size(g.ResponseData, 1), size(g.ResponseData, 2)];
         otherwise, s = size(g);
     end
 end
@@ -83,6 +88,7 @@ function n = ltiname_(g, n)
     error('MATLAB:noSuchMethodOrField', 'Unrecognized method, property, or field ''%s'' for class ''%s''.', n, class(g));
 end
 function [num, den] = ltitf_(g)
+    g = ltiplain_(g);
     switch class(g)
         case 'tf'
             num = g.Numerator; den = g.Denominator;
@@ -121,6 +127,7 @@ function [num, den] = ltitf_(g)
     end
 end
 function [z, p, k] = ltizpk_(g)
+    g = ltiplain_(g);
     switch class(g)
         case 'zpk'
             z = g.Z; p = g.P; k = g.K;
@@ -146,6 +153,7 @@ function [z, p, k] = ltizpk_(g)
     end
 end
 function [a, b, c, d] = ltiss_(g)
+    g = ltiplain_(g);
     if isa(g, 'ss')
         a = g.A; b = g.B; c = g.C; d = g.D;
         return
@@ -204,6 +212,8 @@ function r = ltichannel_(g, i, j)
             r = zpk(g.Z(i, j), g.P(i, j), g.K(i, j));
         case 'ss'
             r = ss(g.A, g.B(:, j), g.C(i, :), g.D(i, j));
+        case 'frd'
+            r = frd(g.ResponseData(i, j, :), g.Frequency);
         otherwise
             r = g;
     end
@@ -260,6 +270,7 @@ function t = ltistatic_(g)
 end
 function c = ltiop_(op, a, b)
     if op == '\', op = '/'; left = true; else, left = false; end
+    if isa(a, 'frd') || isa(b, 'frd'), c = frdop_(op, a, b, left); return, end
     k = max(ltirank_(a), ltirank_(b));
     if k == 1, k = 2; end
     if left, [ts, delay] = ltitogether_(op, b, a); else, [ts, delay] = ltitogether_(op, a, b); end
@@ -434,6 +445,7 @@ function t = feedback(g, h, varargin)
     s = -1;
     if mod(numel(varargin), 2) == 1, s = varargin{end}; end
     if isnumeric(g) && isnumeric(h), g = ss(g); end
+    if isa(g, 'frd') || isa(h, 'frd'), t = frdfeedback_(g, h, s); return, end
     k = max(ltirank_(g), ltirank_(h));
     if k == 1, k = 2; end
     sg = ltisize_(g);
@@ -1114,7 +1126,7 @@ function [sys, style, t, rest] = ltiargs_(args)
     sys = {}; style = {}; t = []; rest = {};
     for a = args
         x = a{1};
-        if isa(x, 'lti'), sys{end+1} = x; style{end+1} = '';
+        if isa(x, 'lti'), if isa(x, 'idmodel'), x = plainmodel(x); end, sys{end+1} = x; style{end+1} = '';
         elseif ischar(x) || isstring(x)
             if isempty(sys), error('The first argument must be a model.'); end
             style{end} = char(x);
@@ -1401,6 +1413,7 @@ end
 
 % --- frequency responses ---
 function w = ltifreq_(g)
+    if isa(g, 'frd'), w = g.Frequency; return, end
     [z, p] = ltizpk_(g);
     r = [cat(1, z{:}); cat(1, p{:})];
     ts = abs(g.Ts);
@@ -1423,6 +1436,7 @@ function w = ltifreq_(g)
     w = w(:);
 end
 function [m, p] = ltimagphase_(g, w)
+    if isa(g, 'frd'), [m, p] = frdmagphase_(g, double(w(:))); return, end
     % Magnitude and continuous phase (degrees), outputs x inputs x frequencies.
     w = double(w(:)).';
     [z, q, k] = ltizpk_(g);
