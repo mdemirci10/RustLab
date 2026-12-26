@@ -36,5 +36,5 @@ scripts!(images, matfiles);
 scripts!(control, signal, stats, optim, imaging);
 scripts!(slx, blocks, types, addons, physics);
 scripts!(charts, vision);
-scripts!(control2, signal2, learn, optim2, comm2);
+scripts!(control2, signal2, learn, optim2, comm2, deep);
 scripts!(ui, mex, sfun, codegen);
