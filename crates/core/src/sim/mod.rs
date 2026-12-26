@@ -2,6 +2,7 @@
 //! `library` lists the blocks, `engine` runs a model with the blocks `make` builds,
 //! `store` turns models into trees that `mdl` and `slx` keep in files, and `commands`
 //! exposes all of it to programs.
+mod addon;
 mod cfun;
 pub mod chart;
 pub mod commands;
@@ -198,11 +199,17 @@ impl Block {
         let list = |k: &str| split_top(self.get(k)).len();
         let picked = || split_top(self.get("IndexOptions")).iter().filter(|s| s.contains("port")).count();
         match self.kind.as_str() {
-            "Constant" | "Step" | "Ramp" | "DiscretePulseGenerator" | "SignalGenerator" | "RepeatingSequence" | "RepeatingSequenceInterpolated" | "RepeatingSequenceStair" | "ChirpSignal" | "Clock" | "DigitalClock" | "RandomNumber" | "UniformRandomNumber" | "BandLimitedNoise" | "CounterFreeRunning" | "CounterLimited" | "FromWorkspace" | "FromFile" | "FromSpreadsheet" | "Ground" | "Inport" | "From" | "DataStoreRead" | "FunctionCallGenerator" => (0, 1),
+            "Constant" | "Step" | "Ramp" | "DiscretePulseGenerator" | "SignalGenerator" | "RepeatingSequence" | "RepeatingSequenceInterpolated" | "RepeatingSequenceStair" | "ChirpSignal" | "Clock" | "DigitalClock" | "RandomNumber" | "UniformRandomNumber" | "BandLimitedNoise" | "CounterFreeRunning" | "CounterLimited" | "FromWorkspace" | "FromFile" | "FromSpreadsheet" | "DiscreteImpulse" | "BernoulliBinaryGenerator" | "RandomIntegerGenerator" | "Ground" | "Inport" | "From" | "DataStoreRead" | "FunctionCallGenerator" => (0, 1),
             "Sin" => (is("TimeSource", "Use external signal"), 1),
             "SignalBuilder" => (0, n("NumOutputs")),
             "Scope" => (n("NumInputPorts"), 0),
             "XYGraph" => (2, 0),
+            "SpectrumAnalyzer" | "ArrayPlot" => (1, 0),
+            "KalmanFilter" | "Convolution" | "CrossProduct" | "ErrorRateCalculation" => (2, 1),
+            "LMSFilter" => (2, 3),
+            "Sort" => (1, 1 + is("sortmode", "Value and index")),
+            "DFlipFlop" | "JKFlipFlop" => (3, 2),
+            "DLatch" | "SRFlipFlop" => (2, 2),
             "Display" | "ToWorkspace" | "ToFile" | "Terminator" | "Stop" | "Outport" | "Goto" | "Assertion" | "DataStoreWrite" => (1, 0),
             "CheckDynamicLowerBound" | "CheckDynamicUpperBound" => (2, on("export")),
             "CheckDynamicRange" | "CheckDynamicGap" => (3, on("export")),
@@ -750,7 +757,7 @@ mod tests {
             assert_eq!(LIBRARY.iter().filter(|q| q.kind == s.kind || q.name == s.name).count(), 1, "{}", s.kind);
             let b = Block::new(s);
             for p in s.params {
-                assert!(p.choices.is_empty() || p.choices.contains(&p.default), "{} {}", s.kind, p.name);
+                assert!(p.open() || p.choices.is_empty() || p.choices.contains(&p.default), "{} {}", s.kind, p.name);
             }
             let (i, o) = b.ports();
             for k in 0..i {
@@ -761,7 +768,7 @@ mod tests {
         }
         for p in PRESETS {
             assert!(GROUPS.contains(&p.group) && spec(p.kind).is_some(), "{}", p.name);
-            assert!(p.params.iter().all(|x| x.0 == "#" || param(p.kind, x.0).is_some_and(|q| q.choices.is_empty() || q.choices.contains(&x.1))), "{}", p.name);
+            assert!(p.params.iter().all(|x| x.0 == "#" || param(p.kind, x.0).is_some_and(|q| q.open() || q.choices.is_empty() || q.choices.contains(&x.1))), "{}", p.name);
             assert_eq!(from_library(p.name).unwrap().name, p.name);
         }
         for (k, path, _) in SOURCES {

@@ -665,6 +665,7 @@ function [z, p, k, ts] = zpkdata(g, v)
     [z, p, k] = ltizpk_(g); ts = g.Ts;
     if nargin > 1 && numel(z) == 1, z = z{1}; p = p{1}; end
 end
+function t = hasdelay(g), g = ltineed_(g); t = any(g.InputDelay(:) ~= 0); end
 function [a, b, c, d, ts] = ssdata(g)
     g = ltineed_(g);
     [a, b, c, d] = ltiss_(g); ts = g.Ts;

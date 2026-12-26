@@ -141,7 +141,14 @@ pub fn register(t: &mut Table) {
         Ok(vec![])
     });
     def!(t, "lasterr", 0, 0, |it, a, n| one(it.last_error.as_ref().map_or("", |e| &e.msg)));
-    def!(t, "lastwarn", 0, 0, |it, a, n| Ok(vec![Value::from(it.last_warning.0.as_str()), Value::from(it.last_warning.1.as_str())]));
+    def!(t, "lastwarn", 0, 2, |it, a, n| {
+        let old = std::mem::take(&mut it.last_warning);
+        it.last_warning = match a.first() {
+            Some(m) => (m.str()?, a.get(1).map(|v| v.str()).transpose()?.unwrap_or_default()),
+            None => old.clone(),
+        };
+        Ok(if n == 0 && !a.is_empty() { vec![] } else { vec![Value::from(old.0.as_str()), Value::from(old.1.as_str())] })
+    });
     def!(t, "MException", 2, 999, |it, a, n| {
         let id = a[0].str()?;
         let m = sprintf(&unescape(&a[1].str()?), &flatten_args(&a[2..])?);
