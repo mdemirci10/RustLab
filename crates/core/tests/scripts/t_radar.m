@@ -48,6 +48,9 @@ C = steervec(p, [10 40]); v = lcmvweights(C, [1; 0], R); near(C' * v, [1; 0], 1e
 near(sort(rootmusicdoa(R, 2)), [-20 30], 1e-6); near(sort(espritdoa(R, 2)), [-20 30], 1e-6); near(sort(musicdoa(R, 2)), [-20 30], 1e-9);
 near(sum(taylorwin(32) > 0), 32, 0); near(taylorwin(9), flip(taylorwin(9)), 1e-12);
 
+%% Polynomials with complex coefficients, and shifts along one dimension
+near(roots(poly([2i 1 0.5 - 1i 0])), [2i; 0.5 - 1i; 1; 0], 1e-9); near(polyder([1i 2 3]), [2i 2], 0); near(polyint([2i 1]), [1i 1 0], 0); near(fftshift([1 2; 3 4], 2), [2 1; 4 3], 0);
+
 %% Ambiguity function of a rectangular pulse: a triangle in delay, a sinc in Doppler
 x = ones(100, 1); [m, d] = ambgfun(x, 1e6, 1e3, 'Cut', 'Doppler'); near(m(:), max(0, 1 - abs(d(:)) / 1e-4), 1e-9);
 [m, f] = ambgfun(x, 1e6, 1e3, 'Cut', 'Delay'); k = abs(f) < 5e4; t = f(k) * 1e-4; near(m(k), abs(sinc(t)) ./ abs(sinc(f(k) * 1e-6)), 1e-6);
