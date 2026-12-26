@@ -1,33 +1,63 @@
-//! State machines: a small textual language, its picture, and how it runs.
+//! State charts: their parts, and the textual language that holds them.
 //!
 //! ```text
-//! input u                      output y = 0        local n = 0      event E rising
-//! state On @ 40 40 200 120     position is optional
-//!   entry: y = 1;              also during:, exit: and on <event>:
+//! input u                      output y (2,3) int32 = 0     local n = 0     constant c = 5
+//! event E rising               also falling, either, call, local, output, output either
+//! option C                     C as action language; also: initialize, continuous, ports
+//! parallel                     the states inside are all active, in the order given
+//! state On @ 40 40 200 120 #7  position and number in the file are optional
+//!   local k = 0                data of the state
+//!   entry: y = 1;              also during:, exit:, bind: and on <event>:
+//!   | end                      a further line, whatever it says
 //!   state Slow ... end         states nest; one of them is active
+//!   history H                  the state that was active last is entered again
 //!   -> Slow                    default transition
+//!   On -> Slow [u > 1]         inside its own source: an inner transition
 //! end
 //! junction J
 //! On.Slow -> J  E[n > 2]{condition action}/transition action
+//! function y = f(x) ... end    a flow chart as a function
+//! matlab y = g(x) ... end      its text in lines that start with |
+//! table y = h(x) ... end       conditions `u > 0 : T F -`, then `actions : 1 2 3`, then `1 : y = 1;`
 //! ```
-use super::kernel::{eval_in, Ctx, Held, In, Kernel};
-use super::mask::Vars;
+//! Transitions of one source are tried in the order they are written, or in that of numbers: `A -> B *2 [u > 1]`.
 use super::store::numbers;
-use super::tree::Elem;
-use super::split_top;
-use crate::interp::{function_from, Interp};
-use crate::lexer::{lex, Tok};
 use crate::value::*;
+
+pub use super::chart_file::{export, import};
+pub use super::chart_run::Machine;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scope {
     Input,
     Output,
     Local,
+    Constant,
+    Parameter,
+    /// Lives as long as the function or action that uses it.
+    Temp,
     /// Signal whose edges are events.
     EventIn,
-    /// Calls function-call subsystems.
+    /// Sent and received inside the chart.
+    EventLocal,
+    /// Calls function-call subsystems, or changes between 0 and 1.
     EventOut,
+}
+impl Scope {
+    pub fn event(self) -> bool {
+        matches!(self, Scope::EventIn | Scope::EventLocal | Scope::EventOut)
+    }
+    pub fn word(self) -> &'static str {
+        match self {
+            Scope::Input => "input",
+            Scope::Output => "output",
+            Scope::Local => "local",
+            Scope::Constant => "constant",
+            Scope::Parameter => "parameter",
+            Scope::Temp => "temporary",
+            _ => "event",
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Data {
@@ -35,36 +65,138 @@ pub struct Data {
     pub scope: Scope,
     /// Initial value, or the edge of an event.
     pub init: String,
+    /// The state or function it belongs to.
+    pub owner: Option<usize>,
+    pub size: String,
+    pub ty: String,
+    /// First index in the C language.
+    pub first: i32,
+    /// Integrated by the solver, with a derivative called `<name>_dot`.
+    pub continuous: bool,
+    /// The state whose activity this output tells.
+    pub active: Option<usize>,
+    /// Number in the file; 0 for new things.
+    pub id: u32,
 }
+impl Data {
+    pub fn new(name: &str, scope: Scope, init: &str) -> Data {
+        Data { name: name.into(), scope, init: init.into(), owner: None, size: String::new(), ty: String::new(), first: 0, continuous: false, active: None, id: 0 }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    #[default]
+    State,
+    Junction,
+    History,
+    /// Groups things for the eye; it is never active.
+    Box,
+    /// A function drawn as a flow chart.
+    Flow,
+    Matlab,
+    Table,
+}
+impl Kind {
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::State => "state",
+            Kind::Junction => "junction",
+            Kind::History => "history",
+            Kind::Box => "box",
+            Kind::Flow => "function",
+            Kind::Matlab => "matlab",
+            Kind::Table => "table",
+        }
+    }
+    fn new(s: &str) -> Option<Kind> {
+        [Kind::State, Kind::Junction, Kind::History, Kind::Box, Kind::Flow, Kind::Matlab, Kind::Table].into_iter().find(|k| k.word() == s)
+    }
+    pub fn round(self) -> bool {
+        matches!(self, Kind::Junction | Kind::History)
+    }
+    pub fn func(self) -> bool {
+        matches!(self, Kind::Flow | Kind::Matlab | Kind::Table)
+    }
+}
+/// A state, or another thing with a place of its own.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub name: String,
     pub parent: Option<usize>,
-    pub junction: bool,
+    pub kind: Kind,
+    /// The states inside are all active together.
+    pub parallel: bool,
+    /// Its inside is shown in a view of its own.
+    pub sub: bool,
     pub entry: String,
     pub during: String,
     pub exit: String,
+    pub bind: String,
     /// Actions on events: the event and the code.
     pub on: Vec<(String, String)>,
+    /// Head of a function, `y = f(x)`.
+    pub head: String,
+    /// Text of a MATLAB function or truth table.
+    pub code: String,
     pub pos: Option<[f64; 4]>,
+    pub id: u32,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trans {
     pub from: Option<usize>,
     pub to: usize,
-    /// The state (or chart) whose default transition this is.
+    /// The state (or chart) that holds it: of a default transition the one it leads into.
     pub parent: Option<usize>,
     pub label: String,
+    /// Start, middle and end of the curve, measured from the parent.
+    pub pts: Option<[f64; 6]>,
+    pub id: u32,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chart {
     pub data: Vec<Data>,
     pub states: Vec<State>,
     pub trans: Vec<Trans>,
+    pub parallel: bool,
+    /// Actions are written in the C-like language.
+    pub c: bool,
+    /// Enter the first states before the first step.
+    pub initialize: bool,
+    /// Runs together with the solver.
+    pub continuous: bool,
+    /// Every input event has a port of its own, as files of version 0.2.0 have it.
+    pub ports: bool,
 }
 
-fn word(s: &str) -> bool {
+pub fn word(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+/// Whether a quote after `before` begins a text rather than being a transpose.
+pub(super) fn opens_text(before: Option<char>) -> bool {
+    !before.is_some_and(|c| c.is_alphanumeric() || ")]}'_.".contains(c))
+}
+/// Position just after the bracket that closes the one at `i`.
+pub(super) fn closing(c: &[char], i: usize) -> Option<usize> {
+    let (o, mut d, mut j) = (c[i], 0, i);
+    let q = match o {
+        '(' => ')',
+        '[' => ']',
+        _ => '}',
+    };
+    while j < c.len() {
+        match c[j] {
+            '"' => j += 1 + c[j + 1..].iter().position(|x| *x == '"')?,
+            '\'' if opens_text(j.checked_sub(1).map(|k| c[k])) => j += 1 + c[j + 1..].iter().position(|x| *x == '\'')?,
+            x if x == o => d += 1,
+            x if x == q => d -= 1,
+            _ => {}
+        }
+        j += 1;
+        if d == 0 {
+            return Some(j);
+        }
+    }
+    None
 }
 /// Event, condition, condition action and transition action of a label.
 pub fn label(s: &str) -> R<(String, String, String, String)> {
@@ -74,39 +206,29 @@ pub fn label(s: &str) -> R<(String, String, String, String)> {
     while i < c.len() {
         match c[i] {
             o @ ('[' | '{') => {
-                let q = if o == '[' { ']' } else { '}' };
-                let (mut d, a, mut text) = (0, i, false);
-                loop {
-                    match c.get(i) {
-                        None => return err(format!("'{q}' is missing in the transition '{s}'.")),
-                        Some('\'') => text = !text,
-                        Some(x) if *x == o && !text => d += 1,
-                        Some(x) if *x == q && !text => d -= 1,
-                        _ => {}
-                    }
-                    i += 1;
-                    if d == 0 {
-                        break;
-                    }
+                let Some(j) = closing(&c, i) else { return err(format!("'{}' is missing in the transition '{s}'.", if o == '[' { ']' } else { '}' })) };
+                let t: String = c[i + 1..j - 1].iter().collect();
+                let (to, sep) = if o == '[' { (&mut cond, " && ") } else { (&mut ca, "\n") };
+                if !to.is_empty() && !t.trim().is_empty() {
+                    to.push_str(sep);
                 }
-                let t: String = c[a + 1..i - 1].iter().collect();
-                if o == '[' { cond = t.trim().into() } else { ca = t.trim().into() }
+                to.push_str(t.trim());
+                i = j;
             }
+            '/' if c.get(i + 1) == Some(&'*') => i += 2 + c[i + 2..].windows(2).position(|w| w == ['*', '/']).map_or(c.len(), |k| k + 2),
+            '%' | '/' if c[i] == '%' || c.get(i + 1) == Some(&'/') => i += c[i..].iter().position(|x| *x == '\n').unwrap_or(c.len()),
             '/' => {
-                ta = c[i + 1..].iter().collect::<String>().trim().trim_start_matches('{').trim_end_matches('}').trim().into();
+                let t: String = c[i + 1..].iter().collect::<String>().trim().into();
+                let q: Vec<char> = t.chars().collect();
+                // Braces around the whole action are optional.
+                ta = if t.starts_with('{') && closing(&q, 0) == Some(q.len()) { t[1..t.len() - 1].trim().into() } else { t };
                 break;
             }
+            // Part of a temporal event such as after(2, sec).
             '(' => {
-                // Part of a temporal event such as after(2, sec).
-                let mut d = 0;
-                while i < c.len() {
-                    d += (c[i] == '(') as i32 - (c[i] == ')') as i32;
-                    ev.push(c[i]);
-                    i += 1;
-                    if d == 0 {
-                        break;
-                    }
-                }
+                let j = closing(&c, i).unwrap_or(c.len());
+                ev.extend(&c[i..j]);
+                i = j;
             }
             x => {
                 ev.push(x);
@@ -116,9 +238,121 @@ pub fn label(s: &str) -> R<(String, String, String, String)> {
     }
     Ok((ev.trim().into(), cond, ca, ta))
 }
-/// Split at spaces outside brackets: `Off @ 1 2`.
-fn placed(s: &str) -> (&str, Vec<f64>) {
-    s.split_once('@').map_or((s.trim(), vec![]), |(a, b)| (a.trim(), numbers(b)))
+/// `Off @ 1 2 #3`: name, numbers after `@`, number in the file.
+fn placed(s: &str) -> (&str, Vec<f64>, u32) {
+    let (s, id) = match s.rsplit_once('#') {
+        Some((a, b)) if b.trim().parse::<u32>().is_ok() => (a, b.trim().parse().unwrap()),
+        _ => (s, 0),
+    };
+    let (a, b) = s.split_once('@').unwrap_or((s, ""));
+    (a.trim(), numbers(b).into_iter().filter(|v| v.is_finite()).collect(), id)
+}
+/// Name, inputs and outputs in the head of a function.
+pub fn head(s: &str) -> Option<(String, Vec<String>, Vec<String>)> {
+    let s = s.trim().trim_end_matches(';');
+    let (out, r) = s.split_once('=').unwrap_or(("", s));
+    let (name, ins) = r.split_once('(').map_or((r, ""), |(a, b)| (a, b.trim().trim_end_matches(')')));
+    let list = |s: &str| s.split([',', ' ']).filter(|x| !x.is_empty()).map(String::from).collect::<Vec<_>>();
+    let (i, o) = (list(ins), list(out.trim().trim_start_matches('[').trim_end_matches(']')));
+    (word(name.trim()) && i.iter().chain(&o).all(|n| word(n))).then(|| (name.trim().into(), i, o))
+}
+const ENTRY: u8 = 1;
+const DURING: u8 = 2;
+const EXIT: u8 = 4;
+const BIND: u8 = 8;
+/// `entry, on E: ` at the start of `s`: the kinds, the events, and what follows.
+fn action(s: &str) -> Option<(u8, Vec<String>, &str)> {
+    let (mut kinds, mut on, mut r) = (0, vec![], s.trim_start());
+    loop {
+        let n = r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(r.len());
+        let (w, rest) = r.split_at(n);
+        r = rest.trim_start();
+        match w {
+            "entry" | "en" => kinds |= ENTRY,
+            "during" | "du" => kinds |= DURING,
+            "exit" | "ex" => kinds |= EXIT,
+            "bind" => kinds |= BIND,
+            "on" if rest.starts_with(' ') => {
+                let (mut d, mut e) = (0, None);
+                for (i, c) in r.char_indices() {
+                    d += (c == '(') as i32 - (c == ')') as i32;
+                    if d == 0 && (c == ':' || c == ',') {
+                        e = Some(i);
+                        break;
+                    }
+                    if ";=\n".contains(c) {
+                        return None;
+                    }
+                }
+                let e = e?;
+                if !r.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    return None;
+                }
+                on.push(r[..e].trim().to_string());
+                r = &r[e..];
+            }
+            _ => return None,
+        }
+        if let Some(q) = r.strip_prefix(',') {
+            r = q.trim_start();
+        } else {
+            return r.strip_prefix(':').filter(|q| !q.starts_with('=')).map(|q| (kinds, on, q));
+        }
+    }
+}
+/// Cut a line where a new action begins after a `;` or `,`.
+fn pieces(l: &str) -> Vec<&str> {
+    let c: Vec<(usize, char)> = l.char_indices().collect();
+    let (mut o, mut from, mut i, mut d) = (vec![], 0, 0, 0);
+    if action(l).is_some() {
+        // The commas in `entry, during:` do not count.
+        i = l.find(':').map_or(0, |k| c.iter().position(|x| x.0 == k).unwrap_or(0));
+    }
+    while i < c.len() {
+        match c[i].1 {
+            '%' => break,
+            '/' if matches!(c.get(i + 1), Some((_, '/'))) => break,
+            q @ ('"' | '\'') if q == '"' || opens_text(i.checked_sub(1).map(|k| c[k].1)) => match c[i + 1..].iter().position(|x| x.1 == q) {
+                Some(n) => i += n + 1,
+                None => break,
+            },
+            '(' | '[' | '{' => d += 1,
+            ')' | ']' | '}' => d -= 1,
+            ';' | ',' if d == 0 && action(&l[c[i].0 + 1..]).is_some() => {
+                o.push(&l[from..=c[i].0]);
+                from = c[i].0 + 1;
+                // Go on behind the colon.
+                i += l[from..].chars().position(|x| x == ':').unwrap_or(0);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    o.push(&l[from..]);
+    o
+}
+/// How many `if`, `for` and the like in `code` still wait for their `end`.
+fn unclosed(code: &str) -> i32 {
+    super::chart_code::tokens(code, false).map_or(0, |v| {
+        let mut d = 0;
+        v.iter().map(|t| match t.word() {
+            Some("if" | "for" | "while" | "switch" | "try") => 1,
+            Some("end") if d == 0 => -1,
+            _ => {
+                d += t.is("(") as i32 + t.is("{") as i32 + t.is("[") as i32 - t.is(")") as i32 - t.is("}") as i32 - t.is("]") as i32;
+                0
+            }
+        }).sum()
+    })
+}
+
+/// What a line starting with `|` continues.
+#[derive(Clone, Copy, PartialEq)]
+enum Last {
+    None,
+    /// State, kinds, number of `on` actions at the end of its list.
+    Act(usize, u8, usize),
+    Trans(usize),
 }
 
 impl Chart {
@@ -151,72 +385,174 @@ impl Chart {
             None => self.states[i].name.clone(),
         }
     }
+    /// Whether `i` is `up` or lies inside it.
+    pub fn within(&self, i: usize, up: usize) -> bool {
+        i == up || self.states[i].parent.is_some_and(|p| self.within(p, up))
+    }
+    pub fn kids(&self, up: Option<usize>) -> impl Iterator<Item = usize> + '_ {
+        (0..self.states.len()).filter(move |i| self.states[*i].parent == up)
+    }
+    pub fn is_parallel(&self, up: Option<usize>) -> bool {
+        up.map_or(self.parallel, |u| self.states[u].parallel)
+    }
+    /// Whether transition `k` starts at the inside of its source.
+    pub fn inner(&self, k: usize) -> bool {
+        let t = &self.trans[k];
+        matches!((t.from, t.parent), (Some(f), Some(p)) if self.within(p, f)) && !self.states[t.from.unwrap()].kind.round()
+    }
+    /// The transitions that are tried together with `k`, in order.
+    pub fn group(&self, k: usize) -> Vec<usize> {
+        let t = &self.trans[k];
+        (0..self.trans.len()).filter(|j| {
+            let u = &self.trans[*j];
+            u.from == t.from && if t.from.is_none() { u.parent == t.parent } else { self.inner(*j) == self.inner(k) }
+        }).collect()
+    }
+    /// Give a function the data its head names.
+    pub fn complete(&mut self, i: usize) {
+        let Some((_, ins, outs)) = head(&self.states[i].head) else { return };
+        for (n, scope) in ins.iter().map(|n| (n, Scope::Input)).chain(outs.iter().map(|n| (n, Scope::Output))) {
+            match self.data.iter_mut().find(|d| d.owner == Some(i) && d.name == *n) {
+                Some(d) => d.scope = scope,
+                None => self.data.push(Data { owner: Some(i), ..Data::new(n, scope, "") }),
+            }
+        }
+        self.data.retain(|d| d.owner != Some(i) || !matches!(d.scope, Scope::Input | Scope::Output) || ins.contains(&d.name) || outs.contains(&d.name));
+    }
     pub fn parse(src: &str) -> R<Chart> {
         let mut o = Chart::default();
         let mut open: Vec<usize> = vec![];
         // Transitions may name states that come later.
-        let mut later = vec![];
-        let mut last: Option<(usize, usize)> = None;
+        let mut later: Vec<(usize, String, String, Option<usize>, Trans)> = vec![];
+        let mut watch: Vec<(usize, usize, String)> = vec![];
+        let mut ranks: Vec<(usize, usize)> = vec![];
+        let mut last = Last::None;
         for (n, raw) in src.lines().enumerate() {
             let l = raw.trim();
             let fail = |m: &str| -> MError { MError::new("Stateflow:parse", format!("Chart, line {}: {m}", n + 1)) };
-            if l.is_empty() || l.starts_with('%') || l.starts_with("//") {
+            let up = open.last().copied();
+            if let Some(t) = l.strip_prefix('|') {
+                let t = t.strip_prefix(' ').unwrap_or(t);
+                match (last, up) {
+                    (Last::Act(i, k, m), _) => o.states[i].add(k, m, t),
+                    (Last::Trans(k), _) => later[k].4.label += &format!("\n{t}"),
+                    (_, Some(i)) if matches!(o.states[i].kind, Kind::Matlab | Kind::Table) => {
+                        let c = &mut o.states[i].code;
+                        *c += t;
+                        c.push('\n');
+                    }
+                    _ => return Err(fail("there is nothing that this line continues.")),
+                }
+                continue;
+            }
+            if l.is_empty() {
+                continue;
+            }
+            if let Last::Act(i, k, m) = last {
+                // Comments between actions, and the insides of `if` and the like.
+                if l.starts_with('%') || l.starts_with("//") || unclosed(o.states[i].part(k)) > 0 {
+                    o.states[i].add(k, m, l);
+                    continue;
+                }
+            }
+            if l.starts_with('%') || l.starts_with("//") {
                 continue;
             }
             let (first, rest) = l.split_once(char::is_whitespace).map_or((l, ""), |x| (x.0, x.1.trim()));
-            let up = open.last().copied();
-            if let Some((a, b)) = l.split_once("->") {
+            if let Some((a, b)) = l.split_once("->").filter(|(a, _)| a.trim().chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')) {
                 let b = b.trim();
                 let e = b.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).unwrap_or(b.len());
-                later.push((n + 1, a.trim().to_string(), b[..e].to_string(), up, b[e..].trim().to_string()));
-                last = None;
+                let mut t = Trans::default();
+                let mut r = b[e..].trim();
+                if let Some(q) = r.strip_prefix('@') {
+                    let e = q.find(|c: char| !(c.is_ascii_digit() || " .-+".contains(c))).unwrap_or(q.len());
+                    t.pts = numbers(&q[..e]).try_into().ok();
+                    r = q[e..].trim();
+                }
+                if let Some(q) = r.strip_prefix('#') {
+                    let e = q.find(|c: char| !c.is_ascii_digit()).unwrap_or(q.len());
+                    t.id = q[..e].parse().unwrap_or(0);
+                    r = q[e..].trim();
+                }
+                if let Some(q) = r.strip_prefix('*') {
+                    let e = q.find(|c: char| !c.is_ascii_digit()).unwrap_or(q.len());
+                    ranks.push((later.len(), q[..e].parse::<usize>().unwrap_or(0)));
+                    r = q[e..].trim();
+                }
+                t.label = r.into();
+                last = Last::Trans(later.len());
+                later.push((n + 1, a.trim().to_string(), b[..e].to_string(), up, t));
                 continue;
             }
             // `entry, during: code` starts a list that further lines continue.
-            let action = l.split_once(':').filter(|(k, _)| k.split(',').all(|k| matches!(k.trim(), "entry" | "en" | "during" | "du" | "exit" | "ex")) || k.starts_with("on ")).filter(|_| up.is_some());
-            if let (Some((k, code)), Some(i)) = (action, up) {
-                let kinds = if let Some(e) = k.strip_prefix("on ") {
-                    o.states[i].on.push((e.trim().into(), String::new()));
-                    8
-                } else {
-                    k.split(',').map(|k| match k.trim() { "entry" | "en" => 1, "during" | "du" => 2, _ => 4 }).sum()
-                };
-                o.states[i].code(kinds, code.trim());
-                last = Some((i, kinds));
-                continue;
-            }
-            let plain = last.is_none();
-            match first {
-                "input" | "output" | "local" | "event" if up.is_none() && plain => {
-                    let (name, v) = if first == "event" { rest.split_once(' ').unwrap_or((rest, "")) } else { rest.split_once('=').unwrap_or((rest, "")) };
-                    if !word(name.trim()) || o.data.iter().any(|d| d.name == name.trim()) {
-                        return Err(fail(&format!("'{}' is not a new name.", name.trim())));
+            if let Some(i) = up.filter(|i| o.states[*i].kind == Kind::State) {
+                let v = pieces(l);
+                let first = action(v[0]).is_some();
+                if first || v.len() > 1 && last != Last::None {
+                    for p in v {
+                        match action(p) {
+                            Some((kinds, on, code)) => {
+                                let m = on.len();
+                                o.states[i].on.extend(on.into_iter().map(|e| (e, String::new())));
+                                last = Last::Act(i, kinds, m);
+                                if !code.trim().is_empty() {
+                                    o.states[i].add(kinds, m, code.trim());
+                                }
+                            }
+                            None => if let Last::Act(i, k, m) = last { o.states[i].add(k, m, p.trim()) },
+                        }
                     }
-                    let v = v.trim().trim_end_matches(';');
-                    let scope = match first {
-                        "input" => Scope::Input,
-                        "output" => Scope::Output,
-                        "local" => Scope::Local,
-                        _ if v == "output" => Scope::EventOut,
-                        _ if ["", "rising", "falling", "either", "call"].contains(&v) => Scope::EventIn,
-                        _ => return Err(fail("an event is rising, falling, either, call or output.")),
-                    };
-                    o.data.push(Data { name: name.trim().into(), scope, init: v.into() });
+                    continue;
                 }
-                "state" | "junction" if !rest.is_empty() => {
-                    let (name, p) = placed(rest);
-                    if !word(name) || o.states.iter().any(|s| s.parent == up && s.name == name) {
-                        return Err(fail(&format!("'{name}' is not a new name.")));
+            }
+            let plain = !matches!(last, Last::Act(..));
+            let inside = up.map(|i| o.states[i].kind);
+            match first {
+                "input" | "output" | "local" | "constant" | "parameter" | "temporary" | "event" if plain => {
+                    let mut d = declare(first, rest).map_err(|m| fail(&m))?;
+                    if matches!(d.0.scope, Scope::Input | Scope::Output) && inside.is_some_and(|k| !k.func()) || d.0.scope == Scope::EventIn && up.is_some() {
+                        return Err(fail("inputs and outputs belong to the chart or to a function."));
                     }
-                    let j = first == "junction";
+                    d.0.owner = up;
+                    if o.data.iter().any(|x| x.name == d.0.name && x.owner == up) {
+                        return Err(fail(&format!("'{}' is not a new name.", d.0.name)));
+                    }
+                    if !d.1.is_empty() {
+                        watch.push((n + 1, o.data.len(), d.1));
+                    }
+                    o.data.push(d.0);
+                }
+                "option" if up.is_none() && plain => match rest {
+                    "C" | "c" => o.c = true,
+                    "initialize" => o.initialize = true,
+                    "continuous" => o.continuous = true,
+                    "ports" => o.ports = true,
+                    _ => return Err(fail("an option is C, initialize, continuous or ports.")),
+                },
+                "parallel" if rest.is_empty() && plain && inside.is_none_or(|k| k == Kind::State) => match up {
+                    Some(i) => o.states[i].parallel = true,
+                    None => o.parallel = true,
+                },
+                "subchart" if rest.is_empty() && plain && up.is_some() => o.states[up.unwrap()].sub = true,
+                "state" | "junction" | "history" | "box" | "function" | "matlab" | "table" if !rest.is_empty() && (plain || word(placed(rest).0)) => {
+                    let kind = Kind::new(first).unwrap();
+                    let (name, p, id) = placed(rest);
+                    let h = if kind.func() { name.to_string() } else { String::new() };
+                    let name = if kind.func() { head(name).map(|h| h.0).unwrap_or_default() } else { name.to_string() };
+                    if !word(&name) || o.states.iter().any(|s| s.parent == up && s.name == name) {
+                        return Err(fail(&format!("'{}' is not a new name.", if name.is_empty() { &h } else { &name })));
+                    }
+                    if inside.is_some_and(|k| k.func() && !(k == Kind::Flow && kind == Kind::Junction)) {
+                        return Err(fail("a function holds junctions and transitions only."));
+                    }
                     let pos = match p[..] {
-                        [x, y] if j => Some([x, y, 14.0, 14.0]),
+                        [x, y] if kind.round() => Some([x, y, 14.0, 14.0]),
                         [x, y, w, h] => Some([x, y, w.max(10.0), h.max(10.0)]),
                         _ => None,
                     };
-                    o.states.push(State { name: name.into(), parent: up, junction: j, pos, ..Default::default() });
-                    last = None;
-                    if !j {
+                    o.states.push(State { name, parent: up, kind, pos, head: h, id, ..Default::default() });
+                    last = Last::None;
+                    if !kind.round() {
                         if open.len() > 50 {
                             return Err(fail("states are nested too deeply."));
                         }
@@ -224,74 +560,304 @@ impl Chart {
                     }
                 }
                 "end" if rest.is_empty() && !open.is_empty() => {
-                    open.pop();
-                    last = None;
+                    o.complete(open.pop().unwrap());
+                    last = Last::None;
                 }
                 _ => match last {
-                    Some((i, k)) => o.states[i].code(k, l),
-                    None => return Err(fail(&format!("cannot understand '{l}'."))),
+                    Last::Act(i, k, m) => o.states[i].add(k, m, l),
+                    _ => return Err(fail(&format!("cannot understand '{l}'."))),
                 },
             }
         }
         if let Some(i) = open.pop() {
-            return err_id("Stateflow:parse", format!("Chart: 'end' is missing for the state '{}'.", o.states[i].name));
+            return err_id("Stateflow:parse", format!("Chart: 'end' is missing for the {} '{}'.", o.states[i].kind.word(), o.states[i].name));
         }
-        for (n, a, b, up, text) in later {
+        for (n, a, b, up, mut t) in later {
             let find = |s: &str| o.find(s, up).ok_or_else(|| MError::new("Stateflow:parse", format!("Chart, line {n}: there is no state '{s}'.")));
-            let from = if a.is_empty() || a == "default" { None } else { Some(find(&a)?) };
-            let to = find(&b)?;
-            label(&text).map_err(|e| MError::new("Stateflow:parse", format!("Chart, line {n}: {}", e.msg)))?;
-            o.trans.push(Trans { from, to, parent: up, label: text });
+            t.from = if a.is_empty() || a == "default" { None } else { Some(find(&a)?) };
+            t.to = find(&b)?;
+            t.parent = up;
+            for i in t.from.iter().chain([&t.to]) {
+                let k = o.states[*i].kind;
+                if k.func() || k == Kind::Box || k == Kind::History && t.from == Some(*i) {
+                    return err_id("Stateflow:parse", format!("Chart, line {n}: a transition cannot {} the {} '{}'.", if t.from == Some(*i) { "leave" } else { "lead to" }, k.word(), o.states[*i].name));
+                }
+            }
+            label(&t.label).map_err(|e| MError::new("Stateflow:parse", format!("Chart, line {n}: {}", e.msg)))?;
+            o.trans.push(t);
+        }
+        // Those with numbers change places among themselves.
+        for (k, _) in &ranks {
+            let at: Vec<usize> = o.group(*k).into_iter().filter(|j| ranks.iter().any(|r| r.0 == *j)).collect();
+            if at[0] == *k {
+                let mut v = at.clone();
+                v.sort_by_key(|j| ranks.iter().find(|r| r.0 == *j).unwrap().1);
+                let v: Vec<Trans> = v.into_iter().map(|j| o.trans[j].clone()).collect();
+                at.into_iter().zip(v).for_each(|(j, t)| o.trans[j] = t);
+            }
+        }
+        for (n, d, s) in watch {
+            o.data[d].active = Some(o.find(&s, None).ok_or_else(|| MError::new("Stateflow:parse", format!("Chart, line {n}: there is no state '{s}'.")))?);
         }
         Ok(o)
     }
     pub fn to_text(&self) -> String {
         let mut o = String::new();
-        for d in &self.data {
-            let k = match d.scope {
-                Scope::Input => "input",
-                Scope::Output => "output",
-                Scope::Local => "local",
-                _ => "event",
-            };
-            let v = if d.init.is_empty() { String::new() } else if k == "event" { format!(" {}", d.init) } else { format!(" = {}", d.init) };
-            o += &format!("{k} {}{v}\n", d.name);
+        for (on, w) in [(self.c, "C"), (self.initialize, "initialize"), (self.continuous, "continuous"), (self.ports, "ports")] {
+            if on {
+                o += &format!("option {w}\n");
+            }
         }
-        self.below(None, 0, &mut o);
+        if self.parallel {
+            o += "parallel\n";
+        }
+        // Where the places of transitions in the text do not tell their order, numbers do.
+        let mut v = vec![];
+        self.written(None, &mut v);
+        let ranks: Vec<usize> = (0..self.trans.len()).map(|k| {
+            let g = self.group(k);
+            let at = |j: &usize| v.iter().position(|x| x == j);
+            if g.is_sorted_by_key(at) { 0 } else { g.iter().position(|j| *j == k).unwrap() + 1 }
+        }).collect();
+        self.below(None, 0, &ranks, &mut o);
         o
     }
-    fn below(&self, up: Option<usize>, d: usize, o: &mut String) {
+    fn written(&self, up: Option<usize>, o: &mut Vec<usize>) {
+        self.kids(up).for_each(|i| self.written(Some(i), o));
+        o.extend((0..self.trans.len()).filter(|k| self.trans[*k].parent == up));
+    }
+    /// Let two states of the same parent change places in the order.
+    pub fn swap(&mut self, a: usize, b: usize) {
+        self.states.swap(a, b);
+        let new = |i: &mut usize| *i = if *i == a { b } else if *i == b { a } else { *i };
+        self.states.iter_mut().filter_map(|s| s.parent.as_mut()).for_each(new);
+        self.data.iter_mut().flat_map(|d| [&mut d.owner, &mut d.active]).flatten().for_each(new);
+        for t in &mut self.trans {
+            new(&mut t.to);
+            t.from.iter_mut().chain(&mut t.parent).for_each(new);
+        }
+    }
+    /// Take a state away with everything inside it.
+    pub fn remove(&mut self, i: usize) {
+        let gone: Vec<bool> = (0..self.states.len()).map(|j| self.within(j, i)).collect();
+        let new: Vec<usize> = gone.iter().scan(0, |n, g| { let k = *n; *n += !*g as usize; Some(k) }).collect();
+        let lost = |x: Option<usize>| x.is_some_and(|x| gone[x]);
+        self.trans.retain(|t| !gone[t.to] && !lost(t.from) && !lost(t.parent));
+        self.data.retain(|d| !lost(d.owner));
+        for d in self.data.iter_mut().filter(|d| lost(d.active)) {
+            d.active = None;
+        }
+        let mut j = 0;
+        self.states.retain(|_| { j += 1; !gone[j - 1] });
+        self.states.iter_mut().filter_map(|s| s.parent.as_mut()).for_each(|x| *x = new[*x]);
+        self.data.iter_mut().flat_map(|d| [&mut d.owner, &mut d.active]).flatten().for_each(|x| *x = new[*x]);
+        for t in &mut self.trans {
+            t.to = new[t.to];
+            t.from.iter_mut().chain(&mut t.parent).for_each(|x| *x = new[*x]);
+        }
+    }
+    /// The declarations of a state or of the chart, one on each line. What the head of a function names is left out.
+    pub fn declarations(&self, up: Option<usize>) -> String {
+        self.data.iter().filter(|d| d.owner == up && !self.named(d)).map(|d| self.declared(d) + "\n").collect()
+    }
+    fn named(&self, d: &Data) -> bool {
+        d.owner.is_some() && matches!(d.scope, Scope::Input | Scope::Output)
+    }
+    /// Replace those declarations.
+    pub fn declare(&mut self, up: Option<usize>, text: &str) -> R<()> {
+        let mut new: Vec<Data> = self.data.iter().filter(|d| d.owner == up && self.named(d)).cloned().collect();
+        for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let bad = |m: &str| MError::new("Stateflow:parse", format!("'{l}': {m}"));
+            let (k, rest) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+            if !["input", "output", "local", "constant", "parameter", "temporary", "event"].contains(&k) {
+                return Err(bad("a line starts with input, output, local, constant, parameter, temporary or event."));
+            }
+            let (mut d, a) = declare(k, rest.trim()).map_err(|m| bad(&m))?;
+            if up.is_some() && matches!(d.scope, Scope::Input | Scope::Output | Scope::EventIn) {
+                return Err(bad("inputs and outputs belong to the chart or to the head of a function."));
+            }
+            if new.iter().any(|x| x.name == d.name) {
+                return Err(bad("the name is used twice."));
+            }
+            if !a.is_empty() {
+                d.active = Some(self.find(&a, None).ok_or_else(|| bad("there is no such state."))?);
+            }
+            d.owner = up;
+            new.push(d);
+        }
+        self.data.retain(|d| d.owner != up);
+        self.data.extend(new);
+        Ok(())
+    }
+    /// Put inputs, outputs and output events in the order of `names`.
+    pub fn sort_ports(&mut self, names: &[&str]) {
+        for scope in [Scope::Input, Scope::Output, Scope::EventOut] {
+            let at: Vec<usize> = (0..self.data.len()).filter(|i| self.data[*i].owner.is_none() && self.data[*i].scope == scope).collect();
+            let mut v: Vec<Data> = at.iter().map(|i| self.data[*i].clone()).collect();
+            v.sort_by_key(|d| names.iter().position(|n| *n == d.name).unwrap_or(names.len()));
+            at.into_iter().zip(v).for_each(|(i, d)| self.data[i] = d);
+        }
+    }
+    /// The subchart whose sheet shows what lies in `up`.
+    pub fn sheet(&self, up: Option<usize>) -> Option<usize> {
+        let i = up?;
+        if self.states[i].sub { up } else { self.sheet(self.states[i].parent) }
+    }
+    fn below(&self, up: Option<usize>, d: usize, ranks: &[usize], o: &mut String) {
         let pad = "  ".repeat(d);
-        for (i, s) in self.states.iter().enumerate().filter(|s| s.1.parent == up) {
+        let number = |id: u32| if id > 0 { format!(" #{id}") } else { String::new() };
+        for x in self.data.iter().filter(|x| x.owner == up) {
+            *o += &format!("{pad}{}\n", self.declared(x));
+        }
+        for i in self.kids(up) {
+            let s = &self.states[i];
             let p = match s.pos {
-                Some([x, y, _, _]) if s.junction => format!(" @ {} {}", x.round(), y.round()),
-                Some(p) => format!(" @ {} {} {} {}", p[0].round(), p[1].round(), p[2].round(), p[3].round()),
+                Some([x, y, _, _]) if s.kind.round() => format!(" @ {} {}", short(x), short(y)),
+                Some(p) => format!(" @ {} {} {} {}", short(p[0]), short(p[1]), short(p[2]), short(p[3])),
                 None => String::new(),
             };
-            *o += &format!("{pad}{} {}{p}\n", if s.junction { "junction" } else { "state" }, s.name);
-            if s.junction {
+            *o += &format!("{pad}{} {}{p}{}\n", s.kind.word(), if s.kind.func() { &s.head } else { &s.name }, number(s.id));
+            if s.kind.round() {
                 continue;
             }
-            for (k, c) in [("entry", &s.entry), ("during", &s.during), ("exit", &s.exit)].into_iter().map(|(k, c)| (k.to_string(), c)).chain(s.on.iter().map(|(e, c)| (format!("on {e}"), c))) {
-                if !c.is_empty() {
-                    *o += &format!("{pad}  {k}: {}\n", c.trim().replace('\n', &format!("\n{pad}    ")));
+            for (on, w) in [(s.parallel, "parallel"), (s.sub, "subchart")] {
+                if on {
+                    *o += &format!("{pad}  {w}\n");
                 }
             }
-            self.below(Some(i), d + 1, o);
+            for l in s.code.lines() {
+                *o += format!("{pad}  | {l}").trim_end();
+                o.push('\n');
+            }
+            // Data come first: later lines would continue an action.
+            for x in self.data.iter().filter(|x| x.owner == Some(i)) {
+                *o += &format!("{pad}  {}\n", self.declared(x));
+            }
+            for (k, c) in s.actions() {
+                let mut open = String::new();
+                for (j, l) in c.trim().lines().enumerate() {
+                    if j == 0 {
+                        *o += format!("{pad}  {k}: {}", l.trim()).trim_end();
+                    } else {
+                        *o += &format!("{pad}    {}{}", if unclosed(&open) > 0 && l.trim() != "" && !l.trim().starts_with('|') || !clash(l.trim()) { "" } else { "| " }, l.trim());
+                    }
+                    open += l;
+                    open.push('\n');
+                    o.push('\n');
+                }
+            }
+            let mut t = String::new();
+            self.below(Some(i), d + 1, ranks, &mut t);
+            // The data are there already.
+            let n = self.data.iter().filter(|x| x.owner == Some(i)).count();
+            t.lines().skip(n).for_each(|l| {
+                *o += l;
+                o.push('\n');
+            });
             *o += &format!("{pad}end\n");
         }
-        for t in self.trans.iter().filter(|t| t.parent == up) {
+        for (k, t) in self.trans.iter().enumerate().filter(|t| t.1.parent == up) {
             let from = t.from.map_or(String::new(), |f| format!("{} ", self.path(f)));
-            *o += format!("{pad}{from}-> {} {}", self.path(t.to), t.label.replace('\n', " ")).trim_end();
+            let p = t.pts.map_or(String::new(), |p| format!(" @ {}", p.map(short).join(" ")));
+            let n = if ranks[k] > 0 { format!(" *{}", ranks[k]) } else { String::new() };
+            *o += format!("{pad}{from}-> {}{p}{}{n} {}", self.path(t.to), number(t.id), t.label.trim().replace('\n', &format!("\n{pad}  | "))).trim_end();
             o.push('\n');
         }
+    }
+    fn declared(&self, d: &Data) -> String {
+        let mut o = format!("{} {}", d.scope.word(), d.name);
+        if d.scope.event() {
+            o += &if d.init.is_empty() { String::new() } else { format!(" {}", d.init) };
+        }
+        if !d.size.is_empty() {
+            o += &format!(" ({})", d.size);
+        }
+        if !d.ty.is_empty() {
+            o += &if word(&d.ty) { format!(" {}", d.ty) } else { format!(" '{}'", d.ty) };
+        }
+        if d.first != 0 {
+            o += &format!(" first {}", d.first);
+        }
+        if d.continuous {
+            o += " continuous";
+        }
+        if let Some(a) = d.active {
+            o += &format!(" active {}", self.path(a));
+        }
+        if d.id > 0 {
+            o += &format!(" #{}", d.id);
+        }
+        if !d.scope.event() && !d.init.is_empty() {
+            o += &format!(" = {}", d.init.replace('\n', " "));
+        }
+        o
+    }
+    /// Where the places of things inside `up` are measured from. A subchart has a sheet of its own.
+    pub fn base(&self, up: Option<usize>) -> [f64; 2] {
+        match up {
+            Some(i) if !self.states[i].sub => {
+                let (o, p) = (self.base(self.states[i].parent), self.states[i].pos.unwrap_or_default());
+                [o[0] + p[0], o[1] + p[1]]
+            }
+            _ => [0.0; 2],
+        }
+    }
+    /// Left, top, width and height on its sheet.
+    pub fn rect(&self, i: usize) -> [f64; 4] {
+        let s = &self.states[i];
+        let (o, p) = (self.base(s.parent), s.pos.unwrap_or([0.0, 0.0, 14.0, 14.0]));
+        [o[0] + p[0], o[1] + p[1], if s.kind.round() { 14.0 } else { p[2] }, if s.kind.round() { 14.0 } else { p[3] }]
+    }
+    /// Start, middle and end of a transition.
+    pub fn curve(&self, k: usize) -> [[f64; 2]; 3] {
+        let t = &self.trans[k];
+        if let Some(p) = t.pts {
+            let o = self.base(t.parent);
+            return [[o[0] + p[0], o[1] + p[1]], [o[0] + p[2], o[1] + p[3]], [o[0] + p[4], o[1] + p[5]]];
+        }
+        // What a subchart hides is drawn at its border.
+        let sheet = self.sheet(t.parent);
+        let seen = |i: usize| std::iter::successors(Some(i), |i| self.states[*i].parent).find(|i| self.sheet(self.states[*i].parent) == sheet);
+        let b = self.rect(seen(t.to).unwrap_or(t.to));
+        let straight = |p: [f64; 2], q: [f64; 2]| [p, [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0], q];
+        let Some(f) = t.from else {
+            let q = [b[0] + b[2].min(60.0) * 0.4, b[1]];
+            return [[q[0] - 16.0, q[1] - 20.0], [q[0] - 3.0, q[1] - 14.0], q];
+        };
+        let Some(g) = seen(f) else {
+            // From the subchart itself, around the sheet.
+            let y = b[1] + b[3] / 2.0;
+            return straight([b[0] - 40.0, y], [b[0], y]);
+        };
+        let a = self.rect(g);
+        if f == t.to {
+            let q = [a[0] + a[2], a[1]];
+            return if self.inner(k) { [[q[0], q[1] + 14.0], [q[0] - 30.0, q[1] + 24.0], [q[0] - 18.0, q[1]]] } else { [[q[0] - 18.0, q[1]], [q[0] + 12.0, q[1] - 16.0], [q[0], q[1] + 14.0]] };
+        }
+        if self.within(t.to, f) {
+            let y = b[1] + b[3] / 2.0;
+            return if self.inner(k) { straight([a[0], y], [b[0], y]) } else { [[a[0], y - 14.0], [a[0] - 26.0, y - 4.0], [b[0], y]] };
+        }
+        if self.within(f, t.to) {
+            let y = a[1] + a[3] / 2.0;
+            return if t.parent == Some(t.to) { straight([a[0] + a[2], y], [b[0] + b[2], y]) } else { [[a[0] + a[2], y], [b[0] + b[2] + 26.0, y - 4.0], [b[0] + b[2], y - 14.0]] };
+        }
+        // Several transitions between two states run side by side.
+        let same: Vec<usize> = (0..self.trans.len()).filter(|j| self.trans[*j].from.is_some_and(|g| (g, self.trans[*j].to) == (f, t.to) || (self.trans[*j].to, g) == (f, t.to))).collect();
+        let mid = |r: [f64; 4]| [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0];
+        let (p, q) = (mid(a), mid(b));
+        let n = (q[0] - p[0]).hypot(q[1] - p[1]).max(1e-9);
+        let lane = (same.iter().position(|j| *j == k).unwrap_or(0) as f64 - (same.len() as f64 - 1.0) / 2.0) * if f < t.to { 22.0 } else { -22.0 };
+        let side = [-(q[1] - p[1]) / n * lane, (q[0] - p[0]) / n * lane];
+        let (p, q) = ([p[0] + side[0], p[1] + side[1]], [q[0] + side[0], q[1] + side[1]]);
+        straight(border(a, p, q), border(b, q, p))
     }
     /// Give a place to states that have none.
     pub fn layout(&mut self) {
         self.place(None);
     }
     fn place(&mut self, up: Option<usize>) -> (f64, f64) {
-        let kids: Vec<usize> = (0..self.states.len()).filter(|i| self.states[*i].parent == up).collect();
+        let kids: Vec<usize> = self.kids(up).collect();
         let n = (kids.iter().filter(|i| self.states[**i].pos.is_none()).count() as f64).sqrt().ceil().max(1.0) as usize;
         // Below what already has a place, and below the text of the parent.
         let head = up.map_or(30.0, |u| 34.0 + 14.0 * self.lines(u).len() as f64);
@@ -299,7 +865,7 @@ impl Chart {
         let mut y = if placed(self) > 0.0 { placed(self) + 60.0 } else { head };
         let (mut x, mut tall, mut k) = (40.0, 0.0f64, 0);
         for i in &kids {
-            let inner = if self.states[*i].junction { (14.0, 14.0) } else { self.place(Some(*i)) };
+            let inner = if self.states[*i].kind.round() { (14.0, 14.0) } else { self.place(Some(*i)) };
             if self.states[*i].pos.is_some() {
                 continue;
             }
@@ -313,687 +879,193 @@ impl Chart {
         }
         let edge = |f: fn(&[f64; 4]) -> f64| kids.iter().filter_map(|i| self.states[*i].pos).map(|p| f(&p)).fold(0.0, f64::max);
         let text = up.map_or(0.0, |u| self.lines(u).iter().map(|l| l.chars().count()).max().unwrap_or(0) as f64 * 6.5);
-        let own = up.map_or(0.0, |u| self.states[u].name.chars().count() as f64 * 8.0);
+        let own = up.map_or(0.0, |u| self.states[u].name.len().max(self.states[u].head.len() + 4) as f64 * 8.0);
         let w = (text.max(own) + 24.0).max(100.0).max(if kids.is_empty() { 0.0 } else { edge(|p| p[0] + p[2]) + 30.0 });
         (w, (head + 12.0).max(56.0).max(if kids.is_empty() { 0.0 } else { edge(|p| p[1] + p[3]) + 24.0 }))
     }
     /// The actions of a state as shown in its box.
     pub fn lines(&self, i: usize) -> Vec<String> {
         let s = &self.states[i];
-        let mut o = vec![];
-        for (k, c) in [("entry", &s.entry), ("during", &s.during), ("exit", &s.exit)].into_iter().map(|(k, c)| (k.to_string(), c)).chain(s.on.iter().map(|(e, c)| (format!("on {e}"), c))) {
-            for (j, l) in c.lines().enumerate() {
-                o.push(if j == 0 { format!("{k}: {l}") } else { format!("   {l}") });
-            }
+        if s.kind.func() {
+            return s.code.lines().map(String::from).collect();
         }
-        o
+        s.actions().into_iter().flat_map(|(k, c)| c.lines().enumerate().map(|(j, l)| if j == 0 { format!("{k}: {l}") } else { format!("   {l}") }).collect::<Vec<_>>()).collect()
     }
-    fn list(&self, s: &[Scope]) -> Vec<String> {
-        self.data.iter().filter(|d| s.contains(&d.scope)).map(|d| d.name.clone()).collect()
+    fn list(&self, s: Scope) -> Vec<String> {
+        self.data.iter().filter(|d| d.scope == s && d.owner.is_none()).map(|d| d.name.clone()).collect()
     }
 }
+/// Where the way from a point in a box to another point crosses its border.
+fn border(r: [f64; 4], from: [f64; 2], to: [f64; 2]) -> [f64; 2] {
+    let d = [to[0] - from[0], to[1] - from[1]];
+    let t = |k: usize| if d[k] > 0.0 { (r[k] + r[k + 2] - from[k]) / d[k] } else if d[k] < 0.0 { (r[k] - from[k]) / d[k] } else { f64::INFINITY };
+    let k = t(0).min(t(1));
+    if k.is_finite() { [from[0] + d[0] * k.clamp(0.0, 1.0), from[1] + d[1] * k.clamp(0.0, 1.0)] } else { from }
+}
+/// A coordinate without needless digits.
+fn short(v: f64) -> String {
+    let v = (v * 100.0).round() / 100.0;
+    if v == 0.0 { "0".into() } else { v.to_string() }
+}
+/// Whether a line of code would be read as something else.
+fn clash(l: &str) -> bool {
+    let first = l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+    l.is_empty() || l.starts_with('|') || l.contains("->") || first == "end" || Kind::new(first).is_some() || action(l).is_some() || pieces(l).len() > 1
+}
+/// A declaration after its first word. Also returns the state whose activity it tells.
+fn declare(kind: &str, s: &str) -> Result<(Data, String), String> {
+    if kind == "event" {
+        let (s, _, id) = placed(s);
+        let (name, v) = s.split_once(' ').unwrap_or((s, ""));
+        let v = v.trim().trim_end_matches(';').trim();
+        let scope = match v {
+            "" | "rising" | "falling" | "either" | "call" => Scope::EventIn,
+            "output" | "output either" => Scope::EventOut,
+            "local" => Scope::EventLocal,
+            _ => return Err("an event is rising, falling, either, call, local or output.".into()),
+        };
+        if !word(name) {
+            return Err(format!("'{name}' is not a new name."));
+        }
+        return Ok((Data { id, ..Data::new(name, scope, v) }, String::new()));
+    }
+    let scope = [Scope::Input, Scope::Output, Scope::Local, Scope::Constant, Scope::Parameter, Scope::Temp].into_iter().find(|s| s.word() == kind).unwrap();
+    // The value begins at the first `=` outside brackets and quotes.
+    let (mut depth, mut quote, mut eq) = (0, false, None);
+    for (i, c) in s.char_indices() {
+        match c {
+            '\'' => quote = !quote,
+            '(' | '[' if !quote => depth += 1,
+            ')' | ']' if !quote => depth -= 1,
+            '=' if depth == 0 && !quote => {
+                eq = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (l, init) = eq.map_or((s, ""), |i| (&s[..i], &s[i + 1..]));
+    let l = l.trim().trim_end_matches(';');
+    let n = l.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(l.len());
+    let mut d = Data::new(&l[..n], scope, init.trim().trim_end_matches(';').trim());
+    if !word(&d.name) {
+        return Err(format!("'{}' is not a new name.", l.trim()));
+    }
+    let (mut r, mut active) = (l[n..].trim(), String::new());
+    while !r.is_empty() {
+        let c: Vec<char> = r.chars().collect();
+        let (t, rest): (String, String) = match c[0] {
+            '(' => {
+                let e = closing(&c, 0).ok_or("')' is missing.")?;
+                (c[..e].iter().collect(), c[e..].iter().collect())
+            }
+            '\'' => {
+                let e = c[1..].iter().position(|x| *x == '\'').ok_or("a quote is missing.")? + 2;
+                (c[..e].iter().collect(), c[e..].iter().collect())
+            }
+            _ => {
+                let e = c.iter().position(|x| x.is_whitespace() || *x == '(').unwrap_or(c.len());
+                (c[..e].iter().collect(), c[e..].iter().collect())
+            }
+        };
+        let mut skip = 0;
+        let next = rest.trim().split_whitespace().next().unwrap_or("").to_string();
+        match t.as_str() {
+            "continuous" => d.continuous = true,
+            "first" => {
+                d.first = next.parse().map_err(|_| "'first' needs a whole number.")?;
+                skip = next.len();
+            }
+            "active" => {
+                skip = next.len();
+                active = next;
+            }
+            t if t.starts_with('(') => d.size = t[1..t.len() - 1].trim().into(),
+            t if t.starts_with('\'') => d.ty = t.trim_matches('\'').into(),
+            t if t.starts_with('#') && t[1..].parse::<u32>().is_ok() => d.id = t[1..].parse().unwrap(),
+            t if word(t) && d.ty.is_empty() => d.ty = t.into(),
+            t => return Err(format!("cannot understand '{t}'.")),
+        }
+        let left = rest.trim()[skip..].trim().to_string();
+        r = &l[l.len() - left.len()..];
+    }
+    Ok((d, active))
+}
 impl State {
-    fn code(&mut self, kinds: usize, c: &str) {
-        let add = |t: &mut String| {
+    /// The actions with their names, empty ones left out.
+    pub fn actions(&self) -> Vec<(String, &str)> {
+        let v = [("bind", &self.bind), ("entry", &self.entry), ("during", &self.during), ("exit", &self.exit)];
+        v.into_iter().map(|(k, c)| (k.to_string(), c.as_str())).chain(self.on.iter().map(|(e, c)| (format!("on {e}"), c.as_str()))).filter(|x| !x.1.is_empty()).collect()
+    }
+    fn part(&self, kinds: u8) -> &str {
+        match kinds {
+            k if k & ENTRY > 0 => &self.entry,
+            k if k & DURING > 0 => &self.during,
+            k if k & EXIT > 0 => &self.exit,
+            k if k & BIND > 0 => &self.bind,
+            _ => self.on.last().map_or("", |x| &x.1),
+        }
+    }
+    fn add(&mut self, kinds: u8, on: usize, c: &str) {
+        let n = self.on.len() - on;
+        let own = [(ENTRY, &mut self.entry), (DURING, &mut self.during), (EXIT, &mut self.exit), (BIND, &mut self.bind)];
+        for t in own.into_iter().filter(|x| kinds & x.0 > 0).map(|x| x.1).chain(self.on[n..].iter_mut().map(|x| &mut x.1)) {
             if !t.is_empty() {
                 t.push('\n');
             }
             t.push_str(c);
-        };
-        if kinds & 1 > 0 {
-            add(&mut self.entry);
         }
-        if kinds & 2 > 0 {
-            add(&mut self.during);
-        }
-        if kinds & 4 > 0 {
-            add(&mut self.exit);
-        }
-        if let (true, Some(l)) = (kinds & 8 > 0, self.on.last_mut()) {
-            add(&mut l.1);
+    }
+    /// Take the actions from the lines below the name in a label.
+    pub fn read_actions(&mut self, body: &str) {
+        // Actions before any key word are entry actions.
+        let (mut kinds, mut on) = (ENTRY, 0);
+        for l in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if unclosed(if kinds + on as u8 > 0 { self.part(kinds) } else { "" }) > 0 {
+                self.add(kinds, on, l);
+                continue;
+            }
+            for p in pieces(l) {
+                let code = match action(p) {
+                    Some((k, e, code)) => {
+                        (kinds, on) = (k, e.len());
+                        self.on.extend(e.into_iter().map(|e| (e, String::new())));
+                        code
+                    }
+                    None => p,
+                };
+                if !code.trim().is_empty() {
+                    self.add(kinds, on, code.trim());
+                }
+            }
         }
     }
 }
+fn read(src: &str) -> Chart {
+    Chart::parse(src).unwrap_or_else(|_| {
+        // While it is being written, the declarations alone tell the ports.
+        let d: String = src.lines().filter(|l| ["input ", "output ", "event ", "option "].iter().any(|k| l.starts_with(k))).map(|l| format!("{l}\n")).collect();
+        Chart::parse(&d).unwrap_or_default()
+    })
+}
 /// Names of the input and output ports: data first, then events.
 pub fn names(src: &str) -> (Vec<String>, Vec<String>) {
-    let c = Chart::parse(src).unwrap_or_else(|_| {
-        // While it is being written, the declarations alone tell the ports.
-        let d: String = src.lines().filter(|l| ["input ", "output ", "event "].iter().any(|k| l.trim().starts_with(k))).map(|l| format!("{l}\n")).collect();
-        Chart::parse(&d).unwrap_or_default()
-    });
-    let both = |a, b| {
-        let mut v = c.list(&[a]);
-        v.extend(c.list(&[b]));
-        v
-    };
-    (both(Scope::Input, Scope::EventIn), both(Scope::Output, Scope::EventOut))
+    let c = read(src);
+    let (mut i, mut o) = (c.list(Scope::Input), c.list(Scope::Output));
+    if c.ports {
+        i.extend(c.list(Scope::EventIn));
+    }
+    o.extend(c.list(Scope::EventOut));
+    (i, o)
 }
 pub fn ports(src: &str) -> (usize, usize) {
     let (i, o) = names(src);
     (i.len(), o.len())
 }
-
-/// Text of a chart read from a Simulink file.
-pub fn import(c: &Elem) -> String {
-    let mut o = Chart::default();
-    let mut ids: Vec<(String, usize)> = vec![];
-    fn below(e: &Elem, up: Option<usize>, o: &mut Chart, ids: &mut Vec<(String, usize)>, t: &mut Vec<(Elem, Option<usize>)>) {
-        let kids = e.kids.iter().filter(|k| k.name == "Children").flat_map(|k| &k.kids).chain(e.kids.iter().filter(|k| k.name != "Children"));
-        for k in kids {
-            let id = k.get("SSID").or(k.get("id")).unwrap_or("").to_string();
-            match k.name.as_str() {
-                "state" => {
-                    let l = k.get("labelString").unwrap_or("");
-                    let (n, body) = l.split_once(['\n', '/']).unwrap_or((l, ""));
-                    let n = n.trim();
-                    let mut s = State { name: if word(n) { n.into() } else { format!("s{id}") }, parent: up, ..Default::default() };
-                    if let [x, y, w, h] = numbers(k.get("position").unwrap_or(""))[..] {
-                        // Places in the file are absolute; ours count from the parent.
-                        s.pos = Some([x, y, w, h]);
-                    }
-                    let mut last = 0;
-                    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                        let kind = line.split_once(':').and_then(|(k, c)| {
-                            if let Some(e) = k.strip_prefix("on ") {
-                                s.on.push((e.trim().into(), String::new()));
-                                return Some((8, c));
-                            }
-                            let v: Option<Vec<usize>> = k.split(',').map(|k| match k.trim() { "entry" | "en" => Some(1), "during" | "du" => Some(2), "exit" | "ex" => Some(4), _ => None }).collect();
-                            Some((v?.iter().sum(), c))
-                        });
-                        let (k, c) = kind.unwrap_or((if last == 0 { 1 } else { last }, line));
-                        last = k;
-                        if !c.trim().is_empty() {
-                            s.code(k, c.trim());
-                        }
-                    }
-                    let i = o.states.len();
-                    o.states.push(s);
-                    ids.push((id, i));
-                    below(k, Some(i), o, ids, t);
-                }
-                "junction" => {
-                    let p = numbers(k.get("position").unwrap_or(""));
-                    let pos = if p.len() >= 2 { Some([p[0] - 7.0, p[1] - 7.0, 14.0, 14.0]) } else { None };
-                    ids.push((id.clone(), o.states.len()));
-                    o.states.push(State { name: format!("j{id}"), parent: up, junction: true, pos, ..Default::default() });
-                }
-                "transition" => t.push((k.clone(), up)),
-                "data" => {
-                    let scope = match k.get("scope") {
-                        Some("INPUT_DATA") => Scope::Input,
-                        Some("OUTPUT_DATA") => Scope::Output,
-                        // Parameters come from the workspace by themselves.
-                        Some("PARAMETER_DATA") => continue,
-                        _ => Scope::Local,
-                    };
-                    let mut init = "";
-                    k.walk(&mut |e| if init.is_empty() { init = e.get("initialValue").unwrap_or("") });
-                    o.data.push(Data { name: k.get("name").unwrap_or("x").into(), scope, init: init.into() });
-                }
-                "event" => {
-                    let scope = if k.get("scope") == Some("OUTPUT_EVENT") { Scope::EventOut } else { Scope::EventIn };
-                    let init = match k.get("trigger") {
-                        _ if scope == Scope::EventOut => "output",
-                        Some("FALLING_EDGE_EVENT") => "falling",
-                        Some("EITHER_EDGE_EVENT") => "either",
-                        Some("FUNCTION_CALL_EVENT") => "call",
-                        _ => "rising",
-                    };
-                    o.data.push(Data { name: k.get("name").unwrap_or("e").into(), scope, init: init.into() });
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut t = vec![];
-    below(c, None, &mut o, &mut ids, &mut t);
-    t.sort_by_key(|(e, _)| e.get("executionOrder").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0));
-    for (e, up) in t {
-        let end = |k: &str| e.first(k).and_then(|s| s.get("SSID")).and_then(|i| ids.iter().find(|x| x.0 == i)).map(|x| x.1);
-        if let Some(to) = end("dst") {
-            let l = e.get("labelString").unwrap_or("").trim().trim_start_matches('?').replace('\n', " ");
-            o.trans.push(Trans { from: end("src"), to, parent: up, label: l });
-        }
-    }
-    let old: Vec<Option<[f64; 4]>> = o.states.iter().map(|s| s.pos).collect();
-    for s in &mut o.states {
-        if let (Some(p), Some(Some(q))) = (&mut s.pos, s.parent.map(|u| old[u])) {
-            p[0] -= q[0];
-            p[1] -= q[1];
-        }
-    }
-    o.to_text()
-}
-
-// ---- running ----
-
-#[path = "codegen/chart.rs"]
-pub(super) mod code;
-
-/// Compiled code: the function, its arguments, and the data it may change.
-struct Code {
-    f: Value,
-    args: Vec<Arg>,
-    outs: Vec<usize>,
-    /// An expression, not an action.
-    value: bool,
-}
-#[derive(Clone, PartialEq)]
-enum Arg {
-    Data(usize),
-    /// Seconds and wake-ups since a state was entered.
-    Seconds(Option<usize>),
-    Ticks(Option<usize>),
-    /// Occurrences of an event since then.
-    Count(Option<usize>, usize),
-    Active(usize),
-    Event(usize),
-    Time,
-    Param(usize),
-}
-struct Way {
-    from: Option<usize>,
-    to: usize,
-    parent: Option<usize>,
-    test: Option<Code>,
-    act: Option<Code>,
-    then: Option<Code>,
-    /// Delays in seconds after which it may be ready.
-    delay: Vec<Code>,
-}
-struct Acts {
-    entry: Option<Code>,
-    during: Option<Code>,
-    exit: Option<Code>,
-    on: Vec<(Code, Code)>,
-}
-#[derive(Clone, Default)]
-struct Now {
-    data: Vec<Value>,
-    /// The active state and those around it, outermost first.
-    active: Vec<usize>,
-    since: Vec<f64>,
-    ticks: Vec<f64>,
-    counts: Vec<Vec<f64>>,
-    begun: bool,
-    /// Last values of event inputs.
-    last: Vec<f64>,
-}
-pub struct Machine {
-    c: Chart,
-    ways: Vec<Way>,
-    acts: Vec<Acts>,
-    params: Vec<Value>,
-    inputs: Vec<usize>,
-    events: Vec<usize>,
-    outs: Vec<usize>,
-    first: Vec<Value>,
-    s: Now,
-    /// The state after the present step, until it is committed.
-    new: Option<Now>,
-    wake: Vec<f64>,
-    show: String,
-}
-struct Compiler<'a> {
-    it: &'a mut Interp,
-    c: &'a Chart,
-    vars: &'a Vars,
-    params: Vec<Value>,
-    names: Vec<String>,
-}
-impl Compiler<'_> {
-    /// Rewrite C-like shorthands and temporal operators into plain code.
-    fn code(&mut self, src: &str, value: bool, st: Option<usize>) -> R<Option<Code>> {
-        if src.trim().is_empty() {
-            return Ok(None);
-        }
-        let bad = |m: String| MError::new("Stateflow:code", format!("In '{src}': {m}"));
-        let mut args: Vec<(String, Arg)> = vec![];
-        let mut arg = |n: String, a: Arg| -> String {
-            if !args.iter().any(|x| x.0 == n) {
-                args.push((n.clone(), a));
-            }
-            n
-        };
-        let events: Vec<usize> = (0..self.c.data.len()).filter(|i| self.c.data[*i].scope == Scope::EventIn).collect();
-        let out_event = |n: &str| self.c.data.iter().position(|d| d.name == n && d.scope == Scope::EventOut);
-        let chars: Vec<char> = src.chars().collect();
-        let (mut o, mut i, mut quote) = (String::new(), 0, false);
-        let tag = st.map_or("c".to_string(), |s| s.to_string());
-        while i < chars.len() {
-            let c = chars[i];
-            if c == '\'' && (quote || !o.ends_with(|c: char| c.is_alphanumeric() || ")]'_".contains(c))) {
-                quote = !quote;
-            }
-            if quote || !(c.is_ascii_alphabetic() || c == '_') || o.ends_with(|c: char| c.is_alphanumeric() || c == '.' || c == '_') {
-                // `x++` and `x += v`
-                o.push(c);
-                i += 1;
-                continue;
-            }
-            let a = i;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            let w: String = chars[a..i].iter().collect();
-            let rest: String = chars[i..].iter().collect();
-            let next = rest.trim_start();
-            if let Some(r) = next.strip_prefix("++").or(next.strip_prefix("--")).filter(|r| !value && r.trim_start().starts_with([';', '\n', ',']) || r.trim().is_empty()) {
-                o += &format!("{w} = {w} {} 1", &next[..1]);
-                i = chars.len() - r.chars().count();
-                continue;
-            }
-            if let Some(r) = ["+=", "-=", "*=", "/="].iter().find_map(|k| next.strip_prefix(k)) {
-                let e = r.find([';', '\n']).unwrap_or(r.len());
-                o += &format!("{w} = {w} {} ({})", &next[..1], r[..e].trim());
-                i = chars.len() - r[e..].chars().count();
-                continue;
-            }
-            let call = next.starts_with('(');
-            if call && ["after", "before", "at", "every", "temporalCount", "elapsed", "in", "send"].contains(&w.as_str()) {
-                let mut d = 0;
-                let len = next.char_indices().find(|(_, c)| {
-                    d += (*c == '(') as i32 - (*c == ')') as i32;
-                    d == 0
-                });
-                let Some((len, _)) = len else { return Err(bad("')' is missing.".into())) };
-                let inner = &next[1..len];
-                i = chars.len() - next[len + 1..].chars().count();
-                let v = split_top(inner);
-                if w == "in" {
-                    let s = self.c.find(inner, st).ok_or_else(|| bad(format!("there is no state '{inner}'.")))?;
-                    o += &arg(format!("rl_in{s}"), Arg::Active(s));
-                    continue;
-                }
-                if w == "send" {
-                    let e = out_event(v[0].as_str()).ok_or_else(|| bad(format!("'{}' is not an output event; only those can be sent.", v[0])))?;
-                    let n = arg(self.c.data[e].name.clone(), Arg::Data(e));
-                    o += &format!("{n} = {n} + 1");
-                    continue;
-                }
-                let unit = v.last().map_or("", |s| s.as_str());
-                let (x, scale) = match unit {
-                    "sec" => (arg(format!("rl_s{tag}"), Arg::Seconds(st)), 1.0),
-                    "msec" => (arg(format!("rl_s{tag}"), Arg::Seconds(st)), 1e3),
-                    "usec" => (arg(format!("rl_s{tag}"), Arg::Seconds(st)), 1e6),
-                    "tick" => (arg(format!("rl_k{tag}"), Arg::Ticks(st)), 1.0),
-                    e => match events.iter().find(|i| self.c.data[**i].name == e) {
-                        Some(e) => (arg(format!("rl_n{e}_{tag}"), Arg::Count(st, *e)), 1.0),
-                        None => return Err(bad(format!("'{e}' is not an event, sec, msec, usec or tick."))),
-                    },
-                };
-                let sec = unit.ends_with("sec");
-                let n = if v.len() > 1 { format!("({})", v[0]) } else { "0".into() };
-                let x = if scale == 1.0 { x } else { format!("({x}*{scale})") };
-                // Clock times are compared with some slack: steps end on them only to rounding.
-                let near = format!("{n} - 1e-9*(1 + abs{n})");
-                o += &match w.as_str() {
-                    "after" if sec => format!("({x} >= {near})"),
-                    "after" => format!("({x} >= {n})"),
-                    "before" if sec => format!("({x} < {near})"),
-                    "before" => format!("({x} < {n})"),
-                    "at" => format!("({x} == {n})"),
-                    "every" if sec => return Err(bad("every(n, sec) is not supported; use after and return to the state.".into())),
-                    "every" => format!("(mod({x}, {n}) == 0)"),
-                    _ => x,
-                };
-                continue;
-            }
-            if let Some(d) = self.c.data.iter().position(|d| d.name == w) {
-                match self.c.data[d].scope {
-                    Scope::EventIn => o += &arg(format!("rl_e{d}"), Arg::Event(d)),
-                    Scope::EventOut if !value => {
-                        arg(w.clone(), Arg::Data(d));
-                        o += &format!("{w} = {w} + 1");
-                    }
-                    _ => o += &arg(w, Arg::Data(d)),
-                }
-                continue;
-            }
-            if w == "t" && !call {
-                o += &arg(w, Arg::Time);
-                continue;
-            }
-            o += &w;
-        }
-        // Workspace variables come in as arguments; functions stay as they are.
-        let toks = lex(&o).map_err(|e| bad(e.msg))?;
-        let mut made: Vec<String> = vec![];
-        for (k, x) in toks.iter().enumerate() {
-            let Tok::Ident(n) = &x.tok else { continue };
-            if args.iter().any(|a| a.0 == **n) || made.iter().any(|m| m == &**n) || k > 0 && toks[k - 1].tok == Tok::Op(".") {
-                continue;
-            }
-            if matches!(toks.get(k + 1).map(|t| &t.tok), Some(Tok::Op("="))) {
-                made.push(n.to_string());
-                continue;
-            }
-            let i = match self.names.iter().position(|q| q == &**n) {
-                Some(i) => i,
-                None => {
-                    let v = self.vars.iter().rev().find(|v| *v.0 == **n).map(|v| v.1.clone()).or_else(|| self.it.frames[0].vars.get(n).cloned());
-                    let Some(v) = v else { continue };
-                    self.names.push(n.to_string());
-                    self.params.push(v);
-                    self.names.len() - 1
-                }
-            };
-            args.push((n.to_string(), Arg::Param(i)));
-        }
-        let ins: Vec<&str> = args.iter().map(|a| a.0.as_str()).collect();
-        let outs: Vec<usize> = if value { vec![] } else {
-            args.iter().filter_map(|a| if let Arg::Data(d) = a.1 { Some(d) } else { None }).filter(|d| self.c.data[*d].scope != Scope::Input).collect()
-        };
-        let names: Vec<&str> = outs.iter().map(|d| self.c.data[*d].name.as_str()).collect();
-        let text = if value {
-            format!("function rl_v = rl_f({})\nrl_v = {o};\nend", ins.join(","))
-        } else {
-            format!("function [{}] = rl_f({})\n{o};\nend", names.join(","), ins.join(","))
-        };
-        Ok(Some(Code { f: function_from(&text).map_err(|e| bad(e.msg))?, args: args.into_iter().map(|a| a.1).collect(), outs, value }))
-    }
-}
-/// Seconds named in `after(n, sec)`, as expressions.
-fn delays(s: &str) -> Vec<String> {
-    let mut o = vec![];
-    let mut r = s;
-    while let Some(i) = r.find("after") {
-        r = &r[i + 5..];
-        let Some(q) = r.trim_start().strip_prefix('(') else { continue };
-        let mut d = 1;
-        let Some((e, _)) = q.char_indices().find(|(_, c)| {
-            d += (*c == '(') as i32 - (*c == ')') as i32;
-            d == 0
-        }) else { continue };
-        let v = split_top(&q[..e]);
-        if let [n, u] = &v[..] {
-            match u.as_str() {
-                "sec" => o.push(format!("({n})")),
-                "msec" => o.push(format!("({n})/1e3")),
-                "usec" => o.push(format!("({n})/1e6")),
-                _ => {}
-            }
-        }
-    }
-    o
-}
-impl Machine {
-    pub fn new(it: &mut Interp, vars: &Vars, src: &str, path: &str) -> R<Machine> {
-        let c = Chart::parse(src)?;
-        let mut first = vec![];
-        for d in &c.data {
-            first.push(match d.scope {
-                Scope::Input | Scope::EventIn | Scope::EventOut => 0.0.into(),
-                _ if d.init.is_empty() => 0.0.into(),
-                _ => eval_in(it, vars, &d.init)?,
-            });
-        }
-        let mut k = Compiler { it, c: &c, vars, params: vec![], names: vec![] };
-        let (mut ways, mut acts) = (vec![], vec![]);
-        for t in &c.trans {
-            let (ev, cond, ca, ta) = label(&t.label)?;
-            // Time counts from when the state the path starts in was entered.
-            let st = t.from.filter(|f| !c.states[*f].junction).or(t.parent);
-            let ev = ev.replace(" or ", "|").replace("||", "|");
-            let test = match (ev.is_empty(), cond.is_empty()) {
-                (true, _) => cond.clone(),
-                (_, true) => format!("({ev})"),
-                _ => format!("({ev}) && ({cond})"),
-            };
-            let delay = delays(&test).iter().map(|d| k.code(d, true, st)).collect::<R<Vec<_>>>()?.into_iter().flatten().collect();
-            ways.push(Way { from: t.from, to: t.to, parent: t.parent, test: k.code(&test, true, st)?, act: k.code(&ca, false, st)?, then: k.code(&ta, false, st)?, delay });
-        }
-        for (i, s) in c.states.iter().enumerate() {
-            let i = Some(i);
-            let mut on = vec![];
-            for (e, a) in &s.on {
-                if let (Some(e), Some(a)) = (k.code(e, true, i)?, k.code(a, false, i)?) {
-                    on.push((e, a));
-                }
-            }
-            acts.push(Acts { entry: k.code(&s.entry, false, i)?, during: k.code(&s.during, false, i)?, exit: k.code(&s.exit, false, i)?, on });
-        }
-        let params = k.params;
-        let pick = |s: Scope| (0..c.data.len()).filter(|i| c.data[*i].scope == s).collect::<Vec<_>>();
-        let mut outs = pick(Scope::Output);
-        outs.extend(pick(Scope::EventOut));
-        Ok(Machine { ways, acts, params, inputs: pick(Scope::Input), events: pick(Scope::EventIn), outs, first, s: Now::default(), new: None, wake: vec![], show: path.into(), c })
-    }
-    fn run(&self, it: &mut Interp, s: &mut Now, k: &Option<Code>, t: f64, event: Option<usize>) -> R<Option<Value>> {
-        let Some(k) = k else { return Ok(None) };
-        self.call(it, s, k, t, event)
-    }
-    fn call(&self, it: &mut Interp, s: &mut Now, k: &Code, t: f64, event: Option<usize>) -> R<Option<Value>> {
-        // A place of its own keeps the time of the chart itself.
-        let at = |st: &Option<usize>| st.unwrap_or(self.c.states.len());
-        let args = k.args.iter().map(|a| match a {
-            Arg::Data(d) => s.data[*d].clone(),
-            Arg::Seconds(q) => (t - s.since[at(q)]).into(),
-            Arg::Ticks(q) => s.ticks[at(q)].into(),
-            Arg::Count(q, e) => s.counts[at(q)][*e].into(),
-            Arg::Active(i) => Value::from(s.active.contains(i)),
-            Arg::Event(e) => Value::from(event == Some(*e)),
-            Arg::Time => t.into(),
-            Arg::Param(i) => self.params[*i].clone(),
-        }).collect();
-        let mut r = it.call_value(&k.f, args, if k.value { 1 } else { k.outs.len() })?;
-        if k.value {
-            return Ok(r.pop());
-        }
-        for (d, v) in k.outs.iter().zip(r) {
-            // Assignment keeps the size a signal has.
-            if s.data[*d].numel() != v.numel() {
-                return err(format!("The size of '{}' changed in the chart.", self.c.data[*d].name));
-            }
-            s.data[*d] = v;
-        }
-        Ok(None)
-    }
-    /// Follow transitions through junctions until one reaches a state.
-    fn follow(&self, it: &mut Interp, s: &mut Now, from: Option<usize>, parent: Option<usize>, t: f64, ev: Option<usize>, path: &mut Vec<usize>) -> R<bool> {
-        for (i, w) in self.ways.iter().enumerate() {
-            let mine = match from {
-                Some(_) => w.from == from,
-                None => w.from.is_none() && w.parent == parent,
-            };
-            if !mine {
-                continue;
-            }
-            if w.test.is_some() && !self.run(it, s, &w.test, t, ev)?.is_some_and(|v| v.is_true().unwrap_or(false)) {
-                continue;
-            }
-            self.run(it, s, &w.act, t, ev)?;
-            path.push(i);
-            if path.len() > 200 {
-                return err("Transitions between junctions never end.");
-            }
-            if !self.c.states[w.to].junction || self.follow(it, s, Some(w.to), None, t, ev, path)? {
-                return Ok(true);
-            }
-            path.pop();
-        }
-        Ok(false)
-    }
-    fn up(&self, i: usize) -> Vec<usize> {
-        let mut v = vec![i];
-        while let Some(p) = self.c.states[v[v.len() - 1]].parent {
-            v.push(p);
-        }
-        v.reverse();
-        v
-    }
-    fn enter(&self, it: &mut Interp, s: &mut Now, to: usize, t: f64, ev: Option<usize>) -> R<()> {
-        for i in self.up(to) {
-            if !s.active.contains(&i) {
-                s.active.push(i);
-                (s.since[i], s.ticks[i]) = (t, 0.0);
-                s.counts[i].fill(0.0);
-                self.run(it, s, &self.acts[i].entry, t, ev)?;
-            }
-        }
-        if s.active.len() > 200 {
-            return err("States are nested too deeply.");
-        }
-        self.settle(it, s, Some(to), t, ev)
-    }
-    /// Take the default transition into a state's inside.
-    fn settle(&self, it: &mut Interp, s: &mut Now, up: Option<usize>, t: f64, ev: Option<usize>) -> R<()> {
-        if !self.c.states.iter().any(|x| x.parent == up && !x.junction) {
-            return Ok(());
-        }
-        let mut p = vec![];
-        if !self.follow(it, s, None, up, t, ev, &mut p)? {
-            let only: Vec<usize> = (0..self.c.states.len()).filter(|i| self.c.states[*i].parent == up && !self.c.states[*i].junction).collect();
-            return match only[..] {
-                [i] => self.enter(it, s, i, t, ev),
-                _ => err(format!("No default transition leads into {}.", up.map_or("the chart".into(), |u| format!("the state '{}'", self.c.path(u))))),
-            };
-        }
-        for w in &p {
-            self.run(it, s, &self.ways[*w].then, t, ev)?;
-        }
-        self.enter(it, s, self.ways[p[p.len() - 1]].to, t, ev)
-    }
-    fn awake(&self, it: &mut Interp, s: &mut Now, t: f64, ev: Option<usize>) -> R<()> {
-        if !s.begun {
-            s.begun = true;
-            return self.settle(it, s, None, t, ev);
-        }
-        for k in s.active.clone().into_iter().chain([self.c.states.len()]) {
-            s.ticks[k] += 1.0;
-            if let Some(e) = ev {
-                s.counts[k][e] += 1.0;
-            }
-        }
-        // Outer states act first; a transition ends the round.
-        for (d, i) in s.active.clone().into_iter().enumerate() {
-            let mut p = vec![];
-            if self.follow(it, s, Some(i), None, t, ev, &mut p)? {
-                let to = self.ways[p[p.len() - 1]].to;
-                let (a, b) = (self.up(i), self.up(to));
-                // Leave up to the innermost state around both ends.
-                let mut keep = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-                keep = keep.min(d).min(b.len() - 1);
-                while s.active.len() > keep {
-                    let x = *s.active.last().unwrap();
-                    self.run(it, s, &self.acts[x].exit, t, ev)?;
-                    s.active.pop();
-                }
-                for w in &p {
-                    self.run(it, s, &self.ways[*w].then, t, ev)?;
-                }
-                return self.enter(it, s, to, t, ev);
-            }
-            self.run(it, s, &self.acts[i].during, t, ev)?;
-            for (e, a) in &self.acts[i].on {
-                if self.call(it, s, e, t, ev)?.is_some_and(|v| v.is_true().unwrap_or(false)) {
-                    self.call(it, s, a, t, ev)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-fn flat(v: &Value) -> R<Vec<f64>> {
-    let t = v.tensor()?;
-    if t.im.is_some() || t.re.is_empty() {
-        return err("Chart data must be real numbers.");
-    }
-    Ok(t.re.clone())
-}
-impl Kernel for Machine {
-    fn ty(&mut self, _: &mut Interp, _: &[Option<&super::kernel::Ty>]) -> R<Option<super::kernel::Ty>> {
-        let v = self.outs.iter().map(|i| Ok(super::kernel::Ty::wide(flat(&self.first[*i])?.len()))).collect::<R<Vec<_>>>()?;
-        Ok(Some(super::kernel::Ty::parts(v)))
-    }
-    fn held(&self) -> Held {
-        Held::Jumps
-    }
-    fn init(&mut self, _: &mut [f64]) {
-        let n = self.c.states.len() + 1;
-        self.s = Now { data: self.first.clone(), active: vec![], since: vec![0.0; n], ticks: vec![0.0; n], counts: vec![vec![0.0; self.c.data.len()]; n], begun: false, last: vec![] };
-        self.new = None;
-        self.wake.clear();
-    }
-    fn output(&mut self, c: &mut Ctx, u: &In, _: &mut [f64], o: &mut [f64]) -> R<()> {
-        if !c.major {
-            return Ok(());
-        }
-        let mut s = self.s.clone();
-        if !s.begun {
-            s.since.fill(c.t);
-        }
-        for (k, d) in self.inputs.iter().enumerate() {
-            s.data[*d] = u.value(k);
-        }
-        for d in &self.outs {
-            if self.c.data[*d].scope == Scope::EventOut {
-                s.data[*d] = 0.0.into();
-            }
-        }
-        let mut now = vec![];
-        for (k, d) in self.events.iter().enumerate() {
-            let v = u.at(self.inputs.len() + k, 0);
-            let before = self.s.last.get(k).copied();
-            let hit = match self.c.data[*d].init.as_str() {
-                "call" => v != 0.0,
-                e => before.is_some_and(|b| super::kernel::Edge::new(e).hit(b, v)),
-            };
-            if hit {
-                now.push(*d);
-            }
-            s.last.resize(self.events.len(), 0.0);
-            s.last[k] = v;
-        }
-        let r = (|| -> R<()> {
-            if self.events.is_empty() || !s.begun && now.is_empty() && !self.events.iter().all(|d| self.c.data[*d].init == "call") {
-                return self.awake(c.it, &mut s, c.t, None);
-            }
-            now.into_iter().try_for_each(|e| self.awake(c.it, &mut s, c.t, Some(e)))
-        })();
-        r?;
-        let mut k = 0;
-        for d in &self.outs {
-            for v in flat(&s.data[*d])? {
-                o[k] = v;
-                k += 1;
-            }
-        }
-        self.new = Some(s);
-        Ok(())
-    }
-    fn commit(&mut self, c: &mut Ctx, _: &In, _: &[f64], _: &[f64]) -> R<()> {
-        if let Some(s) = self.new.take() {
-            self.s = s;
-        }
-        self.wake.clear();
-        let mut s = self.s.clone();
-        for w in &self.ways {
-            if w.from.or(w.parent).is_none_or(|f| s.active.contains(&f)) || w.from.is_some_and(|f| self.c.states[f].junction) {
-                let i = w.from.filter(|f| !self.c.states[*f].junction).or(w.parent).unwrap_or(self.c.states.len());
-                for d in &w.delay {
-                    if let Some(v) = self.call(c.it, &mut s, d, c.t, None)? {
-                        self.wake.push(self.s.since[i] + v.scalar()?);
-                    }
-                }
-            }
-        }
-        if c.it.sim.control.live.load(std::sync::atomic::Ordering::Relaxed) || self.show.is_empty() {
-            let v = self.s.active.iter().map(|i| self.c.path(*i)).collect();
-            c.it.sim.control.values.lock().unwrap().1.insert(self.show.clone(), v);
-        }
-        Ok(())
-    }
-    fn event(&self, t: f64) -> f64 {
-        self.wake.iter().copied().filter(|w| *w > t + 1e-10 * t.abs().max(1e-3)).fold(f64::INFINITY, f64::min)
-    }
-    fn chart(&self) -> Option<&Machine> {
-        Some(self)
-    }
-    fn active(&self) -> Option<Vec<String>> {
-        Some(self.s.active.iter().map(|i| self.c.path(*i)).collect())
-    }
+/// Whether input events arrive together at a trigger port.
+pub fn triggered(src: &str) -> bool {
+    let c = read(src);
+    !c.ports && c.data.iter().any(|d| d.scope == Scope::EventIn)
 }
 #[cfg(test)]
 mod tests {
@@ -1011,5 +1083,40 @@ mod tests {
         let mut l = c.clone();
         l.layout();
         assert!(l.states.iter().all(|s| s.pos.is_some()));
+    }
+    #[test]
+    fn order_of_transitions() {
+        let src = "state A\n  state A1\n  end\n  state A2\n  end\n  A1 -> A2 *2 [x]\n  -> A1\nend\nstate B\nend\nA.A1 -> B *1\n-> A\n";
+        let mut c = Chart::parse(src).unwrap();
+        let first = |c: &Chart| { let k = c.trans.iter().position(|t| t.label == "[x]").unwrap(); c.path(c.trans[c.group(k)[0]].to) };
+        assert_eq!(first(&c), "B");
+        assert!(c.to_text().contains("A.A1 -> A.A2 *2 [x]") && c.to_text().contains("A.A1 -> B *1\n"));
+        assert_eq!(first(&Chart::parse(&c.to_text()).unwrap()), "B");
+        assert_eq!(first(&Chart::parse(&src.replace(" *1", "").replace(" *2", "")).unwrap()), "A.A2");
+        let (a, b) = (c.find("A", None).unwrap(), c.find("B", None).unwrap());
+        c.swap(a, b);
+        assert!(c.to_text().starts_with("state B\nend\nstate A\n  state A1\n") && first(&c) == "B");
+    }
+    #[test]
+    fn richer_language() {
+        let src = "option C\noption initialize\nparallel\nlocal m (2,3) int32 first 1 #4 = [1 2 3; 4 5 6]\nlocal q 'fixdt(1,16)' = 'a=b'\noutput on boolean active A.B\nevent E local #9\nstate A @ 1.5 2 100 60 #7\n  parallel\n  local k = 0\n  entry: if k > 0\n  y = 1;\n  end\n  | end = 3;\n  en, on after(3, sec): z = 1; ex: q = 2;\n  state B\n  end\n  history H @ 3 4\n  A -> A.B @ 1 2 3 4 5 6 #8 [x > 0\n  | && y]{a = 1;}\nend\nfunction [a, b] = f(x, y)\n  temporary t = 0\n  junction J1\n  -> J1 {a = x}\nend\nmatlab y = g(x)\n  | function y = g(x)\n  | \n  |   y = x;\n  | end\nend\n";
+        let c = Chart::parse(src).unwrap();
+        let a = &c.states[0];
+        assert_eq!((a.entry.as_str(), a.exit.as_str(), a.id, a.parallel), ("if k > 0\ny = 1;\nend\nend = 3;\nz = 1;", "q = 2;", 7, true));
+        assert_eq!(a.on, [("after(3, sec)".to_string(), "z = 1;".to_string())]);
+        assert_eq!((c.data[0].size.as_str(), c.data[0].ty.as_str(), c.data[0].first, c.data[0].init.as_str()), ("2,3", "int32", 1, "[1 2 3; 4 5 6]"));
+        assert_eq!((c.data[1].ty.as_str(), c.data[1].init.as_str(), c.data[2].active), ("fixdt(1,16)", "'a=b'", Some(1)));
+        assert_eq!(c.trans[0].label, "[x > 0\n&& y]{a = 1;}");
+        assert!(c.inner(0));
+        assert_eq!(c.data.iter().filter(|d| d.owner == c.find("f", None)).count(), 5);
+        assert_eq!(c.states.last().unwrap().code, "function y = g(x)\n\n  y = x;\nend\n");
+        assert_eq!(Chart::parse(&c.to_text()).unwrap(), c, "{}", c.to_text());
+        let mut s = State::default();
+        s.read_actions("a = 1;\ndu, ex: b = 2; on E: c = 3;\nd = 4; /* x */");
+        assert_eq!((s.entry.as_str(), s.during.as_str(), s.exit.as_str(), s.on[0].1.as_str()), ("a = 1;", "b = 2;", "b = 2;", "c = 3;\nd = 4; /* x */"));
+        for l in ["E", "[a']{b}", "/* no */[x[1] > 2]{y = '}'}/{z}", "%c\nE|F[x]"] {
+            label(l).unwrap();
+        }
+        assert_eq!(label("/* no */[x[1] > 2]{y = '}'}/{z}").unwrap(), ("".into(), "x[1] > 2".into(), "y = '}'".into(), "z".into()));
     }
 }

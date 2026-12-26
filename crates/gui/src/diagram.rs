@@ -983,6 +983,10 @@ impl Diagram {
     pub fn chart_spot(&self, state: &str) -> Rect {
         self.chart.as_ref().expect("no chart is open").spot(state)
     }
+    #[cfg(test)]
+    pub fn chart_middle(&self, k: usize) -> Pos2 {
+        self.chart.as_ref().expect("no chart is open").middle(k)
+    }
     fn hit(&self, p: Pos2) -> Hit {
         let s = self.sys();
         let tol = 7.0 / self.zoom;

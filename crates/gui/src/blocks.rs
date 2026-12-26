@@ -799,8 +799,11 @@ fn chart(d: &Ink, b: &Block) {
         d.p.rect_stroke(Rect::from_min_size(q.min + q.size() * vec2(x, y), q.size() * vec2(0.65, 0.38)), 2.5 * k, d.stroke(), StrokeKind::Middle);
     }
     d.p.arrow(q.min + q.size() * vec2(0.4, 0.38), q.size() * vec2(0.18, 0.22), d.stroke());
-    let v = |v: &'_ [String]| v.to_vec();
-    let (i, o) = (v(&i), v(&o));
+    for i in 0..b.controls().len() {
+        let q = d.place(b, b.in_at(b.ports().0 + i));
+        let q = q + (d.r.center() - q).normalized() * 8.0 * k;
+        control(&Ink { r: Rect::from_center_size(q, vec2(9.0, 7.0) * k), ..*d }, false);
+    }
     d.ports(b, &i.iter().map(|s| s.as_str()).collect::<Vec<_>>(), &o.iter().map(|s| s.as_str()).collect::<Vec<_>>());
 }
 /// Coefficients as a polynomial in 1/z.

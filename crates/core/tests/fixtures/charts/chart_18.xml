@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="utf-8"?>
+<chart id="18">
+  <P Name="name">Con
+troller</P>
+  <P Name="windowPosition">[352.761 488.041 200 534.4]</P>
+  <P Name="viewLimits">[0 520 0 400]</P>
+  <P Name="screen">[1 1 3600 1200 1.25]</P>
+  <P Name="zoomFactor">1.2</P>
+  <P Name="stateColor">[0 0 0]</P>
+  <P Name="decomposition">SET_CHART</P>
+  <P Name="firstIndex">1</P>
+  <P Name="viewObj">18</P>
+  <P Name="ssIdHighWaterMark">60</P>
+  <P Name="type">STATEFLOW_CHART</P>
+  <P Name="plantModelingInfo">kept</P>
+  <P Name="chartFileNumber">1</P>
+  <P Name="disableImplicitCasting">1</P>
+  <P Name="actionLanguage">2</P>
+  <subviewS><P Name="zoomFactor">2.5</P></subviewS>
+  <Children>
+    <state SSID="30">
+      <P Name="labelString">Watch
+en: y = 0;
+du: y = f(n) + g(n) + t(u);</P>
+      <P Name="position">[300 40 200 100]</P>
+      <P Name="fontSize">12</P>
+      <P Name="arrowSize">8</P>
+      <P Name="type">AND_STATE</P>
+      <P Name="decomposition">CLUSTER_STATE</P>
+      <P Name="executionOrder">2</P>
+    </state>
+    <state SSID="1">
+      <P Name="labelString">Main</P>
+      <P Name="position">[20 40 240 240]</P>
+      <P Name="fontSize">12</P>
+      <activeStateOutput><P Name="customName">Main_is</P></activeStateOutput>
+      <P Name="type">AND_STATE</P>
+      <P Name="decomposition">CLUSTER_STATE</P>
+      <P Name="executionOrder">1</P>
+      <Children>
+        <state SSID="2"><P Name="labelString">Off</P><P Name="position">[50 80 90 60]</P><P Name="fontSize">12</P><P Name="type">OR_STATE</P><P Name="decomposition">CLUSTER_STATE</P></state>
+        <state SSID="3"><P Name="labelString">On
+entry:
+n = n + 1;</P><P Name="position">[50 200 90 60]</P><P Name="fontSize">12</P><P Name="type">OR_STATE</P><P Name="decomposition">CLUSTER_STATE</P></state>
+        <junction SSID="5"><P Name="position">[200 170 7]</P><P Name="type">CONNECTIVE_JUNCTION</P></junction>
+        <junction SSID="6"><P Name="position">[230 70 9]</P><P Name="type">HISTORY_JUNCTION</P></junction>
+        <transition SSID="7">
+          <P Name="labelString"/>
+          <P Name="labelPosition">[40 50 0 0]</P>
+          <P Name="fontSize">12</P>
+          <src><P Name="intersection">[0 0 1 -1 70 55 0 0]</P></src>
+          <dst><P Name="SSID">2</P><P Name="intersection">[1 0 -1 0.25 72.5 80 0 0]</P></dst>
+          <P Name="midPoint">[72 65]</P>
+          <P Name="chart">18</P>
+          <P Name="drawStyle">SMART</P>
+          <P Name="executionOrder">1</P>
+        </transition>
+        <transition SSID="8">
+          <P Name="labelString">[u&gt;0]</P>
+          <P Name="labelPosition">[100 160 30 14]</P>
+          <P Name="fontSize">12</P>
+          <src><P Name="SSID">2</P><P Name="intersection">[3 0 1 0.5 95 140 0 0]</P></src>
+          <dst><P Name="SSID">3</P><P Name="intersection">[1 0 -1 0.5 95 200 0 0]</P></dst>
+          <P Name="midPoint">[90 170]</P>
+          <P Name="executionOrder">1</P>
+        </transition>
+        <transition SSID="9">
+          <P Name="labelString">[n&lt;5]</P>
+          <src><P Name="SSID">3</P><P Name="intersection">[2 1 0 0.5 140 230 0 0]</P></src>
+          <dst><P Name="SSID">5</P><P Name="intersection">[0 0 1 -1 200 177 0 0]</P></dst>
+          <P Name="midPoint">[190 215]</P>
+          <P Name="executionOrder">1</P>
+        </transition>
+        <transition SSID="10">
+          <P Name="labelString">[u&lt;0]{K;}</P>
+          <src><P Name="SSID">5</P><P Name="intersection">[0 0 -1 -1 200 163 0 0]</P></src>
+          <dst><P Name="SSID">2</P><P Name="intersection">[2 1 0 0.5 140 110 0 0]</P></dst>
+          <P Name="midPoint">[190 125]</P>
+          <P Name="executionOrder">1</P>
+        </transition>
+      </Children>
+    </state>
+    <state SSID="40">
+      <P Name="labelString">r = f(x)</P>
+      <P Name="position">[20 300 120 90]</P>
+      <P Name="type">FUNC_STATE</P>
+      <P Name="decomposition">CLUSTER_STATE</P>
+      <Children>
+        <junction SSID="41"><P Name="position">[60 350 7]</P><P Name="type">CONNECTIVE_JUNCTION</P></junction>
+        <transition SSID="42"><P Name="labelString">{r = K*x;}</P><src><P Name="intersection">[0 0 1 -1 40 330 0 0]</P></src><dst><P Name="SSID">41</P><P Name="intersection">[0 -0.7 -0.7 -1 55 345 0 0]</P></dst><P Name="midPoint">[47 337]</P><P Name="executionOrder">1</P></transition>
+        <data SSID="43" name="r"><P Name="scope">FUNCTION_OUTPUT_DATA</P><P Name="machine">17</P><props><array><P Name="size"/></array><type><P Name="method">SF_INHERITED_TYPE</P><P Name="primitive">SF_DOUBLE_TYPE</P></type></props><P Name="dataType">Inherit: Same as Simulink</P></data>
+        <data SSID="44" name="x"><P Name="scope">FUNCTION_INPUT_DATA</P><P Name="dataType">Inherit: Same as Simulink</P></data>
+      </Children>
+    </state>
+    <state SSID="45">
+      <P Name="labelString">r = g(x)</P>
+      <P Name="position">[160 300 120 90]</P>
+      <P Name="type">FUNC_STATE</P>
+      <P Name="decomposition">CLUSTER_STATE</P>
+      <eml><P Name="isEML">1</P><P Name="script">function r = g(x)
+r = 10*x;
+</P><P Name="editorLayout">100 M4x1[10 5 700 500]</P></eml>
+      <Children>
+        <data SSID="46" name="r"><P Name="scope">FUNCTION_OUTPUT_DATA</P></data>
+        <data SSID="47" name="x"><P Name="scope">FUNCTION_INPUT_DATA</P></data>
+      </Children>
+    </state>
+    <state SSID="50">
+      <P Name="labelString">r = t(x)</P>
+      <P Name="position">[300 300 120 90]</P>
+      <P Name="type">FUNC_STATE</P>
+      <P Name="decomposition">CLUSTER_STATE</P>
+      <truthTable>
+        <P Name="isTruthTable">1</P>
+        <P Name="useEML">1</P>
+        <P Name="predicateArray">{'x is positive','x &gt; 0','T','-';'','','1','2'}</P>
+        <P Name="actionArray">{'','r = 100;';'otherwise','r = 200;'}</P>
+      </truthTable>
+      <Children>
+        <data SSID="51" name="r"><P Name="scope">FUNCTION_OUTPUT_DATA</P></data>
+        <data SSID="52" name="x"><P Name="scope">FUNCTION_INPUT_DATA</P></data>
+      </Children>
+    </state>
+    <data SSID="20" name="u">
+      <P Name="scope">INPUT_DATA</P>
+      <P Name="machine">17</P>
+      <props><array><P Name="size">-1</P></array><type><P Name="method">SF_INHERITED_TYPE</P><P Name="primitive">SF_DOUBLE_TYPE</P><P Name="isSigned">1</P><P Name="wordLength">16</P></type><P Name="complexity">SF_COMPLEX_INHERITED</P><unit><P Name="name">inherit</P></unit></props>
+      <P Name="dataType">Inherit: Same as Simulink</P>
+    </data>
+    <data SSID="21" name="y"><P Name="scope">OUTPUT_DATA</P><props><array><P Name="size">-1</P></array><type><P Name="method">SF_INHERITED_TYPE</P></type><P Name="initialValue">0</P></props><P Name="dataType">Inherit: Same as Simulink</P></data>
+    <data SSID="22" name="n"><P Name="scope">LOCAL_DATA</P><props><type><P Name="primitive">SF_INT32_TYPE</P></type><P Name="initialValue">0</P></props><P Name="dataType">double</P></data>
+    <data SSID="23" name="K"><P Name="scope">CONSTANT_DATA</P><props><P Name="initialValue">3</P></props><P Name="dataType">double</P></data>
+    <event SSID="24" name="E"><P Name="scope">LOCAL_EVENT</P></event>
+    <annotation SSID="60"><P Name="labelString">Read me first</P><P Name="position">[300 10 90 20]</P></annotation>
+  </Children>
+</chart>

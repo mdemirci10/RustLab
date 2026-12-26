@@ -76,7 +76,7 @@ impl Gen<'_> {
             return self.fail(i, &format!("a block of type '{kind}' that gives outputs at another rate than its inputs is not supported in generated code."));
         }
         if let Some(m) = k.chart() {
-            return crate::sim::chart::code::block(self, i, m);
+            return crate::sim::chart_run::code::block(self, i, m);
         }
         if nd.fit.is_some() && s.ty[i].bus.is_some() {
             return self.fail(i, "an output data type for several outputs is not supported in generated code.");

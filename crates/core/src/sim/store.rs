@@ -39,6 +39,8 @@ impl Reading<'_> {
         let func = match get("SFBlockType") {
             Some("MATLAB Function" | "Embedded MATLAB") => Some("MATLABFunction"),
             Some("Chart") => Some("Chart"),
+            // As older versions mark charts and functions; which one it is, the machine tells.
+            _ if kind == "SubSystem" && get("MaskType") == Some("Stateflow") => Some("Chart"),
             _ => None,
         };
         let found = match (kind, func) {
@@ -71,8 +73,8 @@ impl Reading<'_> {
             }
         }
         n.name = name;
-        if let Some(x) = nested.filter(|_| func.is_none()) {
-            n.sub = Some(self.system(&x, depth + 1)?);
+        if let Some(x) = nested.as_ref().filter(|_| func.is_none()) {
+            n.sub = Some(self.system(x, depth + 1)?);
         }
         if let [l, t, r, d] = numbers(get("Position").unwrap_or(""))[..] {
             // A picture needs some size.
@@ -106,7 +108,7 @@ impl Reading<'_> {
             n.given_conns = Some((c("lconn"), c("rconn")));
         }
         // Where the settings tell the ports, a second source would only disagree.
-        if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference", "MATLABSystem"].contains(&n.kind.as_str()) {
+        if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference", "MATLABSystem", "Chart"].contains(&n.kind.as_str()) {
             (n.given, n.given_conns) = (None, None);
         }
         n.sid = get("SID").map(String::from);
@@ -140,8 +142,14 @@ impl Reading<'_> {
                 }
             }
         }
-        n.mask = mask.map(Box::new);
+        n.mask = mask.filter(|_| n.kind != "Chart" || get("MaskType") != Some("Stateflow")).map(Box::new);
         n.extra = b.kids.iter().filter(|k| !["P", "InstanceData", "System", "Mask", "PortProperties", "PortCounts"].contains(&k.name.as_str())).cloned().collect();
+        if let (Some("Chart"), Some(x)) = (func, &nested) {
+            // The blocks inside tell which port belongs to which name.
+            let mut v: Vec<(f64, &str)> = x.all("Block").filter(|b| matches!(b.get("BlockType"), Some("Inport" | "Outport"))).map(|b| (b.get("Port").and_then(|p| p.trim().parse().ok()).unwrap_or(1.0), b.get("Name").unwrap_or(""))).collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            n.set(slx::PORTS, &v.iter().map(|v| v.1).collect::<Vec<_>>().join(","));
+        }
         // Older files put a function's or chart's text in a part of its own; `slx` and `mdl` fill it in.
         Ok(n)
     }
@@ -209,6 +217,8 @@ impl Reading<'_> {
                     let b = &o.blocks[&to];
                     let to_port = match port.parse::<usize>() {
                         Ok(p) => p.max(1) - 1,
+                        // The text of a chart is not there yet.
+                        Err(_) if b.kind == "Chart" => b.given.map_or(0, |g| g.0),
                         Err(_) => b.ports().0 + b.controls().iter().position(|c| c.eq_ignore_ascii_case(&port)).unwrap_or(0),
                     };
                     if !o.lines.iter().any(|l| l.to == (to, to_port)) {
@@ -376,8 +386,9 @@ impl Writing {
         let source = SOURCES.iter().find(|s| s.0 == b.kind);
         let part = phys::part(&b.kind).filter(|p| p.kind != "PMIOPort");
         let reference = b.link.as_deref().or(source.filter(|_| b.link.is_none()).map(|s| s.1)).or(part.map(|p| p.lib));
-        let func = matches!(b.kind.as_str(), "MATLABFunction" | "Chart");
-        let kind = if reference.is_some() { "Reference" } else if func && self.slx { "SubSystem" } else { &b.kind };
+        // The text format keeps functions in a way of our own.
+        let func = self.slx && b.kind == "MATLABFunction" || b.kind == "Chart" && !slx::separate(b);
+        let kind = if reference.is_some() { "Reference" } else if func || self.slx && b.kind == "Chart" { "SubSystem" } else { &b.kind };
         let mut e = Elem::new("Block").with("BlockType", kind).with("Name", &b.name).with("SID", sid);
         let (i, o) = b.ports();
         let c = b.controls();
@@ -404,7 +415,7 @@ impl Writing {
         let own = spec(&b.kind).map_or(&[][..], |s| s.params);
         let mine = |k: &str| own.iter().any(|p| p.name == k);
         let mut data = Elem::new("InstanceData");
-        if func && self.slx {
+        if func || self.slx && b.kind == "Chart" {
             for (k, v) in [("ErrorFcn", "Stateflow.Translate.translate"), ("PermitHierarchicalResolution", "ExplicitOnly"), ("TreatAsAtomicUnit", "on"), ("RTWSystemCode", "Auto"), ("SFBlockType", if b.kind == "Chart" { "Chart" } else { "MATLAB Function" })] {
                 e.put(k, v);
             }
@@ -466,6 +477,9 @@ impl Writing {
         e.kids.extend(b.extra.iter().filter(|x| self.slx || x.name != "Port").cloned());
         if let Some(s) = b.sub.as_ref().filter(|_| b.link.is_none()) {
             e.kids.push(self.system(s, &b.name, path));
+        } else if func && !self.slx {
+            let n = self.charts.len();
+            e.kids.push(self.system(&slx::inside(b, n, sid), &b.name, path));
         }
         e
     }
