@@ -28,6 +28,8 @@ struct Maker {
     doing: RefCell<Vec<usize>>,
     /// Inside of a function of the chart.
     inside: Cell<bool>,
+    /// Some code sends events inside of the chart.
+    sent: Cell<bool>,
     moving: bool,
 }
 /// The core of a chart, shared with the code of its pieces.
@@ -233,6 +235,7 @@ impl Host for Host_ {
                 if s.inside.get() {
                     return t.error(&format!("sending the event '{}' inside a function of a chart is not supported in generated code.", x.name));
                 }
+                s.sent.set(true);
                 let to = s.core.real(id(t, 2).or(x.owner));
                 t.say(&format!("{0}_send({e}, {to});\nif (!{0}_alive()) {{\n\u{4}}}\n", s.c));
                 Ok(vec![])
@@ -359,7 +362,7 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
     let sends = all.iter().any(|k| asked(k, "send").iter().any(|e| c.data[*e].scope != Scope::EventOut));
     let moving = all.iter().any(|k| !asked(k, "call").is_empty());
     let name = g.name[i].clone();
-    let s = Rc::new(Maker { core: core.clone(), c: name.clone(), m: g.m.clone(), place: RefCell::new(vec![None; c.data.len()]), names: Default::default(), old: Default::default(), used: Default::default(), done: Default::default(), doing: Default::default(), inside: Cell::new(false), moving });
+    let s = Rc::new(Maker { core: core.clone(), c: name.clone(), m: g.m.clone(), place: RefCell::new(vec![None; c.data.len()]), names: Default::default(), old: Default::default(), used: Default::default(), done: Default::default(), doing: Default::default(), inside: Cell::new(false), sent: Cell::new(false), moving });
     let ins = g.s.nodes[i].ins.clone();
     let mut t = Tr::new(g, i, true, false);
     t.host = Some(Rc::new(Host_(s.clone())));
@@ -441,12 +444,12 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
                 let e = s.holds(&mut t, e, &format!("on_{p}_{}", z + 1), &format!("An event of the state {p} in '{title}'"))?;
                 let f = s.piece(&mut t, f, &format!("do_{p}_{}", z + 1), &format!("What the state {p} in '{title}' does then"), &[])?.name;
                 let last = z + 1 == a.on.len();
-                b += &format!("{at} = state;\nif ({e}) {{\n{at} = state;\n{f}();\n{}}}\n", if sends && !last { format!("if (!{name}_alive()) {{\nreturn;\n}}\n") } else { String::new() }, at = s.at("at"));
+                b += &format!("{at} = state;\nif ({e}) {{\n{at} = state;\n{f}();\n{}}}\n", if sends && !last { format!("if (!{on}[state]) {{\nreturn;\n}}\n", on = s.at("on")) } else { String::new() }, at = s.at("at"));
             }
             case[6].push(format!("case {q}: /* {} */\n{b}break;\n", quiet(&p)));
         }
     }
-    while !ready.is_empty() {
+    loop {
         for w in ready {
             let (tr, x) = (&c.trans[w], &core.ways[w]);
             let line = format!("{} -> {}", of(tr.from), path(tr.to));
@@ -464,13 +467,22 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
         }
         // Functions that nothing calls are left out.
         (ready, left) = left.into_iter().partition(|w| s.done.borrow().contains_key(&owner(*w).unwrap()));
+        if ready.is_empty() {
+            break;
+        }
     }
     s.inside.set(false);
+    // Code that is never reached is left out, and what it sends.
+    let sends = s.sent.get();
     let has: Vec<bool> = case.iter().map(|c| !c.is_empty()).collect();
     for (j, (f, note, arg)) in [("test", "Whether a transition may be taken", "way"), ("act", "Condition actions", "way"), ("then", "Transition actions", "way"), ("entry", "Entry actions", "state"), ("during", "During actions", "state"), ("exit", "Exit actions", "state"), ("on", "Actions on events", "state")].iter().enumerate() {
         if has[j] {
             let b = case[j].concat();
-            switches.push(if j == 0 { format!("/* {note} */\nstatic boolean_T {name}_{f}(int_T {arg})\n{{\nswitch ({arg}) {{\n{b}default:\nreturn 1;\n}}\n}}\n") } else { format!("/* {note} */\nstatic void {name}_{f}(int_T {arg})\n{{\nswitch ({arg}) {{\n{b}default:\nbreak;\n}}\n}}\n") });
+            // With events, an action tells whether its place is still active.
+            let tells = sends && j < 6;
+            let b = if tells { b.replace("();\nbreak;\n", &format!("();\nreturn {name}_alive();\n")) } else { b };
+            let note = if tells && j > 0 { format!("{note}. Returns 0 if what they belong to is no longer active.") } else { note.to_string() };
+            switches.push(if j == 0 || tells { format!("/* {note} */\nstatic boolean_T {name}_{f}(int_T {arg})\n{{\nswitch ({arg}) {{\n{b}default:\nreturn 1;\n}}\n}}\n") } else { format!("/* {note} */\nstatic void {name}_{f}(int_T {arg})\n{{\nswitch ({arg}) {{\n{b}default:\nbreak;\n}}\n}}\n") });
         }
     }
     t.reset.clear();
@@ -502,7 +514,7 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
     let guard = |k: u8, w: &str| if sends { format!("{} = {k};\n{} = {w};\n", dw("guard"), dw("guard_at")) } else { String::new() };
     let alive = |then: &str| if sends { format!("if (!{name}_alive()) {{\n{then}}}\n") } else { String::new() };
     // An action, for the place `w`, guarded by `k` and `h`.
-    let call = |j: usize, f: &str, arg: &str, w: &str, k: u8, h: &str, stop: &str| if has[j] { format!("{at} = {w};\n{}{name}_{f}({arg});\n{}", guard(k, h), alive(stop)) } else { String::new() };
+    let call = |j: usize, f: &str, arg: &str, w: &str, k: u8, h: &str, stop: &str| if has[j] { format!("{at} = {w};\n{}{}", guard(k, h), if sends { format!("if (!{name}_{f}({arg})) {{\n{stop}}}\n") } else { format!("{name}_{f}({arg});\n") }) } else { String::new() };
     let mut head = format!("/*\n * The chart '{title}'. Its parts have numbers:\n");
     for q in 0..n {
         head += &format!(" *   {q} {}{}\n", quiet(&path(q)), match c.states[q].kind { Kind::State => "", Kind::Junction => " (junction)", Kind::History => " (history)", Kind::Box => " (box)", _ => " (function)" });
@@ -515,7 +527,7 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
         protos += &format!("static int_T {name}_flow(int_T group, int_T at, int_T *path, int_T *n);\n");
     }
     if has[2] && c.states.iter().any(|q| q.kind.func()) {
-        protos += &format!("static void {name}_then(int_T way);\n");
+        protos += &format!("static {} {name}_then(int_T way);\n", if sends { "boolean_T" } else { "void" });
     }
     if states {
         protos += &format!("static void {name}_enter_inside(int_T p);\n");
@@ -529,7 +541,7 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
         let next = list("next", c.trans.iter().map(|t| if c.states[t.to].kind == Kind::Junction { t.to as i64 } else { -1 }));
         let funcs = c.states.iter().any(|s| s.kind.func());
         let test = if has[0] { format!("{at} = at;\nif (!{name}_test(w)) {{\ncontinue;\n}}\n") } else { String::new() };
-        let kind = if sends && funcs { flags("function", (0..=n).map(|q| q < n && c.states[q].kind.func())) } else { String::new() };
+        let kind = if sends && funcs && has[1] { flags("function", (0..=n).map(|q| q < n && c.states[q].kind.func())) } else { String::new() };
         let mut act = call(1, "act", "w", "at", 1, "at", "return 3;\n");
         if !kind.is_empty() {
             act = act.replace(&format!("{} = 1;", dw("guard")), &format!("{} = !function[at];", dw("guard")));
@@ -593,10 +605,11 @@ pub fn block(g: &mut Gen, i: usize, k: &Machine) -> R<program::Code> {
         }
         fns.push(format!("/* Enter what the inside of a state, or the chart, begins with. */\nstatic void {name}_enter_inside(int_T p)\n{{\n{tables}{b}}}\n"));
         // Leaving.
-        let exit = if has[5] { format!("{at} = i;\n{}{name}_exit(i);\n", guard(1, "i")) } else { String::new() };
-        let off = if sends { format!("if ({on}[i]) {{\n{exit}if ({name}_alive()) {{\n{on}[i] = 0;\n}}\n}}\n") } else { format!("{exit}{on}[i] = 0;\n") };
-        // Without an exit action there is nothing the guard was set for.
-        let off = if sends && !has[5] { format!("{on}[i] = 0;\n") } else { off };
+        let off = match (has[5], sends) {
+            (true, true) => format!("if ({on}[i]) {{\n{at} = i;\n{}if ({name}_exit(i)) {{\n{on}[i] = 0;\n}}\n}}\n", guard(1, "i")),
+            (true, false) => format!("{at} = i;\n{name}_exit(i);\n{on}[i] = 0;\n"),
+            _ => format!("{on}[i] = 0;\n"),
+        };
         let moves = c.trans.iter().any(|t| t.from.is_some_and(|f| c.states[f].kind == Kind::State));
         if moves {
             fns.push(format!("/* Leave all states inside p, the last one first. */\nstatic void {name}_leave(int_T p)\n{{\n{kids}for (int_T k = first[p + 1] - 1; k >= first[p]; k--) {{\nconst int_T i = kids[k];\nif ({on}[i]) {{\n{name}_leave(i);\n{off}}}\n}}\n}}\n"));

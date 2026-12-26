@@ -69,6 +69,9 @@ impl Gen<'_> {
         if ["S-Function", "M-S-Function"].contains(&kind) {
             return self.fail(i, "S-functions are not supported in generated code. Use a MATLAB Function block or blocks of the library.");
         }
+        if nd.src.is_none() {
+            return self.fail(i, "physical networks are not supported in generated code. The block belongs to one; build the model from ordinary blocks instead.");
+        }
         if kind == "MATLABSystem" {
             return self.fail(i, "System objects are not supported in generated code. Use a MATLAB Function block.");
         }

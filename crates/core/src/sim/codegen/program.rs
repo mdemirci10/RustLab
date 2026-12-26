@@ -1004,15 +1004,19 @@ impl Gen<'_> {
     pub fn called(&mut self, c: &str) -> String {
         let name = |f: &str| f.split_once("*/\nstatic ").and_then(|f| f.1.split_once('(')).map_or(String::new(), |f| f.0.rsplit([' ', '*']).next().unwrap().to_string());
         let mut fns = std::mem::take(&mut self.fns);
+        // Announcing a function is no use of it.
+        let proto = |l: &str| l.starts_with("static ") && l.ends_with(");\n");
         loop {
-            let all = fns.concat() + c;
+            let all = fns.iter().flat_map(|f| f.split_inclusive('\n')).filter(|l| !proto(l)).collect::<String>() + c;
             let old = fns.len();
             fns.retain(|f| f.starts_with("/* One pass") || f.starts_with("/*\n * The chart") || all.matches(&format!("{}(", name(f))).count() > 1);
             if fns.len() == old {
                 break;
             }
         }
-        fns.iter().map(|f| format!("{f}\n")).collect()
+        let made: Vec<String> = fns.iter().map(|f| name(f)).collect();
+        let known = |l: &str| !proto(l) || made.iter().any(|m| l.contains(&format!(" {m}(")));
+        fns.iter().map(|f| f.split_inclusive('\n').filter(|l| known(l)).collect::<String>() + "\n").collect()
     }
     /// One step of the solver, from the slopes at its start.
     fn solver(&self, name: &str, minor: bool) -> String {
