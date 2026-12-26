@@ -58,6 +58,8 @@ pub struct Gen<'a> {
     pub name: Vec<String>,
     /// Declarations of parameters, their values, and what they are.
     pub p: Vec<(String, String, String)>,
+    /// The same as numbers: name, class, values.
+    pub tuned: Vec<(String, Class, Vec<f64>)>,
     params: HashMap<(usize, String), Named>,
     pub b: Vec<String>,
     pub u: Vec<String>,
@@ -70,6 +72,10 @@ pub struct Gen<'a> {
     /// Memory that is set once, whatever starts anew later.
     pub start: Vec<String>,
     lasts: HashSet<usize>,
+    /// S-functions, what the program must know of them, and what is done at its end.
+    pub sfuns: Vec<super::sfun::Source>,
+    pub outer: Vec<String>,
+    pub end: Vec<String>,
     /// Steps between samples of each rate, and the counter to start with.
     pub rates: Vec<(u64, u64)>,
     pub t0: f64,
@@ -217,7 +223,7 @@ impl<'a> Gen<'a> {
     pub fn new(it: &'a mut Interp, s: &'a Sim, m: &str) -> Gen<'a> {
         Gen {
             it, s, m: m.into(), used: Default::default(), at: vec![], name: vec![], p: vec![], params: Default::default(), b: vec![], u: vec![], y: vec![], x: vec![], dw: vec![], l: vec![], fns: vec![], start: vec![],
-            lasts: Default::default(), rates: vec![], t0: 0.0, tf: 0.0, h: 0.0, done: Default::default(), held: Default::default(), alive: vec![], columns: vec![],
+            lasts: Default::default(), tuned: vec![], sfuns: vec![], outer: vec![], end: vec![], rates: vec![], t0: 0.0, tf: 0.0, h: 0.0, done: Default::default(), held: Default::default(), alive: vec![], columns: vec![],
         }
     }
 }
@@ -347,6 +353,7 @@ impl Gen<'_> {
         let f = self.unique(&f);
         let list: Vec<String> = v.iter().map(|x| constant(*x, c)).collect();
         let (d, init) = if v.len() == 1 { (format!("{} {f};", ctype(c)), list[0].clone()) } else { (format!("{} {f}[{}];", ctype(c), v.len()), format!("{{ {} }}", wrapped(&list))) };
+        self.tuned.push((f.clone(), c, v.to_vec()));
         self.p.push((d, init, format!("{} of '{}'", n.replace('_', " "), quiet(&self.s.nodes[i].path))));
         let a = Named { name: format!("{}_P.{f}", self.m), n: v.len() };
         self.params.insert(key, a.clone());
@@ -395,7 +402,7 @@ impl Gen<'_> {
     pub fn slopes(&self, i: usize) -> Named {
         Named { name: format!("dx->{}", self.name[i]), n: self.s.nodes[i].x.len() }
     }
-    fn rate(&self, i: usize) -> Option<usize> {
+    pub fn rate(&self, i: usize) -> Option<usize> {
         match self.s.nodes[i].rate {
             Rate::Every(a, b) => self.s.rates.iter().position(|r| (r.0, r.1) == (a, b)),
             _ => None,
@@ -480,6 +487,18 @@ impl Gen<'_> {
             }
         }
         self.at = vec![String::new(); n];
+        // Outputs that are guessed in algebraic loops need a place of their own.
+        fn guesses(v: &[Item], o: &mut Vec<usize>) {
+            for x in v {
+                match x {
+                    Item::Loop { tears, .. } => o.extend(tears),
+                    Item::Repeat { items, .. } => guesses(items, o),
+                    Item::Node(_) => {}
+                }
+            }
+        }
+        let mut guessed = vec![];
+        guesses(&self.s.order, &mut guessed);
         // Slices and wires come after what they show, except in loops of delays.
         for i in 0..n {
             let nd = &self.s.nodes[i];
@@ -506,7 +525,7 @@ impl Gen<'_> {
                     format!("{m}_Y.{name}")
                 }
                 Op::Slice(_) | Op::Sink | Op::Write(_) | Op::Gate { .. } => String::new(),
-                Op::Wire if self.wire(i, shown[i], free) => String::new(),
+                Op::Wire if self.wire(i, shown[i], free) && !guessed.contains(&i) => String::new(),
                 Op::Store(..) => {
                     let f = self.unique(&format!("{name}_store"));
                     self.dw.push(declare(ty, &f));
@@ -587,25 +606,10 @@ impl Gen<'_> {
         let mut o = String::new();
         for x in items {
             match x {
-                Item::Node(i) => {
-                    let (i, c) = (*i, &codes[*i]);
-                    let nd = &self.s.nodes[i];
-                    let hit = self.hit(i);
-                    if let Some(g) = nd.gate.filter(|g| !c.reset.is_empty() && nd.unit.is_none_or(|u| self.s.nodes[*g].unit == Some(u))) {
-                        v.push(Piece { gate: nd.gate, hit: String::new(), on: format!("if ({}) {{\n{}}}\n", self.anew(g), c.reset), off: String::new() });
-                    }
-                    let off = match &nd.op {
-                        Op::Out { reset: true, first } if nd.gate.is_some() => self.first(i, first),
-                        Op::Gate { .. } => format!("{} = 0;\n{} = 0;\n", self.runs(i), self.anew(i)),
-                        _ => String::new(),
-                    };
-                    let on = self.note(i, &c.major);
-                    v.push(Piece { gate: nd.gate, hit: if c.always || c.major.is_empty() { String::new() } else { hit }, on, off });
-                }
-                Item::Loop { order, .. } => {
-                    let mut p: Vec<&str> = order.iter().map(|i| self.s.nodes[*i].path.as_str()).collect();
-                    p.dedup();
-                    return err_id("RTW:codegen:AlgLoop", format!("Code cannot be generated for an algebraic loop. It contains '{}'. Put a Unit Delay or Memory block into the loop.", p.join("', '")));
+                Item::Node(i) => self.pieces(*i, codes, &mut v),
+                Item::Loop { order, tears } => {
+                    o += &self.join(std::mem::take(&mut v));
+                    o += &self.circle(order, tears, codes)?;
                 }
                 Item::Repeat { unit, items, nodes } => {
                     o += &self.join(std::mem::take(&mut v));
@@ -614,6 +618,129 @@ impl Gen<'_> {
             }
         }
         Ok(o + &self.join(v))
+    }
+    /// The code of one block at a major step.
+    fn pieces(&mut self, i: usize, codes: &[Code], v: &mut Vec<Piece>) {
+        let c = &codes[i];
+        let nd = &self.s.nodes[i];
+        let hit = self.hit(i);
+        if let Some(g) = nd.gate.filter(|g| !c.reset.is_empty() && nd.unit.is_none_or(|u| self.s.nodes[*g].unit == Some(u))) {
+            v.push(Piece { gate: nd.gate, hit: String::new(), on: format!("if ({}) {{\n{}}}\n", self.anew(g), c.reset), off: String::new() });
+        }
+        let off = match &nd.op {
+            Op::Out { reset: true, first } if nd.gate.is_some() => self.first(i, first),
+            Op::Gate { .. } => format!("{} = 0;\n{} = 0;\n", self.runs(i), self.anew(i)),
+            _ => String::new(),
+        };
+        let on = self.note(i, &c.major);
+        v.push(Piece { gate: nd.gate, hit: if c.always || c.major.is_empty() { String::new() } else { hit }, on, off });
+    }
+    /// The code of one block between major steps.
+    fn between(&self, i: usize, codes: &[Code]) -> Piece {
+        let c = &codes[i];
+        Piece { gate: self.s.nodes[i].gate, hit: String::new(), on: self.note(i, c.minor.as_ref().unwrap_or(&c.major)), off: String::new() }
+    }
+    fn circle_name(&self, order: &[usize]) -> String {
+        format!("{}_loop{}", self.m, order.iter().min().unwrap_or(&0))
+    }
+    /// An algebraic loop: Newton's method on some outputs, as in the simulation.
+    fn circle(&mut self, order: &[usize], tears: &[usize], codes: &[Code]) -> R<String> {
+        let mut p: Vec<String> = order.iter().map(|i| quiet(&self.s.nodes[*i].path)).collect();
+        p.dedup();
+        let list = p.join("', '");
+        let mut place = vec![];
+        for i in tears {
+            for l in leaves(&self.s.ty[*i]) {
+                if l.class != Class::Double || matches!(self.s.nodes[*i].op, Op::Slice(_)) {
+                    return err_id("RTW:codegen:AlgLoop", format!("Code cannot be generated for an algebraic loop through a signal that is not of type double, or an element of a bus. It contains '{list}'. Put a Unit Delay or Memory block into the loop."));
+                }
+                place.push((*i, Named { name: format!("{}{}", self.at[*i], l.path), n: l.n }));
+            }
+        }
+        let n: usize = place.iter().map(|q| q.1.n).sum();
+        let name = self.circle_name(order);
+        let copy = |only: Option<usize>, f: &dyn Fn(&str, &str) -> String| {
+            let (mut o, mut k) = (String::new(), 0);
+            for (i, q) in &place {
+                if only.is_none_or(|w| w == *i) {
+                    o += &if q.n == 1 { f(&q.name, &k.to_string()) } else { looped(q.n, "i", &f(&q.at("i"), &if k == 0 { "i".to_string() } else { format!("i + {k}") })) };
+                }
+                k += q.n;
+            }
+            o
+        };
+        let need = self.followers();
+        let (mut major, mut minor) = (vec![], vec![]);
+        for i in order {
+            self.pieces(*i, codes, &mut major);
+            if need[*i] {
+                minor.push(self.between(*i, codes));
+            }
+            if tears.contains(i) {
+                let on = copy(Some(*i), &|y, k| format!("r[{k}] = {y} - z[{k}];\n{y} = z[{k}];\n"));
+                for v in [&mut major, &mut minor] {
+                    v.push(Piece { gate: None, hit: String::new(), on: on.clone(), off: String::new() });
+                }
+            }
+        }
+        let (major, minor) = (self.join(major), self.join(minor));
+        let body = if self.s.nx == 0 || major == minor { format!("(void)major;\n{major}") } else { format!("if (major != 0) {{\n{major}}} else {{\n{minor}}}\n") };
+        let guess = copy(None, &|y, k| format!("{y} = z[{k}];\n"));
+        let start = copy(None, &|y, k| format!("z[{k}] = {y};\n"));
+        let each = |t: &str| if n == 1 { t.replace("[i]", "[0]").replace("[i + 1 * c]", "[c]") } else { looped(n, "i", t) };
+        let near = each("near = near && fabs(r[i]) <= 1e-10 * fmax(fabs(z[i]), 1.0);\n");
+        let f = format!(
+            "/* Once through the algebraic loop of '{list}': r tells by how much the outputs differ from z */
+static void {name}_pass(const real_T *z, real_T *r, int_T major)
+{{
+{guess}{body}}}
+
+/* Newton's method on the algebraic loop */
+static void {name}(int_T major)
+{{
+real_T z[{n}], q[{n}], r[{n}], v[{n}], s[{n}], a[{size}];
+boolean_T odd = 0;
+{start}{}if (odd) {{
+{}}}
+{name}_pass(z, r, major);
+for (int_T turn = 0; turn <= 60; turn++) {{
+real_T part = 1.0, old = 0.0;
+boolean_T near = 1;
+{near}if (near) {{
+return;
+}}
+for (int_T c = 0; c < {n}; c++) {{
+const real_T h = 1e-7 * fmax(fabs(z[c]), 1.0);
+{}q[c] += h;
+{name}_pass(q, v, major);
+{}}}
+{}rt_solve(a, s, {n}, 1);
+for (;;) {{
+real_T sum = 0.0;
+{}{name}_pass(q, v, major);
+{}if (sum < old || part < 1e-3) {{
+break;
+}}
+part = part / 2.0;
+}}
+{}}}
+rt_fail(\"The algebraic loop containing '{}' could not be solved.\");
+}}
+
+",
+            each("odd = odd || !isfinite(z[i]);\n"),
+            each("z[i] = 0.0;\n"),
+            each("q[i] = z[i];\n"),
+            each(&format!("a[i + {n} * c] = (v[i] - r[i]) / h;\n")),
+            each("s[i] = -r[i];\nold += r[i] * r[i];\n"),
+            each("q[i] = z[i] + part * s[i];\n"),
+            each("sum += v[i] * v[i];\n"),
+            each("z[i] = q[i];\nr[i] = v[i];\n"),
+            quiet(&self.s.nodes[order[0]].path),
+            size = n * n,
+        );
+        self.fns.push(f);
+        Ok(format!("{name}(1);\n"))
     }
     /// Set the output to its first value.
     pub fn first(&mut self, i: usize, v: &[f64]) -> String {
@@ -736,9 +863,10 @@ impl Gen<'_> {
     }
     fn minors(&mut self, codes: &[Code]) -> String {
         let need = self.followers();
-        let v: Vec<Piece> = self.s.order.iter().filter_map(|x| if let Item::Node(i) = x { Some(*i) } else { None }).filter(|i| need[*i]).map(|i| {
-            let c = &codes[i];
-            Piece { gate: self.s.nodes[i].gate, hit: String::new(), on: self.note(i, c.minor.as_ref().unwrap_or(&c.major)), off: String::new() }
+        let v: Vec<Piece> = self.s.order.iter().filter_map(|x| match x {
+            Item::Node(i) if need[*i] => Some(self.between(*i, codes)),
+            Item::Loop { order, .. } if order.iter().any(|i| need[*i]) => Some(Piece { gate: None, hit: String::new(), on: format!("{}(0);\n", self.circle_name(order)), off: String::new() }),
+            _ => None,
         }).collect();
         self.join(v)
     }
@@ -797,10 +925,13 @@ pub struct Program {
     pub t0: f64,
     pub tf: f64,
     pub h: f64,
+    pub sfuns: Vec<super::sfun::Source>,
+    pub tuned: Vec<(String, Class, Vec<f64>)>,
 }
 
-/// Generate the code of a model that the engine has prepared.
-pub fn generate(it: &mut Interp, s: &Sim, m: &str) -> R<Program> {
+/// Generate the code of a model that the engine has prepared. With `seen`, the outputs of
+/// these nodes and the states go to `rl_row` at each step.
+pub fn generate(it: &mut Interp, s: &Sim, m: &str, seen: Option<&[usize]>) -> R<Program> {
     let get = |n: &str| s.step_setting(n);
     let (t0, tf) = (get("StartTime")?.unwrap_or(0.0), get("StopTime")?.unwrap_or(10.0));
     if !(tf >= t0) || !t0.is_finite() {
@@ -849,7 +980,26 @@ pub fn generate(it: &mut Interp, s: &Sim, m: &str) -> R<Program> {
         }
     }
     let mut out = g.outputs(&s.order, &codes)?;
-    out += &g.logs();
+    out += &match seen {
+        None => g.logs(),
+        Some(v) => {
+            let (mut o, mut k) = (String::new(), 0);
+            for i in v {
+                for l in leaves(&s.ty[*i]) {
+                    let e = Named { name: format!("{}{}", g.at[*i], l.path), n: l.n }.at("i");
+                    let to = if l.n == 1 { k.to_string() } else { format!("i + {k}") };
+                    o += &looped(l.n, "i", &format!("rl_row[{to}] = {}{e};\n", if l.class == Class::Double { "" } else { "(real_T)" }));
+                    k += l.n;
+                }
+            }
+            for i in (0..s.nodes.len()).filter(|i| !s.nodes[*i].x.is_empty()) {
+                let x = g.states(i);
+                o += &looped(x.n, "i", &format!("rl_row[{}] = {};\n", if x.n == 1 { k.to_string() } else { format!("i + {k}") }, x.at("i")));
+                k += x.n;
+            }
+            o
+        }
+    };
     for n in &s.stops {
         let k = s.nodes[*n].ins[0];
         let e = g.read(k, "i");
@@ -937,6 +1087,7 @@ impl Gen<'_> {
             c += &format!("{d}\n");
         }
         c += &format!("RT_{m}_T {m}_M;\n\n");
+        c += &self.outer.concat();
         let head = std::mem::take(&mut c);
         let time = format!("{} + (real_T){m}_M.tick * {up}_STEP", if self.t0 == 0.0 { "0.0".to_string() } else { format!("{up}_START") }).replace("0.0 + ", "");
         c += &format!("/* Outputs of all blocks at the present time */\nstatic void {m}_outputs(void)\n{{\n{out}}}\n\n");
@@ -989,7 +1140,7 @@ impl Gen<'_> {
         for k in 0..slots {
             c += &format!("if (++{m}_M.count[{k}] >= {}U) {{\n{m}_M.count[{k}] = 0;\n}}\n", self.rates[k].0);
         }
-        c += &format!("}}\n\nvoid {m}_terminate(void)\n{{\n}}\n");
+        c += &format!("}}\n\nvoid {m}_terminate(void)\n{{\n{}}}\n", self.end.concat());
         let body = self.called(&c) + &c;
         c = head + &super::runtime::parts(&body, &format!("{m}_M.error")) + &body;
         let data = if p.is_empty() { String::new() } else {
@@ -998,7 +1149,7 @@ impl Gen<'_> {
         };
         let inputs = s.nodes.iter().enumerate().filter_map(|(i, n)| if let Op::External { port } = n.op { Some((port, i)) } else { None }).collect::<std::collections::BTreeMap<_, _>>();
         let inputs = inputs.values().map(|i| (self.at[*i].clone(), self.len(*i))).collect();
-        Program { header: pretty(&header), code: pretty(&c), data: pretty(&data), columns: self.columns, inputs, t0: self.t0, tf: self.tf, h: self.h }
+        Program { header: pretty(&header), code: pretty(&c), data: pretty(&data), columns: self.columns, inputs, t0: self.t0, tf: self.tf, h: self.h, sfuns: self.sfuns, tuned: self.tuned }
     }
     /// The functions that something calls.
     pub fn called(&mut self, c: &str) -> String {

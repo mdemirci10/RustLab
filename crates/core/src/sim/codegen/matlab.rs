@@ -50,6 +50,8 @@ pub(in crate::sim) enum V {
     Str(Rc<str>),
     Struct(Vec<(Rc<str>, V)>),
     Fun(Rc<Lambda>),
+    /// A cell array: its elements are known one by one and never change.
+    Cell(Vec<usize>, Rc<Vec<V>>),
     Colon,
 }
 pub(in crate::sim) enum Lambda {
@@ -85,6 +87,8 @@ struct Frame {
     outs: Vec<Rc<str>>,
     /// Types at the first way out.
     result: Option<Vec<Ty>>,
+    /// Outputs that are the same constant at every way out.
+    same: Vec<Option<Rc<Tensor>>>,
     counts: (usize, usize),
     func: usize,
     name: String,
@@ -99,6 +103,7 @@ struct Frame {
 pub struct Made {
     pub name: String,
     pub outs: Vec<Ty>,
+    same: Vec<Option<Rc<Tensor>>>,
 }
 pub(in crate::sim) struct Tr<'g, 'a> {
     pub g: &'g mut Gen<'a>,
@@ -188,6 +193,14 @@ fn ty_of(v: &V) -> Ty {
         _ => Ty::new(vec![0, 0], Class::Char),
     }
 }
+/// A cell array and everything in it, or the value itself.
+fn elements(v: &V) -> Vec<&V> {
+    let mut o = vec![v];
+    if let V::Cell(_, c) = v {
+        c.iter().for_each(|v| o.extend(elements(v)));
+    }
+    o
+}
 fn ty_text(t: &Ty) -> String {
     if t.bus.is_some() { "struct".into() } else { format!("{}{} {}", dims_str(&t.dims, "x"), if t.complex { " complex" } else { "" }, t.class.name()) }
 }
@@ -254,7 +267,7 @@ fn merge(a: &Env, b: &Env) -> Env {
         }
         let s = match (a.get(n), b.get(n)) {
             (Some(x), Some(y)) => {
-                let fun = |v: &V| match v { V::Fun(f) => Rc::as_ptr(f) as *const u8 as usize, V::Str(s) => s.as_ptr() as usize, _ => 0 };
+                let fun = |v: &V| match v { V::Fun(f) => Rc::as_ptr(f) as *const u8 as usize, V::Str(s) => s.as_ptr() as usize, V::Cell(_, c) => c.as_ptr() as usize, _ => 0 };
                 if x.ty != y.ty || x.lazy != y.lazy && x.def > 0 && y.def > 0 || fun(&x.v) != fun(&y.v) || x.home != y.home {
                     Slot { def: 0, ..x.clone() }
                 } else {
@@ -308,8 +321,36 @@ fn assigned(b: &Block, o: &mut Vec<Rc<str>>) {
         }
     }
 }
+/// Whether elements of cell arrays are used here, and whether a loop is left or cut short.
+fn braces(b: &Block) -> (bool, bool) {
+    let mut o = (false, false);
+    let see = |e: &Expr| e.text().contains('{');
+    for s in b {
+        match &s.kind {
+            StmtKind::Expr(e, _) | StmtKind::While(e, _) | StmtKind::For(_, e, _) | StmtKind::Switch(e, ..) => o.0 |= see(e),
+            StmtKind::Assign(l, e, _) => {
+                o.0 |= see(e) || l.iter().any(|l| matches!(l, LValue::Var(_, a) if a.iter().any(|a| matches!(a, Accessor::Brace(_)))));
+            }
+            StmtKind::If(v, _) => o.0 |= v.iter().any(|v| see(&v.0)),
+            StmtKind::Break | StmtKind::Continue => o.1 = true,
+            _ => {}
+        }
+        let inner: Vec<&Block> = match &s.kind {
+            StmtKind::If(v, e) | StmtKind::Switch(_, v, e) => v.iter().map(|x| &x.1).chain(e).collect(),
+            StmtKind::While(_, b) | StmtKind::For(_, _, b) => vec![b],
+            _ => vec![],
+        };
+        for b in inner {
+            let (x, y) = braces(b);
+            o = (o.0 || x, o.1 || y);
+        }
+    }
+    o
+}
 /// Functions without side effects that the interpreter can compute from constants.
 const PURE: &str = " sin cos tan sec csc cot asin acos atan sinh cosh tanh asinh acosh atanh sind cosd tand asind acosd atand exp expm1 log log2 log10 log1p sqrt cbrt gamma gammaln erf erfc deg2rad rad2deg floor ceil fix round sign abs real imag conj angle complex mod rem idivide atan2 atan2d hypot nthroot factorial gcd lcm nchoosek bitand bitor bitxor bitshift bitget sum prod mean median var std range any all nnz max min cumsum cumprod diff find sort double single int8 int16 int32 int64 uint8 uint16 uint32 uint64 logical cast isnan isinf isfinite xor and or not plus minus times rdivide ldivide mtimes mrdivide mldivide power mpower uminus uplus transpose ctranspose eq ne lt le gt ge zeros ones eye true false pi eps Inf inf NaN nan e i j realmax realmin intmax intmin flintmax linspace logspace colon repmat reshape permute squeeze circshift fliplr flipud flip rot90 diag triu tril kron horzcat vertcat cat size numel length ndims isempty isscalar isvector isrow iscolumn ismatrix issquare isreal isnumeric islogical isfloat isinteger ischar isa isequal strcmp strcmpi class dot cross norm det inv trace rank polyval polyfit interp1 toeplitz hankel magic hilb vander meshgrid ndgrid expm sub2ind ind2sub cumtrapz trapz conv deconv roots poly primes isprime unique ismember fft ifft pinv null orth chol lu qr eig svd numel strlength num2str upper lower bartlett blackman boxcar chebwin hamming hann kaiser triang ";
+/// Functions of the library that give something else each time, or that show something.
+const IMPURE: &str = " awgn wgn randsrc randerr randseed datetime now date clock today tic toc timeit tempname tempdir getenv pwd ";
 /// Those that look only at the size and class of numbers.
 const SHAPE: &str = " size numel length ndims isempty isscalar isvector isrow iscolumn ismatrix issquare isreal isnumeric islogical isfloat isinteger ischar isa class isstruct iscell isstring ";
 /// Those that only move elements around.
@@ -374,6 +415,7 @@ impl Tr<'_, '_> {
                 V::Struct(o)
             }
             Value::Func(f) => V::Fun(self.lambda(f)?),
+            Value::Cell(c) => V::Cell(c.dims.clone(), Rc::new(c.data.iter().map(|v| self.from_value(v)).collect::<R<_>>()?)),
             v => return self.fail(&format!("values of type '{}' are not supported in generated code.", v.class_name())),
         })
     }
@@ -394,6 +436,7 @@ impl Tr<'_, '_> {
         match v {
             V::Num(n) => n.konst.as_ref().map(|t| Value::Num(t.clone())),
             V::Str(s) => Some((**s).into()),
+            V::Cell(d, c) => Some(Arr::new(d.clone(), c.iter().map(|v| self.known(v)).collect::<Option<Vec<_>>>()?).into()),
             _ => None,
         }
     }
@@ -589,7 +632,7 @@ impl Tr<'_, '_> {
             return self.set_home(n, h, want, v);
         }
         let slot = match &v {
-            V::Fun(_) | V::Str(_) => Slot { v, ty, def: 2, lazy: true, home: None },
+            V::Fun(_) | V::Str(_) | V::Cell(..) => Slot { v, ty, def: 2, lazy: true, home: None },
             V::Colon => return self.fail("':' is no value."),
             V::Num(k) if k.konst.is_some() && self.f.nest == 0 => Slot { v, ty, def: 2, lazy: true, home: None },
             _ => {
@@ -761,7 +804,7 @@ impl Tr<'_, '_> {
     }
     /// Make the C function of a piece.
     pub(in crate::sim) fn made(&mut self, u: &Rc<UserFunc>, args: &[V], nout: usize) -> R<Made> {
-        self.translate(u, Rc::as_ptr(&u.def) as usize, args, nout)
+        self.translate(u, Rc::as_ptr(&u.def) as usize, args, args.len(), nout)
     }
 
     // ---- expressions ----
@@ -1128,6 +1171,9 @@ impl Tr<'_, '_> {
                 let mut more = std::mem::replace(&mut self.f.out, old);
                 if x == "1" || x == "0" {
                     self.emit(&more);
+                    if y == "1" || y == "0" {
+                        return self.known_truth(y == "1");
+                    }
                     return Ok(V::Num(Num::new(vec![1, 1], Class::Logical, Rc::new(move |_| y.clone()))));
                 }
                 let mut o = Num::new(vec![1, 1], Class::Logical, Rc::new(|_| String::new()));
@@ -1180,7 +1226,7 @@ impl Tr<'_, '_> {
                                     return Ok(V::Num(Num::new(vec![1, 1], Class::Logical, Rc::new(move |_| format!("!{f}")))));
                                 }
                             }
-                            let args = args.iter().map(|e| self.eval(e)).collect::<R<Vec<_>>>()?;
+                            let args = self.args(args)?;
                             return self.call(n, args, 1)?.into_iter().next().map_or_else(|| self.fail(&format!("'{n}' gives no value.")), Ok);
                         }
                     }
@@ -1212,7 +1258,28 @@ impl Tr<'_, '_> {
                 let u = self.f.ctx.as_ref().and_then(|c| c.funcs.borrow().get(n).cloned());
                 V::Fun(Rc::new(Lambda::Named(n.clone(), u)))
             }
-            Expr::Cell(_) | Expr::Brace(..) => return self.fail("cell arrays are not supported in generated code."),
+            Expr::Cell(rows) => {
+                let w = rows.first().map_or(0, |r| r.len());
+                if rows.iter().any(|r| r.len() != w) {
+                    return self.fail("the rows of a cell array have different lengths.");
+                }
+                let mut o = vec![];
+                for k in 0..w {
+                    for r in rows {
+                        let v = self.eval(&r[k])?;
+                        o.push(self.frozen(v)?);
+                    }
+                }
+                V::Cell(vec![rows.len(), w], Rc::new(o))
+            }
+            Expr::Brace(a, args) => {
+                let v = self.eval(a)?;
+                let mut o = self.pick(v, args)?.1;
+                if o.len() != 1 {
+                    return self.fail("one element of a cell array must be chosen here.");
+                }
+                o.remove(0)
+            }
             Expr::DynField(..) | Expr::Super(..) => return self.fail(&format!("'{}' is not supported in generated code.", e.text())),
         })
     }
@@ -1358,6 +1425,46 @@ impl Tr<'_, '_> {
         }
         format!("rt_index({}, {len})", n.d("0"))
     }
+    /// Arguments of a call; `c{:}` stands for several.
+    fn args(&mut self, args: &[Expr]) -> R<Vec<V>> {
+        let mut o = vec![];
+        for e in args {
+            match e {
+                Expr::Brace(a, k) => {
+                    let v = self.eval(a)?;
+                    o.extend(self.pick(v, k)?.1);
+                }
+                e => o.push(self.eval(e)?),
+            }
+        }
+        Ok(o)
+    }
+    /// A value that does not follow later changes of variables.
+    fn frozen(&mut self, v: V) -> R<V> {
+        Ok(match v {
+            V::Num(n) if n.konst.is_none() && n.len() > 0 => V::Num(self.tmp(&n)),
+            V::Struct(f) => V::Struct(f.into_iter().map(|(n, v)| Ok((n, self.frozen(v)?))).collect::<R<_>>()?),
+            V::Colon => return self.fail("':' cannot be stored in a cell array."),
+            v => v,
+        })
+    }
+    /// The places that constant subscripts choose from `n` elements.
+    fn places(&mut self, dims: &[usize], args: &[Expr]) -> R<(Vec<usize>, Vec<usize>)> {
+        let subs = self.subs(dims, args)?;
+        let Some(a) = subs.iter().map(|s| if let V::Colon = s { Some(":".into()) } else { self.known(s) }).collect::<Option<Vec<Value>>>() else {
+            return self.fail("elements of a cell array must be chosen by constants in generated code.");
+        };
+        let all = Value::Num(Rc::new(Tensor::new(dims.to_vec(), (0..dims.iter().product::<usize>()).map(|k| k as f64).collect())));
+        let r = self.g.it.index_value(&all, &a).or_else(|e| self.fail(&e.msg))?;
+        let t = r.tensor()?;
+        Ok((t.dims.clone(), t.re.iter().map(|v| *v as usize).collect()))
+    }
+    /// Elements of a cell array.
+    fn pick(&mut self, v: V, args: &[Expr]) -> R<(Vec<usize>, Vec<V>)> {
+        let V::Cell(d, c) = v else { return self.fail("braces are for cell arrays only.") };
+        let (d, k) = self.places(&d, args)?;
+        Ok((d, k.into_iter().map(|k| c[k].clone()).collect()))
+    }
     fn subs(&mut self, dims: &[usize], args: &[Expr]) -> R<Vec<V>> {
         let mut o = vec![];
         for (k, e) in args.iter().enumerate() {
@@ -1436,10 +1543,14 @@ impl Tr<'_, '_> {
         let n = match v {
             V::Num(n) => n,
             V::Fun(f) => {
-                let a = args.iter().map(|e| self.eval(e)).collect::<R<Vec<_>>>()?;
+                let a = self.args(args)?;
                 return self.apply(&f, a, 1)?.into_iter().next().map_or_else(|| self.fail("the function gives no value."), Ok);
             }
             v if args.is_empty() => return Ok(v),
+            V::Cell(..) => {
+                let (d, c) = self.pick(v, args)?;
+                return Ok(V::Cell(d, Rc::new(c)));
+            }
             V::Struct(_) => {
                 let s = self.subs(&[1, 1], args)?;
                 if s.iter().all(|s| matches!(s, V::Num(n) if n.value() == Some(1.0))) {
@@ -1658,7 +1769,7 @@ impl Tr<'_, '_> {
                 let r = match &**body {
                     // A call may give several values, or none.
                     Expr::Index(a, args) if nout > 1 => match &**a {
-                        Expr::Ident(n) if !self.f.env.contains_key(n) => args.iter().map(|e| self.eval(e)).collect::<R<Vec<_>>>().and_then(|a| self.call(n, a, nout)),
+                        Expr::Ident(n) if !self.f.env.contains_key(n) => self.args(args).and_then(|a| self.call(n, a, nout)),
                         _ => self.eval(body).map(|v| vec![v]),
                     },
                     _ => self.eval(body).map(|v| vec![v]),
@@ -1690,6 +1801,12 @@ impl Tr<'_, '_> {
             return Ok(v);
         }
         match found {
+            // Constants are computed right away.
+            Some(_) if nout > 0 && !IMPURE.contains(&format!(" {n} ")) && args.iter().all(|v| self.known(v).is_some()) => {
+                let a = args.iter().map(|v| self.known(v).unwrap()).collect();
+                let r = self.g.it.call(n, a, nout).or_else(|e| self.fail(&e.msg))?;
+                r.iter().map(|v| self.from_value(v)).collect()
+            }
             // Functions of the library that are themselves programs.
             Some(u) => self.user(&u, args, nout, &[]).map_err(|e| MError::new(&e.id, format!("{} It is needed for the function '{n}'.", e.msg))),
             None => self.fail(&format!("the function '{n}' is not supported in generated code.")),
@@ -1699,8 +1816,18 @@ impl Tr<'_, '_> {
     /// Results of the wanted types go straight to the places in `dst`.
     pub fn user(&mut self, u: &Rc<UserFunc>, args: Vec<V>, nout: usize, dst: &[Option<(String, Ty)>]) -> R<Vec<V>> {
         let d = u.def.clone();
-        if args.len() > d.params.len() || d.params.last().is_some_and(|p| &**p == "varargin") || d.outs.last().is_some_and(|p| &**p == "varargout") {
-            return self.fail(&format!("'{}' is called with too many arguments, or with a variable number of them.", d.name));
+        let count = args.len();
+        let mut args = args;
+        if d.params.last().is_some_and(|p| &**p == "varargin") {
+            // What is too many goes into a cell array.
+            let n = d.params.len() - 1;
+            if args.len() >= n {
+                let rest = args.split_off(n).into_iter().map(|v| self.frozen(v)).collect::<R<Vec<_>>>()?;
+                args.push(V::Cell(vec![1, rest.len()], Rc::new(rest)));
+            }
+        }
+        if args.len() > d.params.len() || d.outs.last().is_some_and(|p| &**p == "varargout") {
+            return self.fail(&format!("'{}' is called with too many arguments, or gives a variable number of outputs.", d.name));
         }
         if nout > d.outs.len() {
             return self.fail(&format!("'{}' does not have {nout} outputs.", d.name));
@@ -1713,9 +1840,10 @@ impl Tr<'_, '_> {
         if self.stack.contains(&id) {
             return self.fail(&format!("'{}' calls itself; recursion is not supported in generated code.", d.name));
         }
-        let mut key = format!("{id}:{nout}");
-        for a in &args {
+        let mut key = format!("{id}:{nout}:{count}");
+        for a in args.iter().flat_map(elements) {
             key += &match a {
+                V::Cell(d, _) => format!(",{{{d:?}"),
                 V::Num(n) if n.konst.as_ref().is_some_and(|t| small(t)) => format!(",={}{:?}", n.class.name(), n.konst.as_ref().map(|t| (t.re[0].to_bits(), t.imag(0).to_bits()))),
                 V::Num(_) => format!(",{}", ty_text(&ty_of(a))),
                 V::Struct(_) => format!(",{:?}", parts(&ty_of(a))),
@@ -1734,14 +1862,14 @@ impl Tr<'_, '_> {
         let made = match self.g.done.get(&key) {
             Some(m) => m.clone(),
             None => {
-                let m = self.translate(u, id, &args, nout)?;
+                let m = self.translate(u, id, &args, count, nout)?;
                 self.g.done.insert(key, m.clone());
                 m
             }
         };
         // The call itself.
         let mut list = vec![];
-        for a in args.iter().filter(|a| !matches!(a, V::Num(n) if n.konst.as_ref().is_some_and(|t| small(t)))) {
+        for a in args.iter().flat_map(elements).filter(|a| !matches!(a, V::Num(n) if n.konst.as_ref().is_some_and(|t| small(t)))) {
             for (path, t) in parts(&ty_of(a)) {
                 let Some(n) = leaf(a, &path) else { continue };
                 if n.len() == 0 {
@@ -1797,6 +1925,11 @@ impl Tr<'_, '_> {
             r.push(gather(t, &mut v.into_iter()));
         }
         self.emit(&format!("{}({});\n", made.name, list.join(", ")));
+        for (r, t) in r.iter_mut().zip(&made.same) {
+            if let Some(t) = t.as_ref().filter(|t| t.re.len() <= 16) {
+                *r = V::Num(self.konst((**t).clone()));
+            }
+        }
         Ok(r)
     }
     /// Text that tells handles of functions apart.
@@ -1810,12 +1943,12 @@ impl Tr<'_, '_> {
         }
     }
     /// Write a C function for these types of arguments.
-    fn translate(&mut self, u: &Rc<UserFunc>, id: usize, args: &[V], nout: usize) -> R<Made> {
+    fn translate(&mut self, u: &Rc<UserFunc>, id: usize, args: &[V], count: usize, nout: usize) -> R<Made> {
         let d = u.def.clone();
         let piece = self.host.as_ref().and_then(|h| h.piece(id));
         let base = if let Some(p) = &piece { p.name.clone() } else if self.f.name.is_empty() { format!("{}_{}", self.g.name[self.i], d.name) } else { d.name.to_string() };
         let name = self.g.unique(&base);
-        let mut f = Frame { live: true, ctx: Some(u.ctx.clone()), counts: (args.len(), nout), func: id, name: d.name.to_string(), ..Default::default() };
+        let mut f = Frame { live: true, ctx: Some(u.ctx.clone()), counts: (count, nout), func: id, name: d.name.to_string(), ..Default::default() };
         f.outs = d.outs.iter().take(piece.as_ref().map_or(nout.max(1), |p| p.outs)).cloned().collect();
         let old = std::mem::replace(&mut self.f, f);
         let ends = std::mem::take(&mut self.ends);
@@ -1841,39 +1974,7 @@ impl Tr<'_, '_> {
         let mut list = vec![];
         let mut given = vec![];
         for (n, a) in d.params.iter().zip(args) {
-            let v = match a {
-                V::Num(k) if k.konst.as_ref().is_some_and(|t| small(t)) => {
-                    let t = (**k.konst.as_ref().unwrap()).clone();
-                    V::Num(self.konst(t))
-                }
-                V::Num(_) | V::Struct(_) => {
-                    let ty = ty_of(a);
-                    let mut v = vec![];
-                    for (path, t) in parts(&ty) {
-                        let c = self.unique(&std::iter::once(n.to_string()).chain(path.iter().cloned()).collect::<Vec<_>>().join("_"));
-                        let to = if t.complex { (format!("{c}_re"), format!("{c}_im")) } else { (c, String::new()) };
-                        for c in [&to.0, &to.1].into_iter().filter(|c| !c.is_empty() && t.numel() > 0) {
-                            list.push(if t.numel() == 1 { format!("{} {c}", ctype(t.class)) } else { format!("const {} *{c}", ctype(t.class)) });
-                            given.push(c.clone());
-                        }
-                        v.push((path, V::Num(Self::stored(to.0, to.1, &t))));
-                    }
-                    gather(&ty, &mut v.into_iter())
-                }
-                V::Fun(f) => match &**f {
-                    // Its constants belong to the calling function.
-                    Lambda::Anon(q, b, c) => {
-                        let mut o = vec![];
-                        for (n, v) in c {
-                            let k = self.known(v).unwrap_or(Value::empty());
-                            o.push((n.clone(), self.from_value(&k)?));
-                        }
-                        V::Fun(Rc::new(Lambda::Anon(q.clone(), b.clone(), o)))
-                    }
-                    _ => a.clone(),
-                },
-                v => v.clone(),
-            };
+            let v = self.param(n, a, &mut list, &mut given)?;
             self.f.env.insert(n.clone(), Slot { ty: ty_of(&v), v, def: 2, lazy: true, home: None });
         }
         // Arguments that are changed get a place of their own.
@@ -1902,7 +2003,50 @@ impl Tr<'_, '_> {
         let head = note.map_or(format!("Function {} of '{of}'", d.name), |n| quiet(&n));
         let text = format!("/* {head} */\nstatic {ret} {name}({})\n{{\n{decls}{unused}{body}}}\n", if list.is_empty() { "void".to_string() } else { list.join(", ") });
         self.g.fns.push(text);
-        Ok(Made { name, outs })
+        Ok(Made { name, outs, same: f.same })
+    }
+    /// What an argument is called inside of the function.
+    fn param(&mut self, n: &str, a: &V, list: &mut Vec<String>, given: &mut Vec<String>) -> R<V> {
+        Ok(match a {
+            V::Num(k) if k.konst.as_ref().is_some_and(|t| small(t)) => {
+                let t = (**k.konst.as_ref().unwrap()).clone();
+                V::Num(self.konst(t))
+            }
+            V::Num(_) | V::Struct(_) => {
+                let ty = ty_of(a);
+                let mut v = vec![];
+                for (path, t) in parts(&ty) {
+                    let c = self.unique(&std::iter::once(n.to_string()).chain(path.iter().cloned()).collect::<Vec<_>>().join("_"));
+                    let to = if t.complex { (format!("{c}_re"), format!("{c}_im")) } else { (c, String::new()) };
+                    for c in [&to.0, &to.1].into_iter().filter(|c| !c.is_empty() && t.numel() > 0) {
+                        list.push(if t.numel() == 1 { format!("{} {c}", ctype(t.class)) } else { format!("const {} *{c}", ctype(t.class)) });
+                        given.push(c.clone());
+                    }
+                    v.push((path, V::Num(Self::stored(to.0, to.1, &t))));
+                }
+                gather(&ty, &mut v.into_iter())
+            }
+            V::Fun(f) => match &**f {
+                // Its constants belong to the calling function.
+                Lambda::Anon(q, b, c) => {
+                    let mut o = vec![];
+                    for (n, v) in c {
+                        let k = self.known(v).unwrap_or(Value::empty());
+                        o.push((n.clone(), self.from_value(&k)?));
+                    }
+                    V::Fun(Rc::new(Lambda::Anon(q.clone(), b.clone(), o)))
+                }
+                _ => a.clone(),
+            },
+            V::Cell(d, c) => {
+                let mut o = vec![];
+                for (k, v) in c.iter().enumerate() {
+                    o.push(self.param(&format!("{n}_{}", k + 1), v, list, given)?);
+                }
+                V::Cell(d.clone(), Rc::new(o))
+            }
+            v => v.clone(),
+        })
     }
     /// Hand over the results and leave the function.
     fn exit(&mut self) -> R<()> {
@@ -1925,6 +2069,17 @@ impl Tr<'_, '_> {
         }
         if self.f.result.get_or_insert(ty.clone()) != &ty {
             return self.fail("the size or class of an output depends on the way the program takes.");
+        }
+        let now = v.iter().map(|v| if let V::Num(n) = v { n.konst.clone() } else { None }).collect::<Vec<_>>();
+        if self.f.same.is_empty() {
+            self.f.same = now;
+        } else {
+            for (a, b) in self.f.same.iter_mut().zip(now) {
+                let alike = matches!((&*a, &b), (Some(a), Some(b)) if a.dims == b.dims && a.im.is_none() && b.im.is_none() && a.re.iter().zip(&b.re).all(|(a, b)| a.to_bits() == b.to_bits()));
+                if !alike {
+                    *a = None;
+                }
+            }
         }
         if let ([t], [V::Num(n)]) = (&ty[..], &v[..]) {
             if by_value(t) {
@@ -2139,7 +2294,7 @@ impl Tr<'_, '_> {
                     },
                     _ => return self.eval(e).map(|_| ()),
                 };
-                let args = args.iter().map(|e| self.eval(e)).collect::<R<Vec<_>>>()?;
+                let args = self.args(args)?;
                 self.call(n, args, 0)?;
             }
             StmtKind::Assign(l, e, _) => {
@@ -2155,7 +2310,7 @@ impl Tr<'_, '_> {
                     },
                     _ => return self.fail("only a function gives several values."),
                 };
-                let args = args.iter().map(|e| self.eval(e)).collect::<R<Vec<_>>>()?;
+                let args = self.args(args)?;
                 let v = match self.read(n)? {
                     Some(V::Fun(f)) => self.apply(&f, args, l.len())?,
                     Some(_) => return self.fail("only a function gives several values."),
@@ -2272,6 +2427,13 @@ impl Tr<'_, '_> {
             // A plain copy of another variable must not follow its later changes.
             return self.set(n, v);
         }
+        if let ([Accessor::Brace(k)], Some(V::Cell(d, c))) = (&acc[..], self.read(n)?) {
+            let v = self.frozen(v)?;
+            let (_, at) = self.places(&d, k)?;
+            let mut c = (*c).clone();
+            at.into_iter().for_each(|k| c[k] = v.clone());
+            return self.set(n, V::Cell(d, Rc::new(c)));
+        }
         let mut path = vec![];
         let mut subs = None;
         for (k, a) in acc.iter().enumerate() {
@@ -2333,6 +2495,25 @@ impl Tr<'_, '_> {
         let LValue::Var(n, acc) = l else { return self.fail("invalid loop variable.") };
         if !acc.is_empty() {
             return self.fail("the loop variable must be a plain name.");
+        }
+        // Elements of cell arrays have a type each, so such a loop is written out.
+        if braces(b) == (true, false) {
+            if let V::Num(Num { konst: Some(t), .. }) = self.eval(e)? {
+                let h = t.dims[0].max(1);
+                if t.re.len() / h <= 64 {
+                    for k in 0..t.re.len() / h {
+                        let v = Value::Num(t.clone());
+                        let v = self.g.it.index_value(&v, &[":".into(), (k as f64 + 1.0).into()]).or_else(|e| self.fail(&e.msg))?;
+                        let v = self.from_value(&v)?;
+                        self.set(n, v)?;
+                        self.block(b)?;
+                        if !self.f.live {
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
         }
         let mut names = vec![n.clone()];
         assigned(b, &mut names);

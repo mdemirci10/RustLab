@@ -131,7 +131,7 @@ impl Gen<'_> {
             }
             // They only show signals.
             "SpectrumAnalyzer" | "ArrayPlot" => {}
-            _ => return Ok(None),
+            _ => return self.rates(i, kind),
         }
         Ok(Some(c))
     }

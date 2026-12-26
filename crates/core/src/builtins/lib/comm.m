@@ -227,7 +227,7 @@ function r = acorr_(u, n)
     u = u(:); m = numel(u); if n < 0, n = m - 1; end
     if n >= m, error('The largest lag must be smaller than the length of the input.'); end
     r = zeros(n + 1, 1);
-    for k = 0:n, r(k + 1) = u(1:m - k)' * u(1 + k:m); end
+    for k = 0:n, for i = 1:m - k, r(k + 1) = r(k + 1) + conj(u(i)) * u(i + k); end, end
 end
 function h = blockhist_(u, lo, hi, n)
     k = min(max(floor((double(u(:)) - lo) / (hi - lo) * n), 0), n - 1) + 1;

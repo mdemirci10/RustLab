@@ -4,13 +4,16 @@
 //! blocks, `matlab` translates functions, `chart` state charts, and `runtime` holds the
 //! small helpers the code uses. The result is plain C99 and needs only the C library; `rust`
 //! turns it into a Rust package if that is asked for.
+pub(super) mod accel;
 mod blocks;
 mod clang;
 pub(super) mod matlab;
 mod more;
 mod ops;
 pub(super) mod program;
+mod rates;
 pub(super) mod runtime;
+mod sfun;
 mod rust;
 
 use self::program::*;
@@ -160,7 +163,7 @@ pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
     }
     let name = ident(&m.name);
     let ert = m.get("SystemTargetFile") == Some("ert.tlc");
-    let p = generate(it, &s, &name)?;
+    let p = generate(it, &s, &name, None)?;
     let steps = (p.tf - p.t0) / p.h;
     if steps.is_finite() && (steps - steps.round()).abs() > 1e-6 {
         it.warn("RTW:buildProcess:stopTime", "The stop time is not a multiple of the fixed step; the program ends at the last step before it.");
@@ -168,6 +171,9 @@ pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
     let folder = dir.join(folder(m));
     let only = only || m.get("GenCodeOnly") == Some("on");
     if m.get("TargetLang") == Some("Rust") {
+        if !p.sfuns.is_empty() {
+            return err_id("RTW:codegen:Unsupported", format!("Rust code cannot be generated for '{}': it contains S-functions in C. Choose the language C.", m.name));
+        }
         let files = rust::model(&p, &name, &quiet(&m.name), input.as_ref())?;
         write(&folder, &files)?;
         let files: Vec<String> = files.into_iter().map(|f| f.0).collect();
@@ -184,7 +190,10 @@ pub fn build(it: &mut Interp, m: &Model, dir: &Path, only: bool) -> R<Built> {
     }
     files.push((main.clone(), main_file(&p, &name, input.as_ref())?));
     files.push(("rtwtypes.h".into(), pretty(runtime::TYPES)));
-    let list: Vec<String> = files.iter().map(|f| f.0.clone()).filter(|f| f.ends_with(".c")).collect();
+    let mut list: Vec<String> = files.iter().map(|f| f.0.clone()).filter(|f| f.ends_with(".c")).collect();
+    let (more, parts) = sfun::files(&p.sfuns, &name)?;
+    files.extend(more);
+    list.extend(parts);
     let src = list.join(" ");
     let objects = src.replace(".c", ".o");
     files.push(("Makefile".into(), format!("# Builds the program {name}. -ffp-contract=off keeps the numbers equal to those of the simulation.\nCC ?= cc\nCFLAGS ?= -O2\nCFLAGS += -std=c99 -Wall -Wextra -ffp-contract=off\n\n{name}: {objects}\n\t$(CC) $(CFLAGS) -o $@ {objects} -lm\n\n{objects}: {name}.h rtwtypes.h\n\nclean:\n\trm -f {name} {objects}\n\n.PHONY: clean\n")));

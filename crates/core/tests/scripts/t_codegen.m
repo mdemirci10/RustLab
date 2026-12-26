@@ -65,10 +65,37 @@ for w = {'For Iterator Subsystem', 'While Iterator Subsystem'}
   mk('m', {s1; {'t', ['Ports & Subsystems/' w{1}]}}, {'s/1', 't/1'}, {'t/1'}); cg('m');
 end
 
+% --- blocks that change the rate, filters that adapt, transforms, modulation ---
+P = 'Signal Processing/'; d1 = {'s', 'Sources/Sine Wave', 'Frequency', '[3 1]', 'Phase', '[0 1]', 'SampleTime', '0.1'}; K = {'Control System/Kalman Filter', 'A', '[1 0.1;-0.2 0.9]', 'B', '[0;1]', 'C', '[1 0]', 'Q', '0.1', 'R', '0.2', 'SampleTime', '0.1'};
+pack({d1}, {{[P 'Downsample'], 'N', '3', 'phase', '1', 'ic', '7'}, {[P 'Upsample'], 'N', '2'}, {[P 'Buffer'], 'N', '5', 'V', '2', 'ic', '3'}, {[P 'FIR Decimation'], 'D', '3', 'h', '[1 2 3 4]/10'}, {[P 'FIR Interpolation'], 'L', '2', 'h', '[1 2 3 4 5]/10'}}, '0.05');
+d1{4} = '3'; d1{6} = '0'; d2 = [{'v'} d1(2:3) {'2'} d1(5:end)];
+pack({d1, d2}, {{[P 'LMS Filter'], 'L', '4'}, {[P 'LMS Filter'], 'Algo', 'Normalized LMS', 'L', '4'}, K, [K {'UseCurrentEstimator', 'on', 'P0', '[2 0.5;0.5 1]', 'X0', '[1;-1]'}]});
+mk('m', {d1; {'x', [P 'Buffer'], 'N', '4'}; {'y', [P 'Unbuffer'], 'N', '4'}; {'f', [P 'FFT']}; {'r', [M 'Complex to Real-Imag']}; {'i', [P 'IFFT']}; {'q', [M 'Complex to Real-Imag']}}, {'s/1', 'x/1'; 'x/1', 'y/1'; 'x/1', 'f/1'; 'f/1', 'r/1'; 'f/1', 'i/1'; 'i/1', 'q/1'}, {'y/1', 'r/1', 'r/2', 'q/1', 'x/1'}); d = cg('m');
+assert(max(max(abs(d(:, 11:14) - d(:, 15:18)))) < 1e-14) % there and back
+pack({{'w', 'Sources/Sine Wave', 'Frequency', '[1 2 3 4 5]', 'Phase', '[0 1 2 3 4]'}}, {{[P 'Magnitude FFT']}, {[P 'DCT']}, {[P 'IDCT']}, {[P 'Autocorrelation'], 'maxLag', '3'}, {[P 'Histogram'], 'umin', '-1', 'umax', '1', 'nbins', '4'}, {[P 'Pseudoinverse']}});
+Q = 'Communications/'; a = {'M', '8', 'Dec', 'Gray'}; g = {'M', '16', 'Dec', 'Gray'}; N = [Q 'Rectangular QAM '];
+mk('m', {{'s', 'Sources/Repeating Sequence Stair', 'OutValues', '0:7', 'tsamp', '0.1'}; [{'a', [Q 'M-PSK Modulator Baseband']} a]; [{'b', [Q 'M-PSK Demodulator Baseband']} a]; [{'c', [N 'Modulator Baseband']} g]; [{'e', [N 'Demodulator Baseband']} g]; {'r', [M 'Complex to Real-Imag']}}, ...
+  {'s/1', 'a/1'; 'a/1', 'b/1'; 's/1', 'c/1'; 'c/1', 'e/1'; 'c/1', 'r/1'}, {'b/1', 'e/1', 'r/1', 'r/2'}); d = cg('m'); assert(isequal(d(:, 2), d(:, 3), mod((0:30)', 8)))
+
+% --- algebraic loops ---
+mk('m', {d1; {'a', [M 'Sum'], 'Inputs', '+-'}; {'g', [M 'Gain'], 'Gain', '3'}; {'f', [M 'Trigonometric Function'], 'Operator', 'tanh'}; {'c', [M 'Sum'], 'Inputs', '+-'}; {'t', [C 'Transfer Fcn'], 'Numerator', '[2 1]', 'Denominator', '[1 3]'}; {'i', [C 'Integrator']}}, ...
+  {'s/1', 'a/1'; 'a/1', 'g/1'; 'g/1', 'f/1'; 'f/1', 'a/2'; 's/1', 'c/1'; 'c/1', 't/1'; 't/1', 'c/2'; 'c/1', 'i/1'}, {'a/1', 'i/1'}); d = cg('m'); u = sin(3*(0:0.1:3))'; assert(max(abs(d(:, 2) + tanh(3*d(:, 2)) - u)) < 1e-9)
+mk('m', {{'z', [M 'Algebraic Constraint'], 'InitialGuess', '1'}; {'y', [M 'Algebraic Constraint'], 'InitialGuess', '2'}; {'k', 'Sources/Clock'}; {'p', [M 'Product']}; {'a', [M 'Sum'], 'Inputs', '++-'}; {'b', [M 'Sum'], 'Inputs', '+--'}; {'e', 'Sources/Constant', 'Value', '-1'}}, ...
+  {'z/1', 'p/1'; 'z/1', 'p/2'; 'p/1', 'a/1'; 'y/1', 'a/2'; 'k/1', 'a/3'; 'a/1', 'z/1'; 'y/1', 'b/1'; 'z/1', 'b/2'; 'e/1', 'b/3'; 'b/1', 'y/1'}, {'z/1', 'y/1'}); d = cg('m'); assert(max(abs(d(:, 2).^2 + d(:, 3) - d(:, 1))) < 1e-9 && max(abs(d(:, 3) - d(:, 2) + 1)) < 1e-9)
+
+% --- S-functions become part of the C program ---
+sd = tempname; mkdir(sd); addpath(sd); f = {'sf_state', 'sf_filter', 'sf_mixed', 'sf_types'}; for k = 1:4, copyfile(fullfile(fileparts(ex), 'crates', 'core', 'tests', 'fixtures', 'sfun', [f{k} '.c']), sd); mex(fullfile(sd, [f{k} '.c']), '-outdir', sd, '-silent'); end
+q = 'User-Defined Functions/S-Function'; mk('m', {s1; {'z', [Z 'Zero-Order Hold'], 'SampleTime', '0.2'}; {'a', q, 'FunctionName', 'sf_state', 'Parameters', '[0 1;-4 0], [0; 4], eye(2), zeros(2, 1), [2; 0]'}; {'b', q, 'FunctionName', 'sf_state', 'Parameters', '-1, 1, 1, 3, 0'}; {'c', q, 'FunctionName', 'sf_filter', 'Parameters', '1, 0.5, -0.8, 1, -1'}; ...
+  {'d', q, 'FunctionName', 'sf_mixed', 'Parameters', '0.5, 0.2'}; {'i', 'Sources/Constant', 'Value', 'int16([1 2 3; 4 5 -6])'}; {'j', 'Sources/Constant', 'Value', 'uint8([1 2; 3 4])'}; {'k', 'Sources/Constant', 'Value', '[1+2i 3-4i]'}; {'e', q, 'FunctionName', 'sf_types', 'Parameters', '3'}; {'r', [M 'Complex to Real-Imag']}}, ...
+  {'s/1', 'a/1'; 's/1', 'b/1'; 's/1', 'z/1'; 'z/1', 'c/1'; 's/1', 'd/1'; 'i/1', 'e/1'; 'j/1', 'e/2'; 'k/1', 'e/3'; 'e/3', 'r/1'}, {'a/1', 'b/1', 'c/1', 'd/1', 'd/2', 'e/1', 'e/2', 'r/1', 'r/2'});
+r = make('m', false); [q, t] = system(['"' r.Program '" > out.csv']); assert(q == 0, '%s', t); d = readmatrix('out.csv'); o = sim('m'); d = d - [o.tout double(o.yout)]; assert(max(abs(d(:))) < 1e-12)
+set_param('m', 'TargetLang', 'Rust'); bad(@() make('m'), 'S-functions'); delete(fullfile(sd, 'sf_mixed.c')); set_param('m', 'TargetLang', 'C'); bad(@() make('m'), 'sf_mixed.c'); rmpath(sd);
+
 % --- MATLAB Function blocks ---
 F = {'y = 0; if u > 0.5, y = 1; elseif u < -0.5, y = -1; else, y = u^2; end', 'persistent n; if isempty(n), n = 0; end, n = n + 1; y = n * u;', 'y = zeros(1,4); for k = 1:4, y(k) = u*k; end', 'y = 0; k = 0; while k < 7, k = k + 1; if mod(k,2) == 0, continue, end, y = y + sin(k*u); end', ...
   'switch round(3*u), case 0, y = 5; case {1,2}, y = 6; otherwise, y = 7; end', 'A = [1 u 0;-u 2 1;0 1 4]; y = inv(A)*[1;2;3];', 'A = eye(3)*u; A(2,:) = [1 2 3]; A(:,1) = A(:,1)+1; y = A(:);', '[m,i] = max([u;0.2;-u]); y = [m;i];', 'y = double(int8(100*u) + int8(50));', ...
-  ['y = helper(u) + helper(2*u); end' newline 'function r = helper(x)' newline 'r = x^3 - 1;'], 'f = @(x) x.^2 + u; y = f(3) + sum(f([1 2 3]));', 's.a = u; s.b = [1 2 3]; s.a = s.a + 1; y = s.a * s.b;', 'y = sort([u -u 0.1 2*u]);', 'y = interp1([0 1 2],[3 u 5], 1 + u);', 'z = u + 2i; y = [real(z*z) imag(z^2) abs(z) angle(z)];', 'y = u; y(y > 0) = 0;'};
+  ['y = helper(u) + helper(2*u); end' newline 'function r = helper(x)' newline 'r = x^3 - 1;'], 'f = @(x) x.^2 + u; y = f(3) + sum(f([1 2 3]));', 's.a = u; s.b = [1 2 3]; s.a = s.a + 1; y = s.a * s.b;', 'y = sort([u -u 0.1 2*u]);', 'y = interp1([0 1 2],[3 u 5], 1 + u);', 'z = u + 2i; y = [real(z*z) imag(z^2) abs(z) angle(z)];', 'y = u; y(y > 0) = 0;', ...
+  'c = {u, [1 2 3], ''a''}; c{1} = 2 * c{1}; y = c{1} * c{2} + numel(c);', ['y = total(1, u, [2 3]) + total(u); end' newline 'function r = total(varargin)' newline 'r = 0; for k = 1:nargin, r = r + sum(varargin{k}); end'], 'A = [1 u;2 3;u 4]; B = pinv(A); y = [B(:); norm(A)];'};
 b = {s1}; l = {}; o = {};
 for k = 1:numel(F), q = sprintf('x%d', k); b{end + 1, 1} = {q, 'User-Defined Functions/MATLAB Function', 'SampleTime', '0.1', 'Script', ['function y = f(u)' newline F{k} newline 'end']}; l(end + 1, :) = {'s/1', [q '/1']}; o{end + 1} = [q '/1']; end
 mk('m', b, l, o); cg('m');
@@ -102,7 +129,7 @@ mk('m', {s1; {['*// "x"' newline '%d\'], [M 'Gain'], 'Gain', '2'}; {'int', [M 'B
 
 % --- what is refused names the block ---
 set_param('m', 'Solver', 'ode45'); bad(@() rtwbuild('m'), 'fixed-step'); bad(@() rtwbuild('nobody'), 'nobody');
-mk('m', {s1; {'x y', 'User-Defined Functions/MATLAB Function', 'Script', sprintf('function y = f(u)\ny = {u}; y = y{1};\nend')}}, {'s/1', 'x y/1'}, {'x y/1'}); bad(@() make('m'), 'm/x y');
+mk('m', {s1; {'x y', 'User-Defined Functions/MATLAB Function', 'Script', sprintf('function y = f(u)\ny = rand + u;\nend')}}, {'s/1', 'x y/1'}, {'x y/1'}); bad(@() make('m'), 'm/x y');
 mk('m', {s1; {'c', 'User-Defined Functions/Chart', 'Chart', sprintf('option continuous\ninput u\noutput y = 0\nlocal h continuous = 1\nstate A\n du: h_dot = u; y = h;\nend\n-> A\n')}}, {'s/1', 'c/1'}, {'c/1'}); bad(@() make('m'), 'm/c');
 close_system('m', 0);
 
@@ -120,14 +147,15 @@ rust('run', {'addup', c, 'let (mut s, mut m) = (0.0, 0.0); addup::addup(&[1.0, 5
 r = make('m', false); assert(isfile(r.Program)); [q, t] = system(['"' r.Program '" 1']); assert(q == 0 && startsWith(t, 'time,') && numel(strfind(t, newline)) == 12, '%s', t)
 mk('m', {s1; {'x', 'User-Defined Functions/MATLAB Function', 'Script', sprintf('function y = f(u)\nv = [1 2 3]; y = v(round(3*u) + 1);\nend')}}, {'s/1', 'x/1'}, {'x/1'}); set_param('m', 'TargetLang', 'Rust'); r = make('m', false); [q, t] = system(['"' r.Program '"']); assert(q == 1 && contains(t, 'ndex') && ~contains(t, 'panic'), '%s', t)
 
-function pack(in, list)
+function pack(in, list, step)
 % Many blocks side by side, each with its own output.
 b = in(:); l = cell(0, 2); o = {};
 for k = 1:numel(list)
   q = sprintf('x%d', k); b{end + 1, 1} = [{q} list{k}]; o{end + 1} = [q '/1'];
   for j = 1:numel(in), l(end + 1, :) = {[in{j}{1} '/1'], sprintf('%s/%d', q, j)}; end
 end
-mk('m', b, l, o); cg('m');
+mk('m', b, l, o); if nargin > 2, set_param('m', 'FixedStep', step); end
+cg('m');
 end
 function mk(m, blocks, lines, outs)
 if bdIsLoaded(m), close_system(m, 0); end

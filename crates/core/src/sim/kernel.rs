@@ -281,6 +281,10 @@ pub enum Held {
     Inputs,
 }
 pub trait Kernel {
+    /// An S-function in C, for the code generator.
+    fn compiled(&self) -> Option<&super::cfun::Compiled> {
+        None
+    }
     /// The type of the output, once the inputs that decide it are known.
     fn ty(&mut self, it: &mut Interp, u: &[Option<&Ty>]) -> R<Option<Ty>>;
     /// All types are settled.

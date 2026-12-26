@@ -288,7 +288,7 @@ fn simulate_now(it: &mut Interp, m: &Model, mut input: Option<Table3>) -> R<engi
     settle(it, &mut own);
     let m = &own;
     callback(it, m, "InitFcn")?;
-    let mut s = engine::Sim::new(it, m)?;
+    let mut s = engine::Sim::build(it, m, m.get("SimulationMode") != Some("normal"))?;
     for w in std::mem::take(&mut s.warnings) {
         it.warn("Simulink:Engine:Warning", &w);
     }
@@ -303,7 +303,23 @@ fn simulate_now(it: &mut Interp, m: &Model, mut input: Option<Table3>) -> R<engi
         s.x0 = Some(num(&given(it, "InitialState")?)?.re.clone());
     }
     callback(it, m, "StartFcn")?;
-    let r = s.run(it, input.as_ref());
+    let rapid = m.get("SimulationMode") == Some("rapid-accelerator");
+    let ready = if rapid || m.get("SimulationMode") == Some("accelerator") {
+        match s.ready(it, rapid) {
+            Ok(r) => Some(r),
+            // What cannot be compiled still runs.
+            Err(e) => {
+                it.warn("Simulink:Accelerator:Fallback", &format!("The model '{}' runs in normal mode, because it cannot run in the mode '{}': {}", m.name, m.get("SimulationMode").unwrap_or(""), e.msg));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let r = match &ready {
+        Some(r) => s.run_compiled(it, r, input.as_ref()),
+        None => s.run(it, input.as_ref()),
+    };
     it.flush_linalg_warning();
     for w in std::mem::take(&mut s.warnings) {
         it.warn("Simulink:Engine:Warning", &w);
@@ -609,7 +625,7 @@ pub fn start(it: &mut Interp, name: &str) -> R<()> {
 }
 fn set_config(m: &mut Model, k: &str, v: &Value) -> R<()> {
     // These have only one meaning here: results come back, and nothing is compiled.
-    const FIXED: [&str; 7] = ["ReturnWorkspaceOutputs", "SimulationMode", "SaveOutput", "SaveTime", "CaptureErrors", "FastRestart", "SrcWorkspace"];
+    const FIXED: [&str; 6] = ["ReturnWorkspaceOutputs", "SaveOutput", "SaveTime", "CaptureErrors", "FastRestart", "SrcWorkspace"];
     if FIXED.iter().any(|f| f.eq_ignore_ascii_case(k)) {
         return Ok(());
     }
@@ -622,6 +638,8 @@ fn set_config(m: &mut Model, k: &str, v: &Value) -> R<()> {
         ("ZeroCrossControl", "DisableAll") => "off".into(),
         ("Solver", "VariableStepAuto") => "ode45".into(),
         ("Solver", "FixedStepAuto") => "ode3".into(),
+        ("SimulationMode", "rapid" | "Rapid") => "rapid-accelerator".into(),
+        ("SimulationMode", v) => v.to_lowercase(),
         _ => s,
     };
     if c.name == "Solver" && !SOLVERS.contains(&s.as_str()) {

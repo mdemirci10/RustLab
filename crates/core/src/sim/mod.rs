@@ -4,6 +4,7 @@
 //! exposes all of it to programs.
 mod addon;
 mod cfun;
+mod accel;
 pub mod chart;
 mod chart_code;
 mod chart_file;
@@ -680,6 +681,7 @@ pub const CONFIG: &[Param] = &[
     p("CloseFcn", "", "CloseFcn: before the model is closed"),
     p("Description", "", "Description"),
     c("SystemTargetFile", "grt.tlc", "Kind of C code", &["grt.tlc", "ert.tlc"]),
+    c("SimulationMode", "normal", "Simulation mode", &["normal", "accelerator", "rapid-accelerator", "external"]),
     c("TargetLang", "C", "Language of the code", &["C", "Rust"]),
     c("GenCodeOnly", "off", "Generate code only, without building the program", ONOFF),
 ];
@@ -747,6 +749,8 @@ pub struct Control {
     pub running: std::sync::atomic::AtomicBool,
     /// Steps to take although paused.
     pub steps: std::sync::atomic::AtomicU32,
+    /// Programs of the rapid accelerator that were started.
+    pub runs: std::sync::atomic::AtomicU32,
     /// The present time, as bits of an f64.
     pub time: std::sync::atomic::AtomicU64,
     /// Refresh scopes and values during the simulation.

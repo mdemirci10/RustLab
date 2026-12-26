@@ -133,20 +133,20 @@ impl Kernel for View {
     }
 }
 /// A time-varying Kalman filter for a system in discrete time.
-struct Kalman {
-    a: Tensor,
-    b: Tensor,
-    c: Tensor,
-    d: Tensor,
+pub(super) struct Kalman {
+    pub a: Tensor,
+    pub b: Tensor,
+    pub c: Tensor,
+    pub d: Tensor,
     /// Noise of the states and of the measurements, and what they share.
-    q: Tensor,
-    r: Tensor,
-    n: Tensor,
-    x0: Vec<f64>,
-    p0: Tensor,
+    pub q: Tensor,
+    pub r: Tensor,
+    pub n: Tensor,
+    pub x0: Vec<f64>,
+    pub p0: Tensor,
     x: Tensor,
     p: Tensor,
-    current: bool,
+    pub current: bool,
 }
 impl Kalman {
     /// The innovation, and gains that correct the state now and for the next step.
@@ -227,6 +227,29 @@ fn sized(a: &mut Args, name: &str, r: usize, c: usize) -> R<Tensor> {
     }
     a.fail(&format!("{name} must be a {r}-by-{c} matrix."))
 }
+/// The filter that a block describes.
+pub(super) fn kalman(a: &mut Args) -> R<Kalman> {
+    let b = a.b;
+    let (am, cm) = (a.tensor("A")?, a.tensor("C")?);
+    let (n, ny) = (am.rows(), cm.rows());
+    if am.cols() != n || cm.cols() != n {
+        return a.fail("the sizes of A and C do not match.");
+    }
+    let bm = a.tensor("B")?;
+    let nu = bm.cols();
+    let (bm, d) = (sized(a, "B", n, nu)?, sized(a, "D", ny, nu)?);
+    let g = if b.on("UseG") { a.tensor("G")? } else { eye(n) };
+    if g.rows() != n {
+        return a.fail("G needs a row for each state.");
+    }
+    let w = g.cols();
+    let (q, r, nn) = (sized(a, "Q", w, w)?, sized(a, "R", ny, ny)?, sized(a, "N", w, ny)?);
+    let q = la::matmul(&la::matmul(&g, &q)?, &flip(&g))?;
+    let nn = la::matmul(&g, &nn)?;
+    let x0 = a.vec("X0")?;
+    let (x0, p0) = (a.fit(x0, n)?, sized(a, "P0", n, n)?);
+    Ok(Kalman { x: Tensor::col(x0.clone()), p: p0.clone(), a: am, b: bm, c: cm, d, q, r, n: nn, x0, p0, current: b.on("UseCurrentEstimator") })
+}
 /// The add-on blocks other than linear systems; none if the kind is unknown.
 pub(super) fn kernel(a: &mut Args) -> R<Option<Boxed>> {
     let b = a.b;
@@ -259,27 +282,7 @@ pub(super) fn kernel(a: &mut Args) -> R<Option<Boxed>> {
         ).free(Held::Jumps).marks(move |u, push| if let Some(c) = clock { push(u.at(c, 0) - 0.5) }))
     };
     Ok(Some(match kind {
-        "KalmanFilter" => {
-            let (am, cm) = (a.tensor("A")?, a.tensor("C")?);
-            let (n, ny) = (am.rows(), cm.rows());
-            if am.cols() != n || cm.cols() != n {
-                return a.fail("the sizes of A and C do not match.");
-            }
-            let bm = a.tensor("B")?;
-            let nu = bm.cols();
-            let (bm, d) = (sized(a, "B", n, nu)?, sized(a, "D", ny, nu)?);
-            let g = if b.on("UseG") { a.tensor("G")? } else { eye(n) };
-            if g.rows() != n {
-                return a.fail("G needs a row for each state.");
-            }
-            let w = g.cols();
-            let (q, r, nn) = (sized(a, "Q", w, w)?, sized(a, "R", ny, ny)?, sized(a, "N", w, ny)?);
-            let q = la::matmul(&la::matmul(&g, &q)?, &flip(&g))?;
-            let nn = la::matmul(&g, &nn)?;
-            let x0 = a.vec("X0")?;
-            let (x0, p0) = (a.fit(x0, n)?, sized(a, "P0", n, n)?);
-            Box::new(Kalman { x: Tensor::col(x0.clone()), p: p0.clone(), a: am, b: bm, c: cm, d, q, r, n: nn, x0, p0, current: b.on("UseCurrentEstimator") })
-        }
+        "KalmanFilter" => Box::new(kalman(a)?),
         "Downsample" => {
             let (k, at_, ic) = (a.whole("N", 1.0, 1e6)?, a.whole("phase", 0.0, 1e6)?, a.vec("ic")?);
             if at_ >= k {

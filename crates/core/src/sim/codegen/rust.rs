@@ -334,6 +334,20 @@ fn first_value(k: &Kind, n: &str) -> bool {
 fn plain(t: &Ty) -> bool {
     matches!(t, Ty::Bool | Ty::Int(..) | Ty::Single | Ty::Double)
 }
+/// Methods of a number need its type, which a plain `0.0` does not tell.
+fn typed(text: String) -> String {
+    let mut o = String::new();
+    for l in text.split_inclusive('\n') {
+        let cut = l.trim_start().strip_prefix("let ").and_then(|r| r.split_once(" = ")).filter(|(_, v)| v.trim_end().strip_suffix(';').is_some_and(|v| v.contains('.') && v.parse::<f64>().is_ok()));
+        let n = cut.map(|(n, _)| n.trim_start_matches("mut ")).filter(|n| !n.contains(':'));
+        let called = |n: &str| text.match_indices(&format!("{n}.")).any(|(k, w)| !text[..k].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.')) && text[k + w.len()..].starts_with(|c: char| c.is_ascii_lowercase()));
+        match n {
+            Some(n) if called(n) => o += &l.replacen(" = ", ": f64 = ", 1),
+            _ => o += l,
+        }
+    }
+    o
+}
 /// Declare variables where they get their first value, and only in the block that needs them.
 fn tidy(u: &HashMap<String, Sig>, v: &mut Vec<Stmt>) {
     // From the last one on, so that each is looked at once.
@@ -772,7 +786,7 @@ impl<'a> Fun<'a> {
             return self.solver(f);
         }
         tidy(&self.g.sigs, &mut body);
-        let mut b = self.block(&body)?;
+        let mut b = typed(self.block(&body)?);
         // The last value needs no `return`.
         if let Some(Stmt { kind: Kind::Return(e), tail: None, .. }) = body.last() {
             let cut = b.trim_end().rfind("return").unwrap_or(0);
