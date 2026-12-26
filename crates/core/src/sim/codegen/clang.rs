@@ -370,7 +370,8 @@ impl Parser {
         let at = self.i;
         let fixed = self.eat("const");
         if let Some(Tok::Id(n)) = self.peek().cloned() {
-            let t = number(&n).or_else(|| self.out.structs.iter().any(|s| s.name == n).then(|| Ty::Struct(n.clone())));
+            // A variable may be the only one of its structure, and share its name.
+            let t = number(&n).or_else(|| (self.out.structs.iter().any(|s| s.name == n) && !self.out.globals.iter().any(|v| v.name == n)).then(|| Ty::Struct(n.clone())));
             if let Some(t) = t {
                 self.next()?;
                 return Ok(Some((t, fixed)));
