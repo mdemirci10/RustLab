@@ -12,6 +12,8 @@ pub struct Found {
     pub num: HashMap<String, Vec<f64>>,
     /// Settings that are choices.
     pub text: HashMap<String, String>,
+    /// What the unit of each setting measures.
+    pub units: HashMap<String, Dims>,
     /// Points its ports are connected to: left ones first, then right ones.
     pub pins: Vec<usize>,
     /// The node that leads a signal in or out.

@@ -258,6 +258,16 @@ r = net('buck', {[SRC 'DC Voltage Source'], 'V', {'v0', '12'}; [E 'Switch'], 'K'
 k = arrayfun(@(t) find(abs(r.t - t) < 1e-9, 1), (1:5) * 1e-3);
 near(r.R_v(k), [5.1956527 3.7894387 4.1448220 4.0527804 4.0764801], 2e-6);
 
+%% ready parts: a motor on a battery
+r = net('drive', {'Battery', 'B', {'V0', '24', 'Ri', '0.2', 'Q', '0.001', 'dV', '4'}; 'DC Motor', 'M', {'Ra', '1', 'Km', '0.1', 'La', '1e-3', 'Jm', '1e-3', 'Bm', '1e-3'}; [E 'Electrical Reference'], 'G', {}; [MR 'Mechanical Rotational Reference'], 'H', {}; 'Solver Configuration', 'S', {}; ...
+    'Voltage Sensor', 'U', {}; 'PS-Simulink Converter', 'Y', {'Unit', 'V'}; 'simulink/Sinks/Out1', 'O', {}}, ...
+    {'B+M:L1 U+'; 'B-M:L2 G S U:R2'; 'M:R2 H'; 'U:R1 Y:L1'; '>Y>O'}, {}, 1);
+b = r.log.B;
+near(r.y, 24 - 4 * cumtrapz(r.t, b.Ri.i.series.values * -1) / 3.6 .* 1 + 0.2 * b.Ri.i.series.values, 2e-2);
+m = r.log.M;
+k = numel(r.t);
+assert(abs(m.Converter.i.series.values(k) * 0.1 - 1e-3 * m.Bearing.w.series.values(k) - 1e-3 * (m.Rotor.w.series.values(k) - m.Rotor.w.series.values(k - 1)) / (r.t(k) - r.t(k - 1))) < 1e-4);
+
 %% subsystems with Connection Ports, masks, files, and grouping
 new_system('deep');
 add_block('built-in/SubSystem', 'deep/RC');

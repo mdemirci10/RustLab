@@ -73,7 +73,7 @@ impl Collect {
     /// Take in a block. `node` is what carries its signal in or out.
     pub fn block(&mut self, a: &mut Args, diagram: &str, id: u32, node: Option<usize>) -> R<()> {
         let p = part(&a.b.kind).unwrap();
-        let (mut num, mut text) = (HashMap::new(), HashMap::new());
+        let (mut num, mut text, mut units) = (HashMap::new(), HashMap::new(), HashMap::new());
         for q in super::super::spec(p.kind).unwrap().params {
             let s = a.b.get(q.name).trim().to_string();
             if !q.choices.is_empty() || q.name == "Unit" {
@@ -89,7 +89,10 @@ impl Collect {
                 let set = a.b.get(&un).trim().to_string();
                 let (u, own_u) = (unit(&set).map_err(|e| from(a.path, e))?, unit(own.default)?);
                 let hz = |s: &str| s.contains("Hz");
-                if u.dims != own_u.dims || own_u.dims[2] == -1 && hz(&set) != hz(own.default) {
+                // These work on whatever comes in.
+                let free = p.kind.starts_with("PS") && own.default == "1";
+                units.insert(q.name.to_string(), u.dims);
+                if !free && u.dims != own_u.dims || own_u.dims[2] == -1 && hz(&set) != hz(own.default) {
                     return a.fail(&format!("the unit '{set}' does not fit the parameter '{}', which is measured in '{}'.", q.name, own.default));
                 }
                 v.iter_mut().for_each(|x| *x = *x * u.factor + u.offset);
@@ -102,7 +105,7 @@ impl Collect {
             num.insert("#offset".into(), vec![if text["AffineConversion"] == "off" { 0.0 } else { u.offset }]);
         }
         let pins = (0..p.left.len()).map(|k| (id, false, k)).chain((0..p.right.len()).map(|k| (id, true, k))).map(|p| self.pin(diagram, p)).collect();
-        self.found.push(Found { path: a.path.into(), part: p, num, text, pins, node });
+        self.found.push(Found { path: a.path.into(), part: p, num, text, units, pins, node });
         Ok(())
     }
     /// Build every network once all blocks are known.
@@ -259,7 +262,7 @@ fn network(s: &mut Sim, found: Vec<Found>) -> R<()> {
     // States that follow from others cannot start where they like.
     let kept: BTreeSet<usize> = solver.kept.iter().copied().collect();
     let free: Vec<(usize, String, f64)> = states.iter().enumerate().filter(|(i, s)| !kept.contains(i) && s.2 == 4).map(|(i, s)| (dep[i], s.0.clone(), s.1)).collect();
-    let live = Rc::new(RefCell::new(Live { u: vec![0.0; ins.len()], t: 0.0, x: vec![0.0; solver.nx], solver, free }));
+    let live = Rc::new(RefCell::new(Live { u: vec![0.0; ins.len()], t: 0.0, x: vec![0.0; solver.nx], solver, names, free }));
     let mut host = Node::new(Op::Kernel(Box::new(Host { live: live.clone(), told: false })), &path, 0);
     host.ins = ins.clone();
     s.nodes.push(host);
@@ -317,7 +320,8 @@ fn measures(found: &[Found], points: &HashMap<usize, Point>) -> HashMap<usize, D
         d.iter_mut().zip(b).for_each(|(x, y)| *x += s * y);
         d
     };
-    let set = |f: &Found, n: &str| super::super::param(f.part.kind, &format!("{n}_unit")).map(|p| dims(p.default));
+    // A plain number may stand for anything.
+    let set = |f: &Found, n: &str| f.units.get(n).copied().filter(|d| *d != [0; 5]);
     loop {
         let before = o.len();
         for f in found {
@@ -332,6 +336,8 @@ fn measures(found: &[Found], points: &HashMap<usize, Point>) -> HashMap<usize, D
                 "HeatFlowSensor" => Some((1, dims("W"))),
                 "HydraulicPressureSensor" => Some((1, dims("Pa"))),
                 "HydraulicFlowSensor" => Some((1, dims("m^3/s"))),
+                "PSConstant" => set(f, "constant").map(|d| (0, d)),
+                "PSLookup" => set(f, "f").map(|d| (1, d)),
                 "PSGain" => at(0).map(|a| (1, mix(a, set(f, "gain").unwrap_or([0; 5]), 1))),
                 "PSSaturation" => at(0).map(|a| (1, a)),
                 "PSAdd" | "PSSubtract" => at(0).or(at(1)).map(|a| (2, a)),
@@ -382,6 +388,7 @@ struct Live {
     t: f64,
     x: Vec<f64>,
     u: Vec<f64>,
+    names: Vec<String>,
     /// Dependent states with an initial value of their own: unknown, name and value.
     free: Vec<(usize, String, f64)>,
 }
@@ -391,8 +398,7 @@ impl Live {
         self.solver.at(self.t, &self.x, &self.u)
     }
     fn stuck<T>(&self) -> R<T> {
-        let who = self.solver.stuck();
-        bad("NoConvergence", format!("The equations of the physical network could not be solved at time {}; {} nonlinear blocks take part. Look for a switch or controlled source that contradicts what controls it, or connects ideal sources.", self.t, who.len()))
+        bad("NoConvergence", format!("The equations of the physical network could not be solved at time {}. {} take part. Look for a switch or controlled source that contradicts what controls it, or connects ideal sources.", self.t, list(self.solver.stuck().into_iter().map(|i| self.names[i].clone()))))
     }
 }
 /// Holds the states of a network.
