@@ -1,13 +1,61 @@
 # RustLab
 
-An experimental, free and open-source MATLAB-compatible environment, built in Rust.
+Free and open-source software for designing and simulating satellite systems, built in Rust.
 
-RustLab runs programs written in the MATLAB language. It has its own interpreter,
-numerics and plotting, and comes in two forms:
+RustLab is an experimental, MATLAB-compatible environment. Orbits, attitude control and other
+satellite subsystems are described as programs in the MATLAB language or as block diagrams, then
+simulated and plotted. It has its own interpreter, numerics and plotting, and comes in two forms:
 
 - **`rustlab-gui`**: a desktop window with an editor, command window, workspace,
   file browser and figure windows
 - **`rustlab`**: the same language in a terminal, for scripts and one-liners
+
+## Satellite systems
+
+What RustLab offers for each part of the work:
+
+| Work | In RustLab |
+| --- | --- |
+| Orbits | Equations of motion with perturbations, solved with `ode45`, `ode113` and other solvers; 3-D plots |
+| Attitude control | `ss`, `lqr`, `place`, `pidtune`, `bode` and `margin`, and closed loops as block diagrams |
+| Operating modes | State charts, such as detumbling, pointing and safe mode |
+| Sensors and telemetry | Filter design, spectra, statistics and curve fitting; CSV, MAT and HDF5 files |
+| Existing C and C++ code | Called from programs through `mex` |
+
+An orbit whose plane follows the Sun, which turns about 0.986 degrees a day:
+
+```matlab
+% One day of a 550 km sun-synchronous orbit, with the flattening of the Earth (J2)
+mu = 398600.4418; Re = 6378.137; J2 = 1.08263e-3;    % km, s
+a = Re + 550; inc = deg2rad(97.6);
+r0 = [a; 0; 0]; v0 = sqrt(mu/a) * [0; cos(inc); sin(inc)];
+acc = @(r) -mu*r/norm(r)^3 - 1.5*J2*mu*Re^2/norm(r)^5 * (r .* ([1; 1; 3] - 5*r(3)^2/norm(r)^2));
+[t, x] = ode45(@(t, x) [x(4:6); acc(x(1:3))], [0 86400], [r0; v0], odeset('RelTol', 1e-9, 'AbsTol', 1e-9));
+h = cross(x(:, 1:3), x(:, 4:6));                     % normal of the orbit plane
+node = unwrap(atan2(h(:, 1), -h(:, 2)));
+fprintf('The orbit plane turns %.3f degrees a day\n', rad2deg(node(end) - node(1)));
+plot3(x(:, 1), x(:, 2), x(:, 3)), axis equal, grid on
+```
+
+Pointing a satellite with a reaction wheel:
+
+```matlab
+% Pointing one axis of a small satellite with a reaction wheel
+J = 0.05;                                            % kg m^2
+A = [0 1; 0 0]; B = [0; 1/J];
+K = lqr(A, B, diag([1 10]), 1e4);                    % angle and rate feedback
+pointing = ss(A - B*K, B*K(1), [1 0], 0);
+step(deg2rad(30) * pointing)
+info = stepinfo(pointing);
+fprintf('Settles in %.0f s\n', info.SettlingTime);
+```
+
+Save either one as a `.m` file and run it in the editor or with `rustlab file.m`.
+
+Not in this version: ready-made blocks and functions for orbits, attitude, sensors and the space
+environment, so these models are written as above; and generating flight code in Rust from a
+model for RTEMS, FreeRTOS or Linux. RustLab is for design and study, and its results have not
+been validated for flight.
 
 ## Download
 
