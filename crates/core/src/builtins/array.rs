@@ -327,8 +327,16 @@ pub fn register(t: &mut Table) {
         one(Tensor::row(order(&r, false).into_iter().take(k).map(|x| x as f64 + 1.0).collect()))
     });
     def!(t, "rng", 0, 2, |it, a, n| {
+        let old = it.rng.clone();
         match a.first() {
             None => {}
+            Some(Value::Struct(s)) => {
+                // A structure that rng returned before
+                let (Some(k), Some(v)) = (s.get("Seed"), s.get("State")) else {
+                    return err("The settings must come from an earlier call of rng.");
+                };
+                it.rng = Rng::restore(k.scalar()? as u32, num(v)?).ok_or_else(|| MError::new("MATLAB:rng:badSettings", "The settings must come from an earlier call of rng."))?;
+            }
             Some(v) => match v.str_opt().as_deref() {
                 Some("shuffle") => {
                     let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() ^ d.as_secs() as u32);
@@ -339,7 +347,7 @@ pub fn register(t: &mut Table) {
             },
         }
         if n > 0 || a.is_empty() {
-            let mut s = StructArr::from_pairs(vec![("Type", "twister".into()), ("Seed", (it.rng.seed as f64).into())]);
+            let mut s = StructArr::from_pairs(vec![("Type", "twister".into()), ("Seed", (old.seed as f64).into()), ("State", old.state().into())]);
             s.cls = None;
             return one(s);
         }

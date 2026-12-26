@@ -6,6 +6,7 @@ use std::collections::HashMap;
 mod array;
 mod data;
 pub(crate) mod dates;
+mod codes;
 mod extra;
 mod graphics;
 mod hdf5;
@@ -79,6 +80,7 @@ pub fn table() -> Table {
     special::register(&mut t);
     toolbox::register(&mut t);
     vision::register(&mut t);
+    codes::register(&mut t);
     learn::register(&mut t);
     crate::sim::commands::register(&mut t);
     t
@@ -205,6 +207,7 @@ pub fn nargout(it: &mut Interp) -> Option<Value> {
 }
 
 /// Mersenne Twister (mt19937ar); `rand` streams match MATLAB's default generator.
+#[derive(Clone)]
 pub struct Rng {
     mt: [u32; 624],
     i: usize,
@@ -219,6 +222,21 @@ impl Rng {
             mt[i] = 1812433253u32.wrapping_mul(mt[i - 1] ^ (mt[i - 1] >> 30)).wrapping_add(i as u32);
         }
         Rng { mt, i: 624, seed, spare: None }
+    }
+    /// Everything needed to continue later from here.
+    pub fn state(&self) -> Tensor {
+        let more = [self.i as f64, self.spare.is_some() as u8 as f64, self.spare.unwrap_or(0.0)];
+        Tensor::col(self.mt.iter().map(|v| *v as f64).chain(more).collect())
+    }
+    pub fn restore(seed: u32, s: &Tensor) -> Option<Self> {
+        let mut r = Rng::new(seed);
+        if s.re.len() != 627 {
+            return None;
+        }
+        r.mt.iter_mut().zip(&s.re).for_each(|(m, v)| *m = *v as u32);
+        r.i = (s.re[624] as usize).min(624);
+        r.spare = (s.re[625] != 0.0).then_some(s.re[626]);
+        Some(r)
     }
     fn next(&mut self) -> u32 {
         if self.i >= 624 {

@@ -950,14 +950,18 @@ pub fn register(t: &mut Table) {
     def!(t, "ifft2", 1, 3, |it, a, n| fft2(&a, true));
     fn shift(it: &mut Interp, a: Vec<Value>, up: bool) -> R<Vec<Value>> {
         let mut v = a[0].clone();
-        for (k, d) in a[0].dims().iter().enumerate() {
+        let only = a.get(1).map(|d| d.index_size()).transpose()?;
+        if only == Some(0) {
+            return err("The dimension must be a positive whole number.");
+        }
+        for (k, d) in a[0].dims().iter().enumerate().filter(|(k, _)| only.is_none_or(|o| o == k + 1)) {
             let s = if up { d.div_ceil(2) } else { d / 2 };
             v = it.call("circshift", vec![v, (s as f64).into(), (k as f64 + 1.0).into()], 1)?.remove(0);
         }
         one(v)
     }
-    def!(t, "fftshift", 1, 1, |it, a, n| shift(it, a, false));
-    def!(t, "ifftshift", 1, 1, |it, a, n| shift(it, a, true));
+    def!(t, "fftshift", 1, 2, |it, a, n| shift(it, a, false));
+    def!(t, "ifftshift", 1, 2, |it, a, n| shift(it, a, true));
 
     // --- data analysis ---
     def!(t, "trapz", 1, 2, |it, a, n| {
