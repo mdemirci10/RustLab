@@ -326,8 +326,8 @@ pub trait Kernel {
     fn recalls(&self) -> bool {
         false
     }
-    /// Bring what is remembered up to date with the inputs. True asks to compute all outputs again.
-    fn settle(&mut self, _c: &mut Ctx, _u: &In) -> R<bool> {
+    /// Bring what is remembered, and at the start the states, up to date with the inputs. True asks to compute all outputs again.
+    fn settle(&mut self, _c: &mut Ctx, _u: &In, _x: &mut [f64]) -> R<bool> {
         Ok(false)
     }
     fn derivative(&mut self, _c: &mut Ctx, _u: &In, _x: &[f64], _dx: &mut [f64]) -> R<()> {

@@ -78,7 +78,7 @@ enum Drag {
     Pan,
     Move { grab: Pos2, start: Vec<(u32, [f64; 4])>, notes: Vec<(usize, [f64; 4])>, bends: Bends, before: Before },
     /// Pieces of lines pulled sideways: each line, its points and the piece.
-    Piece { lines: Vec<(Line, Vec<Pos2>, usize)>, before: Before },
+    Piece { lines: Vec<(Way, Vec<Pos2>, usize)>, before: Before },
     Stretch { note: usize, corner: usize, before: Before },
     Resize { id: u32, corner: usize, before: Before },
     Wire(End),
@@ -97,7 +97,19 @@ enum Hit {
     Nothing,
 }
 type Before = Box<(System, Vec<(String, String)>)>;
-type Bends = Vec<((u32, usize), Vec<[f64; 2]>)>;
+/// A line whose corners were laid by hand, known by where a signal ends or by both ports.
+#[derive(Clone, Copy)]
+enum Way {
+    To((u32, usize)),
+    Joint(Wire),
+}
+type Bends = Vec<(Way, Vec<[f64; 2]>)>;
+fn lay(s: &mut System, w: Way, r: Vec<[f64; 2]>) {
+    match w {
+        Way::To(k) => _ = if r.is_empty() { s.routes.remove(&k) } else { s.routes.insert(k, r) },
+        Way::Joint(w) => _ = if r.is_empty() { s.bends.remove(&(w.a, w.b)) } else { s.bends.insert((w.a, w.b), r) },
+    }
+}
 pub struct Diagram {
     pub model: Model,
     /// Name under which the interpreter holds the model.
@@ -427,7 +439,7 @@ impl Diagram {
         let mut m = Model::new("clipboard");
         m.root.blocks = s.blocks.iter().filter(|b| self.picked.contains(b.0)).map(|(i, b)| (*i, b.clone())).collect();
         m.root.lines = s.lines.iter().filter(|l| self.picked.contains(&l.from.0) && self.picked.contains(&l.to.0)).copied().collect();
-        (m.root.signals, m.root.routes) = (s.signals.clone(), s.routes.clone());
+        (m.root.signals, m.root.routes, m.root.bends) = (s.signals.clone(), s.routes.clone(), s.bends.clone());
         m.root.wires = s.wires.iter().filter(|w| self.picked.contains(&w.a.0) && self.picked.contains(&w.b.0)).copied().collect();
         m.root.notes = self.noted.iter().filter_map(|i| s.notes.get(*i)).cloned().collect();
         m.root.clean();
@@ -459,7 +471,11 @@ impl Diagram {
             }
             for w in &m.root.wires {
                 let pin = |p: Pin| (ids[&p.0], p.1, p.2);
-                let _ = s.join(Wire { a: pin(w.a), b: pin(w.b) });
+                if s.join(Wire { a: pin(w.a), b: pin(w.b) }).is_ok() {
+                    if let Some(r) = m.root.bends.get(&(w.a, w.b)) {
+                        s.bends.insert((pin(w.a), pin(w.b)), r.iter().map(|q| [q[0] + d, q[1] + d]).collect());
+                    }
+                }
             }
             for ((b, i), g) in &m.root.signals {
                 if let Some(b) = ids.get(b) {
@@ -493,6 +509,7 @@ impl Diagram {
             // Corners laid for other sides of the block make no sense any more.
             let own: Vec<(u32, usize)> = s.lines.iter().filter(|l| ids.contains(&l.from.0) || ids.contains(&l.to.0)).map(|l| l.to).collect();
             own.iter().for_each(|k| { s.routes.remove(k); });
+            s.bends.retain(|k, _| !ids.contains(&k.0 .0) && !ids.contains(&k.1 .0));
         });
     }
     /// Leave blocks out of the simulation, or pass their input through; again to undo.
@@ -537,6 +554,9 @@ impl Diagram {
             }
             for l in s.lines.iter().filter(|l| ids.contains(&l.from.0) && ids.contains(&l.to.0)) {
                 s.routes.get_mut(&l.to).into_iter().flatten().for_each(|q| *q = [q[0] + d.x as f64, q[1] + d.y as f64]);
+            }
+            for (_, r) in s.bends.iter_mut().filter(|b| ids.contains(&b.0 .0 .0) && ids.contains(&b.0 .1 .0)) {
+                r.iter_mut().for_each(|q| *q = [q[0] + d.x as f64, q[1] + d.y as f64]);
             }
             for n in s.notes.iter_mut().enumerate().filter(|n| notes.contains(&n.0)) {
                 let p = &mut n.1.pos;
@@ -1068,7 +1088,7 @@ impl Diagram {
     }
     fn fit_view(&mut self) {
         let s = self.sys();
-        let all = s.blocks.values().map(|b| rect(b.pos)).chain(s.notes.iter().map(note_rect)).chain(s.routes.values().flatten().map(|q| Rect::from_min_size(p2((q[0], q[1])), Vec2::ZERO))).reduce(|a, b| a.union(b));
+        let all = s.blocks.values().map(|b| rect(b.pos)).chain(s.notes.iter().map(note_rect)).chain(s.routes.values().chain(s.bends.values()).flatten().map(|q| Rect::from_min_size(p2((q[0], q[1])), Vec2::ZERO))).reduce(|a, b| a.union(b));
         let Some(r) = all else {
             (self.zoom, self.origin) = (1.0, Vec2::ZERO);
             return;
@@ -1144,16 +1164,15 @@ impl Diagram {
                         }
                     }
                     for (k, v) in bends {
-                        s.routes.insert(k, v.iter().map(|q| [q[0] + dx, q[1] + dy]).collect());
+                        lay(s, k, v.iter().map(|q| [q[0] + dx, q[1] + dy]).collect());
                     }
                 }
                 Drag::Piece { lines, .. } => {
                     let to = pos2(snap(p.x as f64) as f32, snap(p.y as f64) as f32);
-                    let new: Vec<_> = lines.iter().map(|(l, v, i)| (l.to, corners_of(&pull(v, *i, to)))).collect();
+                    let new: Vec<_> = lines.iter().map(|(l, v, i)| (*l, corners_of(&pull(v, *i, to)))).collect();
                     let s = self.sys_mut();
                     for (k, v) in new {
-                        let c: Vec<[f64; 2]> = v[1..v.len().max(2) - 1].iter().map(|q| [q.x as f64, q.y as f64]).collect();
-                        if c.is_empty() { s.routes.remove(&k) } else { s.routes.insert(k, c) };
+                        lay(s, k, v[1..v.len().max(2) - 1].iter().map(|q| [q.x as f64, q.y as f64]).collect());
                     }
                 }
                 Drag::Stretch { note, corner, .. } => {
@@ -1267,7 +1286,8 @@ impl Diagram {
         }
         let mut start: Vec<_> = ids.iter().filter_map(|i| Some((*i, s.blocks.get(i)?.pos))).collect();
         start.sort_by_key(|x| Some(x.0) != first);
-        let bends = s.lines.iter().filter(|l| ids.contains(&l.from.0) && ids.contains(&l.to.0)).filter_map(|l| Some((l.to, s.routes.get(&l.to)?.clone()))).collect();
+        let bends = s.lines.iter().filter(|l| ids.contains(&l.from.0) && ids.contains(&l.to.0)).filter_map(|l| Some((Way::To(l.to), s.routes.get(&l.to)?.clone())))
+            .chain(s.bends.iter().filter(|b| ids.contains(&b.0 .0 .0) && ids.contains(&b.0 .1 .0)).map(|b| (Way::Joint(Wire { a: b.0 .0, b: b.0 .1 }), b.1.clone()))).collect();
         Drag::Move { grab: p, start, notes: notes.iter().filter_map(|i| Some((*i, s.notes.get(*i)?.pos))).collect(), bends, before: self.snapshot() }
     }
     fn begin(&mut self, p: Pos2, add: bool) {
@@ -1287,7 +1307,7 @@ impl Diagram {
                 let lines = s.lines.iter().filter(|m| m.from == l.from).filter_map(|m| {
                     let w = path_of(s, m)?;
                     let j = same(&w)?;
-                    Some((*m, w, j))
+                    Some((Way::To(m.to), w, j))
                 }).collect();
                 Drag::Piece { lines, before: self.snapshot() }
             }
@@ -1296,7 +1316,21 @@ impl Diagram {
                 self.picked.clear();
                 self.noted.clear();
                 (self.wire, self.joint) = (None, Some(w));
-                if add { Drag::Wire(End::Phys(w.a)) } else { Drag::None }
+                if add {
+                    Drag::Wire(End::Phys(w.a))
+                } else {
+                    // Lines that share the piece move with it, whichever way they run.
+                    let s = self.sys();
+                    let v = path_of_wire(s, &w).unwrap_or_default();
+                    let i = piece(&v, p);
+                    let at = s.joined(w.a);
+                    let lines = s.wires.iter().filter(|x| at.contains(&x.a)).filter_map(|x| {
+                        let u = path_of_wire(s, x)?;
+                        let j = (0..u.len().saturating_sub(1)).find(|j| (u[*j], u[j + 1]) == (v[i], v[i + 1]) || (u[j + 1], u[*j]) == (v[i], v[i + 1]))?;
+                        Some((Way::Joint(*x), u, j))
+                    }).collect();
+                    Drag::Piece { lines, before: self.snapshot() }
+                }
             }
             Hit::NoteCorner(note, corner) => Drag::Stretch { note, corner, before: self.snapshot() },
             Hit::Note(i) => {
@@ -1884,6 +1918,12 @@ impl Diagram {
             }
             if item(ui, self.sys().routes.contains_key(&l.to), "Lay the line anew", None) {
                 self.change(|s| s.routes.remove(&l.to));
+            }
+            ui.separator();
+        }
+        if let Some(w) = self.joint.filter(|w| self.sys().bends.contains_key(&(w.a, w.b))) {
+            if item(ui, true, "Lay the line anew", None) {
+                self.change(|s| s.bends.remove(&(w.a, w.b)));
             }
             ui.separator();
         }

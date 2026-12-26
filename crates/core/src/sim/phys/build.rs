@@ -3,7 +3,7 @@ use super::super::engine::{from, Node, Op, Rate, Sim, Stored, To};
 use super::super::kernel::{Ctx, Held, In, Kernel, Ty};
 use super::super::make::Args;
 use super::super::{plain_name, Block, System};
-use super::net::{Fault, Net, Solver};
+use super::net::{Fault, Net, Solver, Step};
 use super::parts::{circuits, dims, Asm, Found, Point};
 use super::units::{name_of, unit, Dims};
 use super::{part, Dom, Pin, PortDef};
@@ -19,6 +19,8 @@ pub struct Collect {
     pins: HashMap<(String, Pin), usize>,
     up: Vec<usize>,
     found: Vec<Found>,
+    /// Two-way connections: the pin, the nodes of the signal in and out, and the block.
+    links: Vec<(usize, usize, usize, String)>,
 }
 fn root(up: &mut [usize], mut i: usize) -> usize {
     while up[i] != i {
@@ -70,8 +72,12 @@ impl Collect {
             }
         }
     }
+    pub fn link(&mut self, diagram: &str, id: u32, i: usize, o: usize, path: &str) {
+        let p = self.pin(diagram, (id, true, 0));
+        self.links.push((p, i, o, path.into()));
+    }
     /// Take in a block. `node` is what carries its signal in or out.
-    pub fn block(&mut self, a: &mut Args, diagram: &str, id: u32, node: Option<usize>) -> R<()> {
+    pub fn block(&mut self, a: &mut Args, diagram: &str, id: u32, node: Option<usize>, gate: Option<usize>) -> R<()> {
         let p = part(&a.b.kind).unwrap();
         let (mut num, mut text, mut units) = (HashMap::new(), HashMap::new(), HashMap::new());
         for q in super::super::spec(p.kind).unwrap().params {
@@ -105,7 +111,7 @@ impl Collect {
             num.insert("#offset".into(), vec![if text["AffineConversion"] == "off" { 0.0 } else { u.offset }]);
         }
         let pins = (0..p.left.len()).map(|k| (id, false, k)).chain((0..p.right.len()).map(|k| (id, true, k))).map(|p| self.pin(diagram, p)).collect();
-        self.found.push(Found { path: a.path.into(), part: p, num, text, units, pins, node });
+        self.found.push(Found { path: a.path.into(), part: p, num, text, units, pins, node, gate });
         Ok(())
     }
     /// Build every network once all blocks are known.
@@ -113,6 +119,22 @@ impl Collect {
         for k in 0..self.found.len() {
             for i in 0..self.found[k].pins.len() {
                 self.found[k].pins[i] = root(&mut self.up, self.found[k].pins[i]);
+            }
+        }
+        for l in &mut self.links {
+            l.0 = root(&mut self.up, l.0);
+        }
+        for (p, _, o, path) in &self.links {
+            let others: Vec<_> = self.links.iter().filter(|l| l.0 == *p && l.2 != *o).collect();
+            if others.len() > 1 {
+                return bad("TwoWay", format!("The two-way connection of '{path}' leads to {} others. It joins only two blocks.", others.len()));
+            }
+            if self.found.iter().any(|f| f.pins.contains(p)) {
+                return bad("TwoWay", format!("The two-way connection of '{path}' leads to a block of another kind."));
+            }
+            match others.first() {
+                Some(l) => s.nodes[*o].ins = vec![l.1],
+                None => s.warnings.push(format!("The two-way connection of '{path}' leads nowhere.")),
             }
         }
         if self.found.is_empty() {
@@ -161,6 +183,13 @@ fn network(s: &mut Sim, found: Vec<Found>, wide: &HashMap<usize, usize>) -> R<()
     if found.len() == 1 && config.is_some() {
         return Ok(());
     }
+    if let Some(f) = found.iter().filter(|f| f.part.kind == "SolverConfiguration").nth(1) {
+        return bad("SolverConfiguration", format!("The physical network has several Solver Configuration blocks: '{}' and '{}'. Keep one of them.", config.unwrap().path, f.path));
+    }
+    if let Some(f) = found.iter().find(|f| f.gate != found[0].gate) {
+        return bad("Conditional", format!("The physical network with '{}' and '{}' crosses the border of a subsystem that runs only at times. Pass signals through converters instead.", found[0].path, f.path));
+    }
+    let gate = found[0].gate;
     let port = |f: &Found, k: usize| *f.part.left.iter().chain(f.part.right).nth(k).unwrap();
     let mut points: HashMap<usize, Point> = HashMap::new();
     let mut net = Net::default();
@@ -243,14 +272,18 @@ fn network(s: &mut Sim, found: Vec<Found>, wide: &HashMap<usize, usize>) -> R<()
         q.flow = vec![vec![]; q.vars.len()];
     }
     let mut ins: Vec<(usize, usize)> = vec![];
+    let fluid = super::fluid::Fluid::of(&found)?;
     for f in &found {
         net.parts.push(f.path.clone());
-        Asm { net: &mut net, points: &mut points, f, ins: &mut ins }.add()?;
+        Asm { net: &mut net, points: &mut points, f, ins: &mut ins, fluid }.add()?;
     }
+    super::body::mechanisms(&mut net, &found, &mut points)?;
     for p in &order {
         let q = &points[p];
         let owner = found.iter().position(|f| f.pins.contains(p)).unwrap() + 1;
-        if q.dom == Dom::Signal && q.driver.is_none() {
+        // A joint without a drive just moves freely.
+        let joint = found.iter().filter(|f| f.pins.contains(p)).all(|f| f.part.left.first().is_some_and(|q| q.dom == Dom::Frame));
+        if q.dom == Dom::Signal && q.driver.is_none() && !joint {
             let to = found.iter().filter(|f| f.pins.contains(p)).map(|f| f.path.clone());
             s.complain("UnconnectedInputMsg", format!("The physical signal into {} is not connected; it counts as 0.", list(to)))?;
         }
@@ -279,23 +312,40 @@ fn network(s: &mut Sim, found: Vec<Found>, wide: &HashMap<usize, usize>) -> R<()
         }
         Err(Fault::Loose(v)) => return bad("NoSolution", format!("The physical network does not determine all quantities of {}.", paths(&v))),
     };
-    if found.iter().any(|f| f.part.kind == "SolverConfiguration" && f.text["DoDC"] == "on") {
-        s.warnings.push(format!("'{path}': starting from steady state is not supported; the initial values of the blocks are used."));
-    }
-    if found.iter().any(|f| f.part.kind == "SolverConfiguration" && f.text["UseLocalSolver"] == "on") {
-        s.warnings.push(format!("'{path}': local solvers are not supported; the solver of the model is used."));
-    }
-    s.stiff.push((path.clone(), solver.speed(0.0, &vec![0.0; total])));
+    let dc = config.is_some_and(|f| f.is("DoDC", "on"));
+    let local = match config.filter(|f| f.is("UseLocalSolver", "on")) {
+        Some(f) => {
+            let h = f.pos("LocalSolverSampleTime")?;
+            let how = if f.is("LocalSolverChoice", "NE_TRAPEZOIDAL_ADVANCER") { Step::Trapezoid } else { Step::Euler };
+            if f.is("LocalSolverChoice", "NE_PARTITIONING_ADVANCER") {
+                s.warnings.push(format!("'{path}': the partitioning solver is not supported; backward Euler is used."));
+            }
+            let Some(next) = solver.stepped(h, how) else { return f.fail("the network cannot be solved with this sample time. Choose a slightly different one.") };
+            Some(Local { next: Some(next), h, how })
+        }
+        None => {
+            s.stiff.push((path.clone(), solver.speed(0.0, &vec![0.0; total])));
+            None
+        }
+    };
     // States that follow from others cannot start where they like.
     let kept: BTreeSet<usize> = solver.kept.iter().copied().collect();
-    let free: Vec<(usize, String, f64)> = states.iter().enumerate().filter(|(i, s)| !kept.contains(i) && s.2 == 4).map(|(i, s)| (dep[i], s.0.clone(), s.1)).collect();
-    let live = Rc::new(RefCell::new(Live { u: vec![0.0; total], t: 0.0, x: vec![0.0; solver.nx], solver, names, free }));
-    let mut host = Node::new(Op::Kernel(Box::new(Host { live: live.clone(), told: false, ends: ins.iter().map(|i| i.1).collect() })), &path, 0);
+    let free: Vec<(usize, String, f64)> = states.iter().enumerate().filter(|(i, s)| !dc && !kept.contains(i) && s.2 == 4).map(|(i, s)| (dep[i], s.0.clone(), s.1)).collect();
+    let live = Rc::new(RefCell::new(Live { u: vec![0.0; total], t: 0.0, x: solver.x0.clone(), solver, names, free }));
+    // Implicit steps let inputs act on quantities at once that they otherwise only push.
+    let after = local.as_ref().and_then(|l| l.next.clone());
+    let rate = |s: &mut Sim, n: usize| {
+        if let Some(l) = config.filter(|f| f.is("UseLocalSolver", "on")) {
+            s.nodes[n].rate = Rate::Every(l.num["LocalSolverSampleTime"][0], 0.0);
+        }
+    };
+    let mut host = Node::new(Op::Kernel(Box::new(Host { live: live.clone(), told: false, dc, tries: 0, local, ends: ins.iter().map(|i| i.1).collect() })), &path, 0);
     host.ins = ins.iter().map(|i| i.0).collect();
+    host.gate = gate;
     s.nodes.push(host);
     let h = s.nodes.len() - 1;
     let probe = |vars: Vec<usize>, factor: f64, offset: f64| {
-        let need: BTreeSet<usize> = vars.iter().flat_map(|v| live.borrow().solver.needs(*v)).map(|e| own(&ins, e)).collect();
+        let need: BTreeSet<usize> = vars.iter().flat_map(|v| live.borrow().solver.needs(*v).into_iter().chain(after.iter().flat_map(|o| o.needs(*v))).collect::<Vec<_>>()).map(|e| own(&ins, e)).collect();
         let mut i = vec![h];
         i.extend(need.iter().map(|k| ins[*k].0));
         let need = need.into_iter().map(|k| if k == 0 { 0..ins[0].1 } else { ins[k - 1].1..ins[k].1 }).collect();
@@ -309,16 +359,20 @@ fn network(s: &mut Sim, found: Vec<Found>, wide: &HashMap<usize, usize>) -> R<()
         }
         let n = f.node.unwrap();
         (s.nodes[n].op, s.nodes[n].ins) = probe(points[&f.pins[0]].vars.clone(), f.v("#factor")?, f.v("#offset")?);
+        rate(s, n);
     }
     if s.config["SimscapeLogType"] == "all" {
         let (op, i) = probe(log.iter().map(|l| l.0).collect(), 1.0, 0.0);
         let mut n = Node::new(op, &path, 0);
         n.ins = i;
+        n.gate = gate;
         s.nodes.push(n);
+        rate(s, s.nodes.len() - 1);
         let names = log.iter().map(|l| format!("{}\u{1}{}\u{1}{}", l.1, l.2, name_of(l.3))).collect::<Vec<_>>().join("\u{2}");
         s.stores.push((Stored { name: s.config["SimscapeLogName"].clone(), path: names, format: "Simlog".into(), ty: Ty::one(), data: vec![], to: To::Variable }, s.nodes.len() - 1));
     }
     s.nodes[h].rate = Rate::Continuous;
+    rate(s, h);
     Ok(())
 }
 /// The number of elements of each physical signal.
@@ -446,6 +500,16 @@ struct Host {
     told: bool,
     /// Where the elements of each input end.
     ends: Vec<usize>,
+    /// Start from a steady state, and how often that was tried.
+    dc: bool,
+    tries: u32,
+    local: Option<Local>,
+}
+/// A network that takes its own steps. The first sample is the start itself.
+struct Local {
+    next: Option<Solver>,
+    h: f64,
+    how: Step,
 }
 impl Host {
     fn read(&self, l: &mut Live, u: &In) {
@@ -473,22 +537,29 @@ impl Kernel for Host {
         Ok(())
     }
     fn states(&self) -> usize {
+        if self.local.is_some() {
+            return 0;
+        }
         self.live.borrow().solver.nx
     }
     fn init(&mut self, x: &mut [f64]) {
-        x.copy_from_slice(&self.live.borrow().solver.x0);
+        if self.local.is_none() {
+            x.copy_from_slice(&self.live.borrow().solver.x0);
+        }
     }
     fn feeds(&self, _: usize) -> bool {
         false
     }
     fn held(&self) -> Held {
-        if self.live.borrow().solver.moves() { Held::Smooth } else { Held::Jumps }
+        if self.local.is_none() && self.live.borrow().solver.moves() { Held::Smooth } else { Held::Jumps }
     }
     fn output(&mut self, c: &mut Ctx, _: &In, x: &mut [f64], o: &mut [f64]) -> R<()> {
         let mut l = self.live.borrow_mut();
         l.t = c.t;
-        l.x.copy_from_slice(x);
-        o[..x.len()].copy_from_slice(x);
+        if self.local.is_none() {
+            l.x.copy_from_slice(x);
+            o[..x.len()].copy_from_slice(x);
+        }
         Ok(())
     }
     fn commit(&mut self, c: &mut Ctx, u: &In, _: &[f64], _: &[f64]) -> R<()> {
@@ -505,15 +576,45 @@ impl Kernel for Host {
                 }
             }
         }
+        if let Some(s) = &mut self.local {
+            let l = &mut *l;
+            let x = if s.next.is_some() { l.x.clone() } else { l.solver.states() };
+            l.x = l.solver.carry(x, s.h, s.how);
+            if let Some(mut n) = s.next.take() {
+                n.follow(&l.solver);
+                l.solver = n;
+            }
+        }
         Ok(())
     }
     fn recalls(&self) -> bool {
-        self.live.borrow().solver.recalls()
+        self.dc || self.live.borrow().solver.recalls()
     }
-    fn settle(&mut self, c: &mut Ctx, u: &In) -> R<bool> {
+    fn settle(&mut self, c: &mut Ctx, u: &In, x: &mut [f64]) -> R<bool> {
+        if !c.hit {
+            return Ok(false);
+        }
         let mut l = self.live.borrow_mut();
         l.t = c.t;
         self.read(&mut l, u);
+        if self.dc && self.local.as_ref().is_none_or(|s| s.next.is_some()) && c.first() {
+            self.tries += 1;
+            let Live { solver, t, x: old, u, .. } = &mut *l;
+            let Some(new) = solver.steady(*t, old, u) else {
+                return bad("NoSteadyState", format!("No steady state was found for the network with {}. Something keeps growing, such as an angle or a charge, or the inputs allow no balance. Turn 'Start simulation from steady state' off.", list(l.names.iter().filter(|n| !n.is_empty()).cloned())));
+            };
+            let moved = old.iter().zip(&new).any(|(a, b)| (a - b).abs() > 1e-8 * a.abs().max(b.abs()).max(1e-6));
+            if moved && self.tries > 45 {
+                return bad("NoSteadyState", "No steady state was found: the signals that lead from the physical network back into it do not settle.".into());
+            }
+            if moved {
+                l.x = new;
+                if self.local.is_none() {
+                    x.copy_from_slice(&l.x);
+                }
+                return Ok(true);
+            }
+        }
         if !l.go() {
             return l.stuck();
         }
@@ -535,6 +636,9 @@ impl Kernel for Host {
         Ok(())
     }
     fn crossings(&self, u: &In, _: &[f64], push: &mut dyn FnMut(f64)) {
+        if self.local.is_some() {
+            return;
+        }
         let mut l = self.live.borrow_mut();
         self.read(&mut l, u);
         l.go();

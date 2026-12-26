@@ -941,8 +941,13 @@ impl Sim {
             for &i in &all {
                 let Op::Kernel(mut k) = std::mem::replace(&mut self.nodes[i].op, Op::Sink) else { unreachable!() };
                 let nd = &self.nodes[i];
-                let mut c = self.ctx(it, nd, t, true, false);
-                let r = k.settle(&mut c, &In { y: &self.y, ty: &self.ty, ins: &nd.ins }).map_err(|e| from(&nd.path, e));
+                if nd.gate.is_some_and(|g| self.y[g][0] == 0.0) {
+                    self.nodes[i].op = Op::Kernel(k);
+                    continue;
+                }
+                let on = !matches!(nd.rate, Rate::Every(a, b) if !self.rates.iter().zip(hit).any(|(r, h)| *h && (r.0, r.1) == (a, b)));
+                let mut c = self.ctx(it, nd, t, true, on);
+                let r = k.settle(&mut c, &In { y: &self.y, ty: &self.ty, ins: &nd.ins }, &mut x[nd.x.clone()]).map_err(|e| from(&nd.path, e));
                 self.nodes[i].op = Op::Kernel(k);
                 moved |= r?;
             }

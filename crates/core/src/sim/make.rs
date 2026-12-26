@@ -466,8 +466,15 @@ impl Builder<'_> {
             if k == "PMIOPort" {
                 return Ok(());
             }
-            if place.gate.is_some() || place.unit.is_some() {
-                return err(format!("Error in '{path}': physical blocks cannot be in a subsystem that runs only at times."));
+            if k == "TwoWayConnection" {
+                let (i, o) = (self.node(Op::Wire, path, 1, place), self.node(Op::Wire, path, 1, place));
+                e.ins.insert((id, 0), vec![(i, 0)]);
+                e.outs.insert((id, 0), o);
+                self.phys.link(parent, id, i, o, path);
+                return Ok(());
+            }
+            if place.unit.is_some() || place.gate.is_some_and(|g| matches!(self.s.nodes[g].op, Op::Gate { trigger: Some(_), .. })) {
+                return err(format!("Error in '{path}': physical blocks cannot be in a subsystem that is triggered, called or iterated."));
             }
             let n = match k {
                 "SimulinkPSConverter" | "PSSimulinkConverter" => Some(self.node(Op::Wire, path, 1, place)),
@@ -477,7 +484,7 @@ impl Builder<'_> {
                 if ni > 0 { e.ins.insert((id, 0), vec![(n, 0)]) .map_or((), |_| ()) } else { e.outs.insert((id, 0), n).map_or((), |_| ()) }
             }
             let mut a = Args { it: self.it, b, path, vars: &vars };
-            return self.phys.block(&mut a, parent, id, n);
+            return self.phys.block(&mut a, parent, id, n, place.gate);
         }
         let mut a = Args { it: self.it, b, path, vars: &vars };
         // A mask on a single block gives its settings names.

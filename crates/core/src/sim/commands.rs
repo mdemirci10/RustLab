@@ -716,13 +716,16 @@ fn port_handles(it: &mut Interp, path: &str, b: &Block, s: &System, id: u32, lin
         r.set(n, list(ctl.iter().filter(|x| x.0 == n).map(|x| x.1).collect()));
     }
     for (n, c, right, k) in [("LConn", 'l', false, b.conns().0), ("RConn", 'r', true, b.conns().1)] {
-        let v = (0..k).map(|k| mark(it, format!("{c}{k}"), !lines || s.wires.iter().any(|w| w.has((id, right, k))))).collect();
+        let v = (0..k).map(|k| if lines { wire_name(s, up, (id, right, k)).map_or(-1.0, |n| handle(it, &n)) } else { mark(it, format!("{c}{k}"), true) }).collect();
         r.set(n, list(v));
     }
     r.into()
 }
 /// Settings of a port or line: its name and whether it is logged.
 fn set_port(it: &mut Interp, path: &str, port: (char, usize), k: &str, v: &Value) -> R<()> {
+    if "lr".contains(port.0) {
+        return err("Physical ports and lines have no settings.");
+    }
     let (_, at) = locate(it, path)?;
     let id = *at.last().ok_or_else(|| MError::new("", "A model has no ports."))?;
     let (up, _) = split_parent(path)?;
@@ -856,7 +859,7 @@ pub fn register(t: &mut Table) {
             }
             _ => match from_library(&src) {
                 Some(b) => b,
-                None => return err_id("Simulink:Commands:AddBlockInvSrcBlock", format!("There is no block named '{src}' in the library.")),
+                None => return err_id("Simulink:Commands:AddBlockInvSrcBlock", super::phys::missing(&src).unwrap_or_else(|| format!("There is no block named '{src}' in the library."))),
             },
         };
         let (up, name) = split_parent(&dst)?;
@@ -908,7 +911,13 @@ pub fn register(t: &mut Table) {
                 let (_, at) = locate(it, &p)?;
                 let id = *at.last().unwrap_or(&0);
                 let s = system(it, &split_parent(&p)?.0)?;
-                s.lines.retain(|l| if side == 'o' { l.from != (id, k) } else { l.to != (id, k) });
+                if "lr".contains(side) {
+                    let all = s.joined((id, side == 'r', k));
+                    s.wires.retain(|w| !all.contains(&w.a));
+                } else {
+                    s.lines.retain(|l| if side == 'o' { l.from != (id, k) } else { l.to != (id, k) });
+                }
+                s.clean();
             }
             return Ok(vec![]);
         }
@@ -1442,6 +1451,12 @@ fn wire(s: &mut System, sys: &str, f: &str, t: &str, add: bool) -> R<()> {
     s.wires.retain(|x| !(x.has(w.a) && x.has(w.b)));
     if n == s.wires.len() { err(format!("There is no line from '{f}' to '{t}'.")) } else { Ok(()) }
 }
+/// What the handle of a physical line stands for: the first of the ports it joins.
+fn wire_name(s: &System, sys: &str, p: Pin) -> Option<String> {
+    let all = s.joined(p);
+    let q = all.first().filter(|_| all.len() > 1)?;
+    Some(format!("{sys}/{}\u{1}{}{}", s.blocks[&q.0].name.replace('/', "//"), if q.1 { 'r' } else { 'l' }, q.2))
+}
 fn line(it: &mut Interp, mut a: Vec<Value>, add: bool) -> R<Vec<Value>> {
     let sys = a[0].str()?;
     // Port handles stand for `block/number`.
@@ -1468,6 +1483,8 @@ fn line(it: &mut Interp, mut a: Vec<Value>, add: bool) -> R<Vec<Value>> {
         let conn = |p: &str| p.rsplit_once('/').and_then(|(_, k)| phys::wire::port_name(k)).is_some();
         if conn(f) || conn(t) {
             wire(s, &sys, f, t, add)?;
+            let p = f.rsplit_once('/').and_then(|(b, k)| s.find(&b.replace("//", "/")).zip(phys::wire::port_name(k)));
+            made.extend(p.and_then(|(id, (right, n))| wire_name(s, &sys, (id, right, n))));
             continue;
         }
         let port = |p: &str, out: bool| -> R<(u32, usize)> {

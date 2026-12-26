@@ -18,6 +18,8 @@ pub struct Found {
     pub pins: Vec<usize>,
     /// The node that leads a signal in or out.
     pub node: Option<usize>,
+    /// What turns the subsystem around it on and off.
+    pub gate: Option<usize>,
 }
 impl Found {
     pub fn fail<T>(&self, m: &str) -> R<T> {
@@ -82,6 +84,7 @@ pub struct Asm<'a> {
     pub f: &'a Found,
     /// Inputs of the network so far: the nodes they come from, and the elements before each.
     pub ins: &'a mut Vec<(usize, usize)>,
+    pub fluid: super::fluid::Fluid,
 }
 /// How the ports of a block share circuits, for finding ones without a reference.
 /// Each entry is a group of ports; `true` marks one that has a fixed point of its own.
@@ -496,8 +499,10 @@ impl Asm<'_> {
                     self.signal(k, n, j)?;
                 }
             }
+            // Bodies get their equations all at once, in `body`.
+            _ if f.part.left.iter().chain(f.part.right).any(|p| p.dom == Dom::Frame) => {}
             k => {
-                if !self.semi(k)? && !self.three(k)? {
+                if !self.semi(k)? && !self.three(k)? && !self.fluids(k)? && !self.driveline(k)? {
                     return f.fail(&format!("blocks of type '{k}' are not supported."));
                 }
             }

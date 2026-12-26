@@ -19,6 +19,7 @@ pub fn tint(d: Dom, dark: bool, plain: Color32) -> Color32 {
         Dom::Magnetic => c((165, 40, 110), (240, 125, 185)),
         Dom::Gas => c((120, 100, 70), (210, 185, 145)),
         Dom::Liquid => c((20, 115, 175), (95, 185, 240)),
+        Dom::Link => c((150, 60, 150), (225, 140, 225)),
         Dom::Frame => c((90, 90, 95), (185, 185, 190)),
         Dom::Any => plain,
     }
@@ -106,6 +107,10 @@ pub(super) fn picture(d: &Ink, b: &Block) -> bool {
         "SolverConfiguration" => {
             d.frame();
             d.two("solve", "network");
+        }
+        "TwoWayConnection" => {
+            d.tip((0.15, 0.5), (0.8, 0.5));
+            d.tip((0.8, 0.5), (0.2, 0.5));
         }
         "SimulinkPSConverter" | "PSSimulinkConverter" => {
             d.frame();
@@ -293,14 +298,13 @@ pub(super) fn picture(d: &Ink, b: &Block) -> bool {
             for i in 0..3 {
                 let y = (2 * i + 1) as f32 / 6.0;
                 d.path(&[(0.45, y), (1.0, y)]);
-                d.word((0.75, y - 0.09), ["a", "b", "c"][i], 8.0);
             }
         }
         "GroundedNeutral3" => {
-            d.path(&[(0.5, 0.0), (0.5, 0.45)]);
-            d.path(&[(0.38, 0.28), (0.62, 0.1)]);
-            for (i, w) in [0.38, 0.24, 0.1].into_iter().enumerate() {
-                let y = 0.45 + 0.18 * i as f32;
+            d.path(&[(0.0, 0.5), (0.5, 0.5), (0.5, 0.62)]);
+            d.path(&[(0.2, 0.65), (0.32, 0.35)]);
+            for (i, w) in [0.32, 0.2, 0.08].into_iter().enumerate() {
+                let y = 0.62 + 0.13 * i as f32;
                 d.path(&[(0.5 - w, y), (0.5 + w, y)]);
             }
         }
@@ -370,6 +374,160 @@ pub(super) fn picture(d: &Ink, b: &Block) -> bool {
             d.word((0.45, 0.42), "M", 12.0);
             d.word((0.45, 0.62), if k == "PMSM" { "PM 3~" } else { "3~" }, 8.0);
         }
+        "GasProperties" | "LiquidProperties" => {
+            d.frame();
+            d.word((0.5, 0.35), if k == "GasProperties" { "gas" } else { "liquid" }, 10.0);
+            d.word((0.5, 0.65), if k == "GasProperties" { "R, cp" } else { "ρ, β" }, 10.0);
+        }
+        "MMFSource" | "ControlledMMFSource" => round(&|| d.word((0.5, 0.5), "F", 11.0)),
+        "ElectromagneticConverter" | "ReluctanceForceActuator" => {
+            for right in [false, true] {
+                lead(right, 0, (if right { 0.7 } else { 0.3 }, 0.25));
+                lead(right, 1, (if right { 0.7 } else { 0.3 }, 0.75));
+            }
+            d.path(&[(0.3, 0.25), (0.7, 0.25)]);
+            d.path(&[(0.3, 0.75), (0.7, 0.75)]);
+            if k == "ElectromagneticConverter" {
+                d.coil((0.3, 0.25), (0.3, 0.75), 4, (0.12, 0.0));
+                d.path(&[(0.7, 0.25), (0.7, 0.75)]);
+            } else {
+                d.tip((0.5, 0.35), (0.5, 0.48));
+                d.tip((0.5, 0.65), (0.5, 0.52));
+            }
+        }
+        "ReservoirG" | "ReservoirIL" | "TankIL" => {
+            d.path(&[(0.15, 0.15), (0.15, 0.85), (0.85, 0.85), (0.85, 0.15)]);
+            if k == "ReservoirG" {
+                d.path(&[(0.15, 0.15), (0.85, 0.15)]);
+            } else {
+                d.path(&[(0.15, 0.4), (0.85, 0.4)]);
+            }
+            let right = !part.right.is_empty();
+            lead(right, 0, (if right { 0.85 } else { 0.15 }, 0.5));
+        }
+        "ChamberG" | "ChamberIL" => {
+            (0..count(false)).for_each(|i| lead(false, i, (0.2, (2 * i + 1) as f32 / (2 * count(false)) as f32)));
+            d.p.rect(Rect::from_two_pos(d.at(0.2, 0.12), d.at(0.9, 0.88)), 6.0 * d.k, d.paper, d.thin(), StrokeKind::Middle);
+            d.word((0.55, 0.5), "V", 12.0);
+        }
+        "RestrictionG" | "VariableRestrictionG" | "RestrictionIL" | "OrificeIL" => {
+            ends(0.2, 0.8);
+            d.path(&[(0.2, 0.5), (0.8, 0.5)]);
+            d.path(&[(0.25, 0.12), (0.5, 0.38), (0.75, 0.12)]);
+            d.path(&[(0.25, 0.88), (0.5, 0.62), (0.75, 0.88)]);
+            if count(false) > 1 {
+                d.path(&[(0.0, 0.25), (0.1, 0.25), (0.1, 0.05), (0.5, 0.05)]);
+                d.tip((0.5, 0.05), (0.5, 0.33));
+            }
+        }
+        "TranslationalConverterG" | "TranslationalConverterIL" => {
+            (0..count(false)).for_each(|i| lead(false, i, (0.15, (2 * i + 1) as f32 / (2 * count(false)) as f32)));
+            d.path(&[(0.8, 0.12), (0.15, 0.12), (0.15, 0.88), (0.8, 0.88)]);
+            d.path(&[(0.5, 0.12), (0.5, 0.88)]);
+            lead(true, 0, (0.8, 0.12));
+            lead(true, 1, (0.5, 0.75));
+        }
+        "PumpIL" => {
+            lead(false, 0, (0.4, 0.5));
+            lead(true, 0, (0.6, 0.3));
+            lead(true, 1, (0.6, 0.5));
+            lead(true, 2, (0.6, 0.7));
+            d.ring((0.45, 0.5), 16.0);
+            d.poly([(0.33, 0.6), (0.45, 0.22), (0.57, 0.6)].map(|q| d.at(q.0, q.1)).to_vec());
+        }
+        "PlanetaryGear" | "Differential" => {
+            lead(false, 0, (0.45, 0.5));
+            lead(true, 0, (0.6, 0.25));
+            lead(true, 1, (0.6, 0.75));
+            d.ring((0.45, 0.5), 18.0);
+            d.ring((0.45, 0.5), 5.0);
+            if k == "PlanetaryGear" {
+                d.ring((0.45, 0.27), 4.5);
+                d.ring((0.33, 0.62), 4.5);
+                d.ring((0.57, 0.62), 4.5);
+            }
+        }
+        "WormGear" | "BeltDrive" | "SliderCrank" | "Leadscrew" => {
+            ends(0.3, 0.72);
+            match k {
+                "WormGear" => {
+                    d.ring((0.62, 0.5), 11.0);
+                    d.path(&[(0.2, 0.15), (0.38, 0.3), (0.2, 0.42), (0.38, 0.58), (0.2, 0.7), (0.38, 0.85)]);
+                }
+                "BeltDrive" => {
+                    d.path(&[(0.28, 0.3), (0.72, 0.1)]);
+                    d.path(&[(0.28, 0.7), (0.72, 0.9)]);
+                    d.ring((0.28, 0.5), 7.0);
+                    d.ring((0.72, 0.5), 14.0);
+                }
+                "SliderCrank" => {
+                    d.ring((0.28, 0.5), 9.0);
+                    d.path(&[(0.28, 0.25), (0.72, 0.5)]);
+                    d.path(&[(0.64, 0.3), (0.82, 0.3), (0.82, 0.7), (0.64, 0.7), (0.64, 0.3)]);
+                }
+                _ => {
+                    d.path(&[(0.2, 0.35), (0.8, 0.35), (0.8, 0.65), (0.2, 0.65), (0.2, 0.35)]);
+                    (0..5).map(|i| 0.24 + 0.11 * i as f32).for_each(|x| d.path(&[(x, 0.65), (x + 0.08, 0.35)]));
+                }
+            }
+        }
+        "FrictionClutch" | "OneWayClutch" | "DiscBrake" => {
+            ends(0.42, 0.58);
+            d.path(&[(0.42, 0.15), (0.42, 0.85)]);
+            d.path(&[(0.58, 0.15), (0.58, 0.85)]);
+            match k {
+                "OneWayClutch" => d.tip((0.42, 0.25), (0.58, 0.25)),
+                "DiscBrake" => d.hatch(0.6, 0.9, 0.85, 0.12),
+                _ => {}
+            }
+            if k != "OneWayClutch" {
+                d.path(&[(0.0, 0.25), (0.36, 0.25)]);
+            }
+        }
+        "TireMagicFormula" => {
+            lead(false, 1, (0.45, 0.6));
+            lead(true, 0, (0.55, 0.4));
+            d.ring((0.5, 0.5), 18.0);
+            d.ring((0.5, 0.5), 8.0);
+        }
+        "VehicleBody" => {
+            d.path(&[(0.15, 0.6), (0.15, 0.42), (0.3, 0.4), (0.4, 0.22), (0.68, 0.22), (0.78, 0.4), (0.88, 0.44), (0.88, 0.6), (0.15, 0.6)]);
+            d.ring((0.3, 0.62), 7.0);
+            d.ring((0.74, 0.62), 7.0);
+        }
+        "WorldFrame" | "RigidTransform" | "TransformSensor" => {
+            // Three axes, and a second set where a frame leads to another.
+            let axes = |x: f32, y: f32, s: f32| [(0.0, -1.0), (1.0, 0.0), (-0.6, 0.6)].into_iter().for_each(|q| d.tip((x, y), (x + s * q.0, y + s * q.1)));
+            if k == "WorldFrame" {
+                axes(0.4, 0.6, 0.4);
+            } else {
+                axes(0.28, 0.72, 0.24);
+                axes(0.68, 0.45, 0.24);
+            }
+        }
+        "BrickSolid" => {
+            lead(false, 0, (0.2, 0.5));
+            d.path(&[(0.2, 0.35), (0.65, 0.35), (0.65, 0.85), (0.2, 0.85), (0.2, 0.35)]);
+            d.path(&[(0.2, 0.35), (0.4, 0.15), (0.85, 0.15), (0.65, 0.35)]);
+            d.path(&[(0.85, 0.15), (0.85, 0.65), (0.65, 0.85)]);
+        }
+        "CylindricalSolid" => {
+            lead(false, 0, (0.25, 0.5));
+            let oval = |y: f32, a: f32, b: f32| d.path(&(0..=24).map(|i| (a + (b - a) * i as f32 / 24.0).to_radians()).map(|t| (0.55 + 0.3 * t.cos(), y + 0.12 * t.sin())).collect::<Vec<_>>());
+            oval(0.22, 0.0, 360.0);
+            oval(0.78, 0.0, 180.0);
+            d.path(&[(0.25, 0.22), (0.25, 0.78)]);
+            d.path(&[(0.85, 0.22), (0.85, 0.78)]);
+        }
+        "SphericalSolid" | "InertiaBody" => {
+            lead(false, 0, (0.3, 0.5));
+            d.ring((0.55, 0.5), 13.0);
+            if k == "InertiaBody" {
+                d.word((0.55, 0.5), "I", 12.0);
+            } else {
+                d.path(&(0..=16).map(|i| (i as f32 / 16.0) * std::f32::consts::PI).map(|t| (0.55 + 0.32 * t.cos(), 0.5 + 0.1 * t.sin())).collect::<Vec<_>>());
+            }
+        }
         "Fuse" => {
             d.path(&[(0.2, 0.25), (0.8, 0.25), (0.8, 0.75), (0.2, 0.75), (0.2, 0.25)]);
             ends(0.5, 0.5);
@@ -389,7 +547,7 @@ pub(super) fn picture(d: &Ink, b: &Block) -> bool {
             d.word((0.31, 0.27), "+", 10.0);
             d.word((0.31, 0.71), "−", 10.0);
         }
-        "ElectricalReference" => {
+        "ElectricalReference" | "MagneticReference" | "AbsoluteReferenceG" | "AbsoluteReferenceIL" => {
             d.path(&[(0.5, 0.0), (0.5, 0.45)]);
             for (i, w) in [0.38, 0.24, 0.1].into_iter().enumerate() {
                 let y = 0.45 + 0.18 * i as f32;
@@ -417,19 +575,19 @@ pub(super) fn picture(d: &Ink, b: &Block) -> bool {
             d.word((0.64, 0.5), "−", 10.0);
         }),
         "ACVoltageSource" => round(&|| d.path(&wave)),
-        "DCCurrentSource" | "ControlledCurrentSource" | "HeatFlowSource" | "ControlledHeatFlowSource" | "HydraulicFlowSource" => round(&|| d.tip((0.3, 0.5), (0.7, 0.5))),
+        "DCCurrentSource" | "ControlledCurrentSource" | "HeatFlowSource" | "ControlledHeatFlowSource" | "HydraulicFlowSource" | "FlowSourceG" | "ControlledFlowSourceG" | "FlowSourceIL" | "ControlledFlowSourceIL" | "FluxSource" | "ControlledFluxSource" => round(&|| d.tip((0.3, 0.5), (0.7, 0.5))),
         "ACCurrentSource" => round(&|| {
             d.path(&wave.iter().map(|q| (q.0, q.1 - 0.06)).collect::<Vec<_>>());
             d.tip((0.35, 0.68), (0.65, 0.68));
         }),
         "ControlledVoltageSource" => round(&|| d.word((0.5, 0.5), "V", 11.0)),
         "TemperatureSource" | "ControlledTemperatureSource" => round(&|| d.word((0.5, 0.5), "T", 11.0)),
-        "HydraulicPressureSource" => round(&|| d.word((0.5, 0.5), "p", 11.0)),
+        "HydraulicPressureSource" | "PressureSourceG" | "ControlledPressureSourceG" | "PressureSourceIL" | "ControlledPressureSourceIL" => round(&|| d.word((0.5, 0.5), "p", 11.0)),
         "IdealForceSource" => round(&|| d.word((0.5, 0.5), "F", 11.0)),
         "IdealTorqueSource" => round(&|| d.word((0.5, 0.5), "M", 11.0)),
         "IdealTranslationalVelocitySource" => round(&|| d.word((0.5, 0.5), "v", 11.0)),
         "IdealAngularVelocitySource" => round(&|| d.word((0.5, 0.5), "ω", 11.0)),
-        "VoltageSensor" | "CurrentSensor" | "TemperatureSensor" | "HeatFlowSensor" | "HydraulicPressureSensor" | "HydraulicFlowSensor" | "IdealForceSensor" | "IdealTorqueSensor" | "IdealTranslationalMotionSensor" | "IdealRotationalMotionSensor" => {
+        "VoltageSensor" | "CurrentSensor" | "TemperatureSensor" | "HeatFlowSensor" | "HydraulicPressureSensor" | "HydraulicFlowSensor" | "IdealForceSensor" | "IdealTorqueSensor" | "IdealTranslationalMotionSensor" | "IdealRotationalMotionSensor" | "MMFSensor" | "FluxSensor" | "PressureTemperatureSensorG" | "FlowSensorG" | "PressureSensorIL" | "FlowSensorIL" => {
             ends(0.5, 0.5);
             for i in 0..count(true) - 1 {
                 lead(true, i, (0.5, 0.4));
@@ -550,7 +708,7 @@ pub(super) fn picture(d: &Ink, b: &Block) -> bool {
                 }
             }
         }
-        "LinearHydraulicResistance" => {
+        "LinearHydraulicResistance" | "FlowResistanceG" | "FlowResistanceIL" | "PipeIL" | "Reluctance" | "FundamentalReluctance" | "SaturatingReluctance" | "VariableReluctance" => {
             ends(0.15, 0.85);
             d.path(&[(0.15, 0.3), (0.85, 0.3), (0.85, 0.7), (0.15, 0.7), (0.15, 0.3)]);
             d.tip((0.28, 0.5), (0.72, 0.5));

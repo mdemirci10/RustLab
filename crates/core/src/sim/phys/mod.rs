@@ -8,6 +8,9 @@ pub(super) mod build;
 pub mod list;
 mod net;
 mod parts;
+mod body;
+mod drive;
+mod fluid;
 mod semi;
 mod three;
 pub mod ready;
@@ -35,6 +38,8 @@ pub enum Dom {
     Frame,
     /// A physical signal: values with a direction and no flow.
     Signal,
+    /// Two signals that pass each other.
+    Link,
     /// Whatever it is connected to.
     Any,
 }
@@ -52,6 +57,7 @@ impl Dom {
             Dom::Liquid => "isothermal liquid",
             Dom::Frame => "multibody frame",
             Dom::Signal => "physical signal",
+            Dom::Link => "two-way connection",
             Dom::Any => "physical",
         }
     }
@@ -73,6 +79,7 @@ impl Dom {
         match self {
             Dom::Three => vec![("va", "V", "ia", "A"), ("vb", "V", "ib", "A"), ("vc", "V", "ic", "A")],
             Dom::Gas => vec![("p", "Pa", "mdot", "kg/s"), ("T", "K", "Phi", "W")],
+            Dom::Frame => vec![],
             d => vec![d.pair()],
         }
     }
@@ -107,7 +114,6 @@ const ALSO: &[(&str, &str)] = &[
     ("idealhydraulicflowratesensor", "HydraulicFlowSensor"),
     ("idealhydraulicpressuresensor", "HydraulicPressureSensor"),
     ("pslookuptable1d", "PSLookup"),
-    ("twowayconnection", ""),
 ];
 /// The kind of block behind a path in a library of physical blocks.
 pub fn kind_at(path: &str) -> Option<&'static str> {
@@ -120,6 +126,11 @@ pub fn kind_at(path: &str) -> Option<&'static str> {
         return part(a.1).map(|p| p.kind);
     }
     PARTS.iter().find(|p| super::plain(p.lib.rsplit('/').next().unwrap_or("")) == n || super::plain(p.kind) == n).map(|p| p.kind)
+}
+/// Why a block of the physical libraries is not there, if it belongs to a kind of network that is missing.
+pub fn missing(path: &str) -> Option<String> {
+    let what = [("(MA)", "Moist air"), ("(TL)", "Thermal liquid"), ("(2P)", "Two-phase fluid")].iter().find(|k| path.trim_end().ends_with(k.0))?.1;
+    Some(format!("{what} networks are not supported, so there is no block '{}'. Use gas (G) or isothermal liquid (IL) blocks.", path.rsplit('/').next()?))
 }
 /// The kind of block a component file such as `foundation.electrical.elements.resistor` describes.
 pub fn component(path: &str) -> Option<&'static str> {

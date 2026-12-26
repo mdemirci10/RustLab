@@ -68,6 +68,14 @@ assert(all(abs(r.log.L.i.series.values(k & r.log.E.v.series.values > 1)) > 5), '
 near(trapz(r.t(k), r.log.L.i.series.values(k)) / 0.02, 10 / (2 * pi), 1e-3);
 assert(max(abs(r.log.L.i.series.values(r.t < 0.0049))) < 1e-4);
 
+%% ready converters: the average output, with what switch and diode take
+pwm = {'Pulse Generator', 'cU', {'Period', '5e-5', 'PulseWidth', '40'}; 'Simulink-PS Converter', 'U', {}};
+for k = {'Buck Converter', 'Boost Converter'}
+    if k{1}(2) == 'u', v = 0.4 * 24 - 0.6 * 0.6; i = v / 8; else, v = 24 / 0.6 - 0.6; i = v / 8 / 0.6; end
+    r = physnet('p', [V('V', 24); pwm; k, {'K'}, {{'v0', num2str(v, 17), 'i0', num2str(i, 17)}}; R('L', 8); G], {'>cU>U'; 'U K:L1'; 'V+K:L2'; 'K:R1 L+'; 'V-K:R2 L-G S'}, 0.02, 'MaxStep', '5e-6', 'RelTol', '1e-6');
+    t = r.t; y = r.log.L.v.series.values; j = t >= 0.015;
+    near(trapz(t(j), y(j)) / (t(end) - t(find(j, 1))), v, 0.03);
+end
 %% bridges: the average follows the duty cycle; dead time is carried by the diodes
 gate = {'Pulse Generator', 'P', {'Period', '1e-3', 'PulseWidth', '30'}; 'Logical Operator', 'N', {'Operator', 'NOT', 'OutDataTypeStr', 'double'}};
 r = physnet('b', [gate; {'Mux', 'M', {'Inputs', '2'}; 'Simulink-PS Converter', 'D', {'FilteringAndDerivatives', 'zero'}; 'Half Bridge', 'B', {}}; V('V', 100); R('R', 5); {'Inductor', 'L', {'L', '0.01', 'g', '0'}}; G], ...

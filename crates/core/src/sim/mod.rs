@@ -265,6 +265,7 @@ impl Block {
             "Chart" => chart::ports(self.get("Chart")),
             "SimulinkPSConverter" => (1, 0),
             "PSSimulinkConverter" => (0, 1),
+            "TwoWayConnection" => (1, 1),
             k if phys::part(k).is_some() => (0, 0),
             _ => self.given.unwrap_or((1, 1)),
         }
@@ -400,6 +401,8 @@ pub struct System {
     pub signals: BTreeMap<(u32, usize), Signal>,
     /// Corners of lines laid by hand, by the input port where they end.
     pub routes: BTreeMap<(u32, usize), Vec<[f64; 2]>>,
+    /// The same for physical lines, from the first port to the second.
+    pub bends: BTreeMap<(Pin, Pin), Vec<[f64; 2]>>,
     pub notes: Vec<Note>,
 }
 impl System {
@@ -441,6 +444,8 @@ impl System {
         let l = &self.lines;
         self.signals.retain(|k, s| (!s.name.is_empty() || s.log) && l.iter().any(|l| l.from == *k));
         self.routes.retain(|k, v| !v.is_empty() && l.iter().any(|l| l.to == *k));
+        let w = &self.wires;
+        self.bends.retain(|k, v| !v.is_empty() && w.iter().any(|w| (w.a, w.b) == *k));
     }
     /// Connect two ports. An input takes one line, so an old one gives way.
     pub fn connect(&mut self, l: Line) -> R<()> {
@@ -473,6 +478,7 @@ impl System {
     /// Place blocks in columns that follow the signals from left to right.
     pub fn arrange(&mut self) {
         self.routes.clear();
+        self.bends.clear();
         // Physical lines count like others, from the right side of one block to the left of the next.
         let mut lines = self.lines.clone();
         lines.extend(self.wires.iter().map(|w| if w.b.1 && !w.a.1 { (w.b, w.a) } else { (w.a, w.b) }).map(|(a, b)| Line { from: (a.0, usize::MAX - a.1 as usize), to: (b.0, usize::MAX - b.1 as usize) }));

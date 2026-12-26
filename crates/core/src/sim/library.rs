@@ -379,6 +379,8 @@ const fn q(group: &'static str, name: &'static str, kind: &'static str, params: 
 pub static PRESETS: &[Preset] = &[
     q("Electrical", "Battery", "SubSystem", &[("#", "battery")]),
     q("Electrical", "DC Motor", "SubSystem", &[("#", "dc motor")]),
+    q("Semiconductors", "Buck Converter", "SubSystem", &[("#", "buck")]),
+    q("Semiconductors", "Boost Converter", "SubSystem", &[("#", "boost")]),
     q(MAT, "Add", "Sum", &[("Inputs", "++"), ("IconShape", "rectangular")]),
     q(MAT, "Subtract", "Sum", &[("Inputs", "+-"), ("IconShape", "rectangular")]),
     q(MAT, "Divide", "Product", &[("Inputs", "*/")]),

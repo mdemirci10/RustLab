@@ -34,6 +34,6 @@ scripts!(classes, sparse, tables, dates);
 scripts!(symbolic);
 scripts!(images, matfiles);
 scripts!(control, signal, stats, optim, imaging);
-scripts!(slx, blocks, types, addons, physics, physics_parts, physics_three);
+scripts!(slx, blocks, types, addons, physics, physics_parts, physics_three, physics_solver, physics_fluids, physics_drive, physics_bodies, physics_lines);
 scripts!(charts);
 scripts!(ui, mex, sfun, codegen);
