@@ -8,11 +8,13 @@ pub(super) mod build;
 pub mod list;
 mod net;
 mod parts;
+mod semi;
+mod three;
 pub mod ready;
 pub mod units;
 pub mod wire;
 
-pub use list::{Part, PARTS};
+pub use list::{Part, PortDef, PARTS};
 pub use wire::{Pin, Wire};
 
 /// What kind of quantity a port deals in.
@@ -23,7 +25,15 @@ pub enum Dom {
     Rotational,
     Thermal,
     Hydraulic,
-    /// A physical signal: one value with a direction and no flow.
+    /// Three electrical phases in one line.
+    Three,
+    Magnetic,
+    Gas,
+    /// Isothermal liquid: pressure and mass flow.
+    Liquid,
+    /// Position and orientation of a rigid body.
+    Frame,
+    /// A physical signal: values with a direction and no flow.
     Signal,
     /// Whatever it is connected to.
     Any,
@@ -36,6 +46,11 @@ impl Dom {
             Dom::Rotational => "mechanical rotational",
             Dom::Thermal => "thermal",
             Dom::Hydraulic => "hydraulic",
+            Dom::Three => "three-phase electrical",
+            Dom::Magnetic => "magnetic",
+            Dom::Gas => "gas",
+            Dom::Liquid => "isothermal liquid",
+            Dom::Frame => "multibody frame",
             Dom::Signal => "physical signal",
             Dom::Any => "physical",
         }
@@ -48,7 +63,17 @@ impl Dom {
             Dom::Rotational => ("w", "rad/s", "t", "N*m"),
             Dom::Thermal => ("T", "K", "Q", "W"),
             Dom::Hydraulic => ("p", "Pa", "q", "m^3/s"),
+            Dom::Magnetic => ("mmf", "A", "phi", "Wb"),
+            Dom::Liquid => ("p", "Pa", "mdot", "kg/s"),
             _ => ("s", "1", "", "1"),
+        }
+    }
+    /// The values a point has, with names and units, and the flows that belong to them.
+    fn pairs(self) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+        match self {
+            Dom::Three => vec![("va", "V", "ia", "A"), ("vb", "V", "ib", "A"), ("vc", "V", "ic", "A")],
+            Dom::Gas => vec![("p", "Pa", "mdot", "kg/s"), ("T", "K", "Phi", "W")],
+            d => vec![d.pair()],
         }
     }
     fn reference(self) -> &'static str {
@@ -57,6 +82,11 @@ impl Dom {
             Dom::Translational => "Mechanical Translational Reference",
             Dom::Rotational => "Mechanical Rotational Reference",
             Dom::Thermal => "Thermal Reference",
+            Dom::Three => "Grounded Neutral (Three-Phase)",
+            Dom::Magnetic => "Magnetic Reference",
+            Dom::Gas => "Absolute Reference (G)",
+            Dom::Liquid => "Reservoir (IL)",
+            Dom::Frame => "World Frame",
             _ => "Hydraulic Reference",
         }
     }
@@ -82,7 +112,7 @@ const ALSO: &[(&str, &str)] = &[
 /// The kind of block behind a path in a library of physical blocks.
 pub fn kind_at(path: &str) -> Option<&'static str> {
     let first = path.split('/').next()?.trim();
-    if !["fl_lib", "nesl_utility", "rustlab_lib"].contains(&first) {
+    if !["fl_lib", "nesl_utility", "rustlab_lib", "ee_lib", "sdl_lib", "sm_lib"].contains(&first) {
         return None;
     }
     let n = super::plain(path.rsplit('/').next()?);

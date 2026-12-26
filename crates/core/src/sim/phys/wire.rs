@@ -41,7 +41,7 @@ impl Block {
     /// Label, kind and direction of a port, as far as the block itself tells.
     pub fn conn(&self, right: bool, n: usize) -> Option<(String, Dom, bool)> {
         if let Some(p) = part(&self.kind) {
-            return if right { p.right } else { p.left }.get(n).map(|p| (p.0.to_string(), p.1, p.2));
+            return if right { p.right } else { p.left }.get(n).map(|p| (p.label.to_string(), p.dom, p.out));
         }
         if let Some(s) = &self.sub {
             return s.sided(right).get(n).map(|i| (plain_name(&s.blocks[i].name), Dom::Any, false));

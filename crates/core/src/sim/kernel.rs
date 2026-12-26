@@ -322,6 +322,14 @@ pub trait Kernel {
     fn commit(&mut self, _c: &mut Ctx, _u: &In, _x: &[f64], _o: &[f64]) -> R<()> {
         Ok(())
     }
+    /// Whether the block remembers things that change its outputs at once.
+    fn recalls(&self) -> bool {
+        false
+    }
+    /// Bring what is remembered up to date with the inputs. True asks to compute all outputs again.
+    fn settle(&mut self, _c: &mut Ctx, _u: &In) -> R<bool> {
+        Ok(false)
+    }
     fn derivative(&mut self, _c: &mut Ctx, _u: &In, _x: &[f64], _dx: &mut [f64]) -> R<()> {
         Ok(())
     }

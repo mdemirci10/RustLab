@@ -217,7 +217,7 @@ impl Sim {
             if *write { b.s.nodes[*n].op = Op::Write(s.2) } else { b.s.nodes[*n].ins[0] = s.2 }
         }
         let Builder { mut s, it, phys, .. } = b;
-        phys.finish(&mut s)?;
+        phys.finish(&mut s, it)?;
         s.finish(it)?;
         if it.sim.control.live.load(std::sync::atomic::Ordering::Relaxed) {
             let mut o: std::collections::BTreeMap<String, Vec<PortInfo>> = Default::default();

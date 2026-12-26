@@ -499,6 +499,24 @@ impl Sim {
         self.y = self.ty.iter().map(|k| vec![0.0; k.len()]).collect();
         Ok(())
     }
+    /// Widths of the signals that are certain already, given those of some nodes.
+    pub(super) fn widths(&mut self, it: &mut Interp, known: &std::collections::HashMap<usize, usize>) -> Vec<Option<usize>> {
+        let n = self.nodes.len();
+        let mut w: Vec<Option<Ty>> = (0..n).map(|i| known.get(&i).map(|k| Ty::wide(*k))).collect();
+        loop {
+            let mut moved = false;
+            for i in 0..n {
+                if w[i].is_none() && self.nodes[i].ins.iter().all(|k| *k < n && w[*k].is_some()) {
+                    // What is wrong here is reported later.
+                    w[i] = self.node_ty(it, i, &w).unwrap_or(None);
+                    moved |= w[i].is_some();
+                }
+            }
+            if !moved {
+                return w.into_iter().map(|t| t.map(|t| t.len())).collect();
+            }
+        }
+    }
     fn node_ty(&mut self, it: &mut Interp, i: usize, w: &[Option<Ty>]) -> R<Option<Ty>> {
         let t = self.raw_ty(it, i, w).map_err(|e| from(&self.nodes[i].path, e))?;
         let f = &self.nodes[i].fit;
@@ -913,6 +931,28 @@ impl Sim {
         let r = self.evaluate(it, &order, t, x, Some(hit));
         self.order = order;
         r
+    }
+    /// Let blocks with a memory react to this step before anything is recorded or integrated.
+    fn settle(&mut self, it: &mut Interp, t: f64, x: &mut Vec<f64>, hit: &[bool]) -> R<()> {
+        let all: Vec<usize> = (0..self.nodes.len()).filter(|i| matches!(&self.nodes[*i].op, Op::Kernel(k) if k.recalls())).collect();
+        // One switch may trip the next; ones that trip each other for ever wait for the next step.
+        for _ in 0..50 {
+            let mut moved = false;
+            for &i in &all {
+                let Op::Kernel(mut k) = std::mem::replace(&mut self.nodes[i].op, Op::Sink) else { unreachable!() };
+                let nd = &self.nodes[i];
+                let mut c = self.ctx(it, nd, t, true, false);
+                let r = k.settle(&mut c, &In { y: &self.y, ty: &self.ty, ins: &nd.ins }).map_err(|e| from(&nd.path, e));
+                self.nodes[i].op = Op::Kernel(k);
+                moved |= r?;
+            }
+            if !moved {
+                break;
+            }
+            // Iterated subsystems move on when they run, so they must not run twice.
+            if self.units.is_empty() { self.major(it, t, x, hit)? } else { self.minor(it, t, x)? }
+        }
+        Ok(())
     }
     fn minor(&mut self, it: &mut Interp, t: f64, x: &mut Vec<f64>) -> R<()> {
         let order = std::mem::take(&mut self.order);
@@ -1787,6 +1827,7 @@ impl Sim {
             }
             let hit: Vec<bool> = self.rates.iter().map(|r| (r.1 + r.2 as f64 * r.0 - t).abs() <= 1e-9 * r.0 + 1e-13 * t.abs()).collect();
             self.major(it, t, &mut x, &hit)?;
+            self.settle(it, t, &mut x, &hit)?;
             if let Some((y, x)) = before.take() {
                 // A smooth signal that jumps here gets a point just before, so the jump is upright.
                 let jump = self.outs.iter().chain(self.scopes.iter().flat_map(|s| &s.ins)).chain(self.stores.iter().map(|s| &s.1)).any(|i| !self.nodes[*i].held && self.y[*i].iter().zip(&y[*i]).any(|(a, b): (&f64, &f64)| (a - b).abs() > 1e-6 * a.abs().max(b.abs()).max(1e-6)));
