@@ -2,7 +2,7 @@
 //! values kept with the model, as a MAT-file written in base 64, so that every kind of model file holds them.
 use super::mask::{run, Vars};
 use super::Model;
-use crate::builtins::matfile;
+use crate::builtins::objects;
 use crate::builtins::Table;
 use crate::interp::Interp;
 use crate::value::*;
@@ -29,16 +29,16 @@ fn decode(s: &str) -> Vec<u8> {
     }).collect()
 }
 /// The values kept with the model.
-fn kept(m: &Model) -> R<Vec<(String, Value)>> {
+fn kept(it: &mut Interp, m: &Model) -> R<Vec<(String, Value)>> {
     let s = m.get(DATA).unwrap_or("");
-    if s.is_empty() { Ok(vec![]) } else { Ok(matfile::read(&decode(s))?.0) }
+    if s.is_empty() { Ok(vec![]) } else { Ok(objects::load(it, &decode(s))?.0) }
 }
 /// All variables of the workspace; values kept with the model come after its program.
 pub fn vars(it: &mut Interp, m: &Model) -> R<Vars> {
     let wrong = |e: MError| if e.id == "RustLab:interrupt" { e } else { MError::new("Simulink:Workspace:Source", format!("Error in the workspace of model '{}': {}", m.name, e.msg)) };
     let code = m.get(CODE).unwrap_or("").to_string();
     let mut v = if code.trim().is_empty() { vec![] } else { run(it, &code, vec![]).map_err(wrong)? };
-    for (n, x) in kept(m).map_err(wrong)? {
+    for (n, x) in kept(it, m).map_err(wrong)? {
         v.retain(|y| *y.0 != *n);
         v.push((n.as_str().into(), x));
     }
@@ -71,7 +71,7 @@ pub fn register(t: &mut Table) {
         if let Some(v) = a.get(1) {
             let Value::Struct(s) = v else { return err("A structure is expected.") };
             let list: Vec<(String, Value)> = s.elems.data.first().map_or(vec![], |d| s.keys.iter().map(|k| k.to_string()).zip(d.iter().cloned()).collect());
-            let (d, lost) = matfile::write(&list);
+            let (d, lost) = objects::save(it, &list, false)?;
             if let Some(n) = lost.first() {
                 return err_id("Simulink:Workspace:Type", format!("The variable '{n}' has a type that cannot be kept in the workspace of a model."));
             }
@@ -80,7 +80,7 @@ pub fn register(t: &mut Table) {
             it.sim.dirty = true;
             return Ok(vec![]);
         }
-        let own = kept(&m)?;
+        let own = kept(it, &m)?;
         let pack = |v: Vec<(String, Value)>| -> Value {
             let mut s = StructArr::from_pairs(vec![]);
             v.into_iter().for_each(|(k, v)| s.set(&k, v));

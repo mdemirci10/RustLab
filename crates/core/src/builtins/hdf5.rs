@@ -1033,9 +1033,16 @@ impl<'a> File<'a> {
                 let data = part("data")?.unwrap_or_else(Tensor::empty);
                 return sparse_from(rows, &ir.re, &jc.re, data.re, data.im, class == "logical");
             }
-            if !matches!(&*class, "" | "struct") {
+            // Function handles and members of enumerations are structures of their own kind.
+            let kind = number("MATLAB_object_decode")?;
+            if !matches!(&*class, "" | "struct") && !matches!(kind, Some(1.0 | 3.0)) {
                 return unknown();
             }
+            let named = |v: Value| match kind {
+                Some(1.0) => objects::marker(objects::HANDLE, vec![("value", v)]),
+                Some(3.0) => objects::marker(objects::OPAQUE, vec![("class", class.as_str().into()), ("meta", v)]),
+                _ => v,
+            };
             l.sort_by_key(|x| fields.iter().position(|f| *f == x.0).unwrap_or(NONE));
             let keys: Vec<Rc<str>> = l.iter().map(|x| Rc::from(&*x.0)).collect();
             // Struct arrays keep one list of references per field.
@@ -1053,7 +1060,7 @@ impl<'a> File<'a> {
             }
             if cols.is_empty() || cols.len() < l.len() {
                 let v = l.iter().map(|x| self.value(x.1, depth + 1)).collect::<R<Vec<_>>>()?;
-                return Ok(StructArr { keys, elems: Arr::new(vec![1, 1], vec![v]), cls: None }.into());
+                return Ok(named(StructArr { keys, elems: Arr::new(vec![1, 1], vec![v]), cls: None }.into()));
             }
             let dims = cols[0].mdims();
             let mut e: Vec<Vec<Value>> = vec![vec![]; dims.iter().product()];
@@ -1063,7 +1070,7 @@ impl<'a> File<'a> {
                 }
                 e.iter_mut().zip(self.refs(c, depth)?).for_each(|(e, v)| e.push(v));
             }
-            return Ok(StructArr { keys, elems: Arr::new(dims, e), cls: None }.into());
+            return Ok(named(StructArr { keys, elems: Arr::new(dims, e), cls: None }.into()));
         }
         if !m.iter().any(|m| m.0 == 8) {
             return unknown();
@@ -1094,8 +1101,34 @@ impl<'a> File<'a> {
                 Some(c) => Tensor { class: c, ..(*t).clone() }.into(),
                 None => return unknown(),
             },
+            (c, v @ Value::Num(_)) if number("MATLAB_object_decode")? == Some(3.0) => objects::marker(objects::OPAQUE, vec![("class", c.into()), ("meta", v)]),
             _ => return unknown(),
         })
+    }
+    /// The cells that describe objects.
+    fn described(&self, p: usize) -> R<Vec<Value>> {
+        let d = self.dataset(&self.header(p)?)?;
+        if !matches!(d.dt.kind, Kind::Ref) {
+            return bad();
+        }
+        let at = d.raw.chunks_exact(self.so).map(|r| r.iter().rev().fold(0usize, |v, b| v << 8 | *b as usize));
+        at.map(|a| {
+            if a == 0 {
+                return Ok(Value::empty());
+            }
+            let p = self.base.saturating_add(a);
+            let m = self.header(p)?;
+            // Words of 64 bits must stay exact.
+            let empty = self.attributes(&m)?.iter().any(|a| a.0 == "MATLAB_empty");
+            if !empty && m.iter().any(|m| m.0 == 8) {
+                let d = self.dataset(&m)?;
+                if d.dt.class() == Some(Class::UInt64) && d.dt.size == 8 {
+                    let w: Vec<u64> = d.raw.chunks_exact(8).map(|b| if d.dt.big { u64::from_be_bytes } else { u64::from_le_bytes }(b.try_into().unwrap())).collect();
+                    return Ok(objects::wide(&d.mdims(), &w));
+                }
+            }
+            self.value(p, 1)
+        }).collect()
     }
     /// Header position of the object at a path such as `/group/data`.
     fn find(&self, path: &str) -> R<usize> {
@@ -1119,7 +1152,7 @@ impl<'a> File<'a> {
     }
 }
 /// The variables of a MAT-file, and those of classes that have no counterpart here.
-pub fn read(b: &[u8]) -> R<(Vec<(String, Value)>, Vec<String>)> {
+pub fn read(b: &[u8]) -> R<super::matfile::Contents> {
     let f = File::open(b)?;
     let (mut vars, mut skipped) = (vec![], vec![]);
     for (k, p) in f.links(&f.header(f.root)?)? {
@@ -1132,7 +1165,11 @@ pub fn read(b: &[u8]) -> R<(Vec<(String, Value)>, Vec<String>)> {
             Err(e) => return Err(e),
         }
     }
-    Ok((vars, skipped))
+    let cells = match f.find("/#subsystem#/MCOS") {
+        Ok(p) => f.described(p)?,
+        Err(_) => vec![],
+    };
+    Ok((vars, skipped, cells))
 }
 
 // --- writer ---
@@ -1144,6 +1181,8 @@ struct Writer {
     refs: Vec<(String, usize)>,
     /// Open collection for variable-length data: (position, end, next object, next number).
     heap: (usize, usize, usize, u16),
+    /// Class and kind of the object that the next value stands for.
+    kind: Option<(String, f64)>,
 }
 struct Attr {
     name: String,
@@ -1207,7 +1246,7 @@ impl Writer {
         let base = user.len();
         let mut o = user;
         o.extend([0; 96]);
-        Writer { o, base, refs: vec![], heap: (0, 0, 0, 0) }
+        Writer { o, base, refs: vec![], heap: (0, 0, 0, 0), kind: None }
     }
     fn here(&mut self) -> usize {
         self.o.resize(pad8(self.o.len()), 0);
@@ -1358,6 +1397,12 @@ impl Writer {
             a.extend([class_attr(class), int_attr("MATLAB_empty", 1.0, Class::UInt8)]);
             Some(w.data(code(Class::UInt64), &[dims.len()], &u64s(dims.iter().copied()), a))
         };
+        // What the value stands for, when it is not itself.
+        let kind = if matches!(v, Value::Struct(s) if s.cls.is_some()) { None } else { self.kind.take() };
+        let named = |c: &str| match &kind {
+            Some((c, k)) => vec![class_attr(c), int_attr("MATLAB_object_decode", *k, Class::Int32)],
+            None => vec![class_attr(c)],
+        };
         match v {
             Value::Num(t) => {
                 let mut at = match t.class {
@@ -1370,17 +1415,30 @@ impl Writer {
                 }
                 let t = utf16(t);
                 let (code, raw) = numbers_of(&t);
-                at.push(class_attr(t.class.name()));
+                at.extend(named(t.class.name()));
                 Some(self.data(code, &rev(&t.dims), &raw, at))
             }
-            Value::Str(s) if s.data.len() == 1 => self.value(&s.data[0].as_str().into()),
-            Value::Str(s) => self.value(&Arr::new(s.dims.clone(), s.data.iter().map(|x| Value::from(x.as_str())).collect()).into()),
             Value::Cell(c) => {
                 if c.data.is_empty() {
                     return empty(self, "cell", vec![]);
                 }
                 let r = c.data.iter().map(|x| self.refer(x)).collect::<Option<Vec<_>>>()?;
-                Some(self.data(ref_code(), &rev(&dims), &u64s(r), vec![class_attr("cell")]))
+                Some(self.data(ref_code(), &rev(&dims), &u64s(r), named("cell")))
+            }
+            Value::Struct(s) if s.cls == Some(objects::WIDE) => {
+                let d = objects::marked(v, objects::WIDE)?;
+                let dims: Vec<usize> = d[0].tensor().ok()?.re.iter().map(|x| *x as usize).collect();
+                Some(self.data(code(Class::UInt64), &rev(&dims), &pack(&d[1].tensor().ok()?.re, 6), vec![class_attr("uint64")]))
+            }
+            Value::Struct(s) if s.cls == Some(objects::HANDLE) => {
+                let v = objects::marked(v, objects::HANDLE)?[0].clone();
+                self.kind = Some(("function_handle".into(), 1.0));
+                self.value(&v)
+            }
+            Value::Struct(s) if s.cls == Some(objects::OPAQUE) => {
+                let d = objects::marked(v, objects::OPAQUE)?;
+                self.kind = Some((d[0].str_opt()?, 3.0));
+                self.value(&d[1])
             }
             Value::Struct(s) => {
                 let mut at = if s.keys.is_empty() { vec![] } else { vec![self.fields(&s.keys)] };
@@ -1397,7 +1455,7 @@ impl Writer {
                     };
                     l.push((k.to_string(), a));
                 }
-                at.push(class_attr("struct"));
+                at.extend(named("struct"));
                 Some(self.group(l, at))
             }
             Value::Sparse(s) => {
@@ -1498,7 +1556,7 @@ impl Data {
     }
 }
 /// The bytes of a version 7.3 MAT-file and the names of variables that could not be stored.
-pub fn write(vars: &[(String, Value)]) -> (Vec<u8>, Vec<String>) {
+pub fn write(vars: &[(String, Value)], cells: Option<Arr<Value>>) -> (Vec<u8>, Vec<String>) {
     let mut user = b"MATLAB 7.3 MAT-file, written by RustLab, HDF5 schema 1.00 .".to_vec();
     user.resize(116, b' ');
     user.extend([0, 0, 0, 0, 0, 0, 0, 0, 0, 2, b'I', b'M']);
@@ -1513,9 +1571,13 @@ pub fn write(vars: &[(String, Value)]) -> (Vec<u8>, Vec<String>) {
                 w.o.truncate(start.0);
                 w.refs.truncate(start.1);
                 w.heap = (0, 0, 0, 0);
+                w.kind = None;
                 skipped.push(k.clone());
             }
         }
+    }
+    if let Some(a) = cells.and_then(|c| w.value(&objects::wrapper(c))) {
+        links.push(("#subsystem#".into(), w.group(vec![("MCOS".into(), a)], vec![])));
     }
     if !w.refs.is_empty() {
         let r = std::mem::take(&mut w.refs);

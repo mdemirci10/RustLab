@@ -26,7 +26,7 @@ mod slx;
 mod solver;
 pub mod store;
 pub mod tree;
-mod zip;
+pub mod zip;
 
 pub use library::*;
 pub use mask::Mask;

@@ -22,6 +22,8 @@ mod strings;
 mod symbolic;
 mod toolbox;
 mod vision;
+mod xlsx;
+pub(crate) mod objects;
 pub mod ui;
 
 pub use io::Files;
@@ -78,6 +80,7 @@ pub fn table() -> Table {
     special::register(&mut t);
     toolbox::register(&mut t);
     vision::register(&mut t);
+    xlsx::register(&mut t);
     crate::sim::commands::register(&mut t);
     t
 }

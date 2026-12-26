@@ -10,6 +10,24 @@ classdef (TableLike = 'data') tabular_
         meta = struct('Description', '', 'UserData', [], 'VariableUnits', {{}}, 'VariableDescriptions', {{}})
     end
     methods (Hidden)
+        % For MAT-files.
+        function s = matsavetable_(o)
+            m = o.meta; w = numel(o.data); none = cell(1, 0); e = struct();
+            if isa(o, 'table')
+                p = struct('useVariableNamesOriginal', false, 'useDimensionNamesOriginal', false, 'CustomProps', e, 'VariableCustomProps', e, 'versionSavedFrom', 4, 'minCompatibleVersion', 1, 'incompatibilityMsg', '', 'VersionSavedFrom', 4, 'Description', m.Description, 'VariableNamesOriginal', [], 'DimensionNames', [], 'DimensionNamesOriginal', [], 'UserData', [], 'VariableDescriptions', [], 'VariableUnits', [], 'VariableContinuity', []);
+                p.VariableNamesOriginal = none; p.DimensionNames = o.dimnames; p.DimensionNamesOriginal = none; p.UserData = m.UserData; p.VariableDescriptions = m.VariableDescriptions; p.VariableUnits = m.VariableUnits;
+                s = struct('data', [], 'ndims', 2, 'nrows', o.rows, 'rownames', [], 'nvars', w, 'varnames', [], 'props', p); s.data = o.data; s.rownames = o.rownames; s.varnames = o.names;
+            else
+                a = struct('Description', m.Description, 'UserData', [], 'TableCustomProperties', e); a.UserData = m.UserData;
+                q = struct('CustomProps', e, 'VariableCustomProps', e, 'versionSavedFrom', 6, 'minCompatibleVersion', 2, 'incompatibilityMsg', '', 'arrayProps', a, 'data', [], 'numDims', 2, 'dimNames', [], 'numRows', o.rows, 'rowTimes', [], 'numVars', w, 'varNames', [], 'useVarNamesOrig', false, 'useDimNamesOrig', false, 'dimNamesOrig', [], 'varNamesOrig', [], 'varDescriptions', [], 'varUnits', [], 'timeEvents', [], 'varContinuity', []);
+                q.data = o.data; q.dimNames = o.dimnames; q.rowTimes = o.times; q.varNames = o.names; q.dimNamesOrig = none; q.varNamesOrig = none; q.varDescriptions = m.VariableDescriptions; q.varUnits = m.VariableUnits; s = struct('any', q);
+            end
+        end
+        function o = mattable_(o, d, n, m, dims, p, units, desc)
+            o.data = reshape(d, 1, []); o.names = reshape(cellstr(n), 1, []); o.rows = double(m); if numel(dims) == 2, o.dimnames = reshape(cellstr(dims), 1, []); end
+            q = o.meta; q.Description = char(matfield_(p, 'Description', '')); q.UserData = matfield_(p, 'UserData', []); if ~isempty(units), q.VariableUnits = matfield_(p, units, {}); q.VariableDescriptions = matfield_(p, desc, {}); end, o.meta = q;
+        end
+        function o = mattimes_(o, t, units, desc), o.times = reshape(t, [], 1); q = o.meta; q.VariableUnits = units; q.VariableDescriptions = desc; o.meta = q; end
         function T = build_(T, a, names)
             n = {}; rn = {}; sz = []; ty = {}; k = 1;
             while k < numel(a)

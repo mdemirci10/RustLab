@@ -265,6 +265,10 @@ impl ObjArr {
             _ => false,
         })
     }
+    /// Names and values of the properties of the first element that a file keeps.
+    pub fn stored(&self) -> Vec<(String, Value)> {
+        self.cls.props.iter().enumerate().filter(|p| !p.1.constant && !p.1.dependent).map(|(i, p)| (p.name.to_string(), self.slot(i))).collect()
+    }
     /// Sizes of everything stored in the object.
     pub fn values(&self) -> Vec<Value> {
         self.elems.data.iter().flat_map(|e| if let Inst::Val(p) = e { p.clone() } else { vec![] }).collect()
@@ -767,6 +771,14 @@ impl Interp {
             Some(r) => Ok(r),
             None => self.call_builtin(m, args, nargout),
         }
+    }
+
+    /// The value of an expression that sees only these variables.
+    pub(crate) fn eval_with(&mut self, e: &Expr, vars: Vec<(Rc<str>, Value)>) -> R<Value> {
+        self.frames.push(Frame { vars: vars.into_iter().collect(), ..Default::default() });
+        let r = self.eval(e);
+        self.frames.pop();
+        r
     }
 
     // ---- enumerations ----

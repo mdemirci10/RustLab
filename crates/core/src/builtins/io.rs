@@ -206,6 +206,46 @@ fn mat_path(p: &str) -> PathBuf {
     if p.extension().is_none() { p.with_extension("mat") } else { p }
 }
 
+/// The type of numbers in a file, the type for the result, and how many are together: 'uint8', 'uint8=>char', '*single', '2*int16'.
+fn precision(v: Option<&Value>) -> R<(Class, Class, usize)> {
+    let s = v.map_or(Ok("uint8".to_string()), |v| v.str())?;
+    let (mut from, mut to, mut together) = (s.trim(), None, 1);
+    if let Some((a, b)) = from.split_once("=>") {
+        (from, to) = (a.trim(), Some(b.trim()));
+    }
+    let mut same = false;
+    if let Some((a, b)) = from.split_once('*') {
+        if a.is_empty() { same = true } else { together = a.trim().parse::<usize>().unwrap_or(0) }
+        from = b.trim();
+    }
+    let class = |s: &str| Some(match s {
+        "uchar" | "unsigned char" | "uint8" => Class::UInt8,
+        "schar" | "signed char" | "int8" | "integer*1" => Class::Int8,
+        "short" => Class::Int16,
+        "ushort" | "unsigned short" => Class::UInt16,
+        "int" | "long" => Class::Int32,
+        "uint" | "ulong" | "unsigned int" => Class::UInt32,
+        "float" | "float32" | "real*4" => Class::Single,
+        "float64" | "real*8" => Class::Double,
+        "logical" => return None,
+        s => return Class::from_name(s),
+    });
+    match (class(from), to.map_or(Some(Class::Double), class)) {
+        (Some(f), Some(t)) if together > 0 => {
+            // Characters take one byte in the file.
+            let read = if f == Class::Char { Class::UInt8 } else { f };
+            Ok((read, if same { f } else { t }, together))
+        }
+        _ => err_id("MATLAB:badprecision_mx", format!("Invalid precision '{s}'. Use a type such as 'uint8', 'int16', 'single', '*uint8' or 'uint8=>char'.")),
+    }
+}
+fn big_end(v: Option<&Value>) -> R<bool> {
+    match v.map(|v| v.str()).transpose()?.as_deref() {
+        None | Some("n" | "native" | "l" | "ieee-le" | "a" | "ieee-le.l64") => Ok(false),
+        Some("b" | "ieee-be" | "s" | "ieee-be.l64") => Ok(true),
+        Some(s) => err_id("MATLAB:FileIO:InvalidMachineFormat", format!("Unknown order of bytes '{s}'. Use 'ieee-le' or 'ieee-be'.")),
+    }
+}
 pub fn register(t: &mut Table) {
     def!(t, "disp", 1, 1, |it, a, n| {
         let s = format::disp(&a[0], &it.fmt);
@@ -299,6 +339,109 @@ pub fn register(t: &mut Table) {
         it.files.get(&a[0])?.pos = 0;
         Ok(vec![])
     });
+    // Position in bytes; from the start (-1, 'bof'), here (0, 'cof') or the end (1, 'eof').
+    def!(t, "ftell", 1, 1, |it, a, n| {
+        use std::io::Seek;
+        let f = it.files.get(&a[0])?;
+        one(match &mut f.wr { Some(w) => w.stream_position().map_or(-1.0, |p| p as f64), None => f.pos as f64 })
+    });
+    def!(t, "fseek", 2, 3, |it, a, n| {
+        use std::io::{Seek, SeekFrom};
+        let by = a[1].scalar()?;
+        let from = match a.get(2).map(|v| v.str_opt().map_or_else(|| v.scalar().map(|x| x.to_string()), Ok)).transpose()?.as_deref() {
+            None | Some("bof" | "-1") => -1,
+            Some("cof" | "0") => 0,
+            Some("eof" | "1") => 1,
+            _ => return err_id("MATLAB:FileIO:InvalidOrigin", "The origin must be 'bof', 'cof' or 'eof'."),
+        };
+        let f = it.files.get(&a[0])?;
+        let ok = match &mut f.wr {
+            Some(w) => w.seek(match from { -1 => SeekFrom::Start(by.max(0.0) as u64), 0 => SeekFrom::Current(by as i64), _ => SeekFrom::End(by as i64) }).is_ok() && by.fract() == 0.0,
+            None => {
+                let p = by + match from { -1 => 0, 0 => f.pos, _ => f.rd.len() } as f64;
+                let ok = p >= 0.0 && p <= f.rd.len() as f64 && p.fract() == 0.0;
+                if ok {
+                    f.pos = p as usize;
+                }
+                ok
+            }
+        };
+        if n > 0 { one(if ok { 0.0 } else { -1.0 }) } else { Ok(vec![]) }
+    });
+    // [A, count] = fread(file, size, precision, skip, order of bytes)
+    def!(t, "fread", 1, 5, |it, a, n| {
+        if a.get(1).is_some_and(|v| v.is_text()) {
+            a.insert(1, f64::INFINITY.into());
+        }
+        let p = precision(a.get(2))?;
+        let skip = a.get(3).map_or(Ok(0.0), |v| v.scalar())?.max(0.0) as usize;
+        let big = big_end(a.get(4))?;
+        let size: Vec<f64> = a.get(1).map_or(Ok(vec![f64::INFINITY]), |v| num(v).map(|t| t.re.clone()))?;
+        if size.is_empty() || size.len() > 2 || size.iter().any(|x| x.is_nan() || *x < 0.0) || size.len() == 2 && size[0].is_infinite() {
+            return err_id("MATLAB:FileIO:InvalidSize", "The size must be a count, Inf, or [rows columns] where only the columns may be Inf.");
+        }
+        let f = it.files.get(&a[0])?;
+        if f.wr.is_some() {
+            return err_id("MATLAB:FileIO:NotReadable", "The file was opened for writing. Open it with 'r' to read from it.");
+        }
+        let (most, w) = (size.iter().product::<f64>(), p.0.bytes());
+        let mut v = vec![];
+        while (v.len() as f64) < most {
+            let Some(b) = f.rd.get(f.pos..f.pos + w) else {
+                f.pos = f.rd.len();
+                break;
+            };
+            let x = b.iter().enumerate().fold(0u64, |x, (i, b)| x | (*b as u64) << (8 * if big { w - 1 - i } else { i }));
+            v.push(match p.0 {
+                Class::Double => f64::from_bits(x),
+                Class::Single => f32::from_bits(x as u32) as f64,
+                Class::Int8 => x as i8 as f64,
+                Class::Int16 => x as i16 as f64,
+                Class::Int32 => x as i32 as f64,
+                Class::Int64 => x as i64 as f64,
+                _ => x as f64,
+            });
+            // Blocks such as '3*uint8' are read before each skip.
+            if v.len() % p.2 == 0 {
+                f.pos = (f.pos + w + skip).min(f.rd.len());
+            } else {
+                f.pos += w;
+            }
+        }
+        let count = v.len();
+        let dims = if let [r, _] = size[..] {
+            let (r, c) = (r as usize, if r > 0.0 { count.div_ceil(r as usize) } else { 0 });
+            v.resize(r * c, 0.0);
+            vec![r, c]
+        } else {
+            vec![count, if count == 0 { 0 } else { 1 }]
+        };
+        Ok(vec![Tensor::with_class(dims, v, p.1).into(), (count as f64).into()])
+    });
+    // count = fwrite(file, values, precision, skip, order of bytes)
+    def!(t, "fwrite", 2, 5, |it, a, n| {
+        let p = precision(a.get(2))?;
+        let skip = a.get(3).map_or(Ok(0.0), |v| v.scalar())?.max(0.0) as usize;
+        let big = big_end(a.get(4))?;
+        let v = if let Some(s) = a[1].str_opt() { Tensor::with_class(vec![1, s.chars().count()], s.chars().map(|c| c as u32 as f64).collect(), Class::Char) } else { num(&a[1])?.clone() };
+        let count = v.re.len();
+        let v = v.fit_class(p.0);
+        let mut b = matfile::pack(&v.re, matfile::NAMES.iter().find(|n| n.0 == if p.0 == Class::Char { Class::UInt8 } else { p.0 }).unwrap().2);
+        if big {
+            b.chunks_mut(p.0.bytes()).for_each(|c| c.reverse());
+        }
+        if skip > 0 {
+            b = b.chunks(p.0.bytes() * p.2).flat_map(|c| [vec![0; skip], c.to_vec()].concat()).collect();
+        }
+        if matches!(a[0].scalar(), Ok(x) if x == 1.0) {
+            it.out(&String::from_utf8_lossy(&b));
+        } else {
+            let f = it.files.get(&a[0])?;
+            let Some(w) = &mut f.wr else { return err_id("MATLAB:FileIO:NotWritable", "The file was opened for reading. Open it with 'w' or 'a' to write to it.") };
+            std::io::Write::write_all(w, &b).map_err(|e| io_err(e, &f.name))?;
+        }
+        if n > 0 { one(count as f64) } else { Ok(vec![]) }
+    });
     def!(t, "fscanf", 2, 3, |it, a, n| {
         let f = it.files.get(&a[0])?;
         let s = String::from_utf8_lossy(&f.rd[f.pos..]).into_owned();
@@ -315,11 +458,17 @@ pub fn register(t: &mut Table) {
         let s = std::fs::read_to_string(&p).map_err(|e| io_err(e, &p))?;
         one(Arr::col(s.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect::<Vec<String>>()))
     });
-    def!(t, "readmatrix" | "csvread" | "dlmread" | "importdata", 1, 5, |it, a, n| {
+    def!(t, "readmatrix" | "csvread" | "dlmread" | "importdata", 1, 99, |it, a, n| {
+        if a[0].str().is_ok_and(|p| super::xlsx::named(&p)) {
+            return it.call("xlmatrix_", a, 1);
+        }
         let d = take_opt(&mut a, "Delimiter").or(a.get(1).cloned().filter(|v| v.is_text())).map(|v| v.str()).transpose()?;
         one(read_table(&a[0].str()?, d.as_deref())?)
     });
-    def!(t, "writematrix" | "writecell", 2, 6, |it, a, n| {
+    def!(t, "writematrix" | "writecell", 2, 99, |it, a, n| {
+        if a[1].str().is_ok_and(|p| super::xlsx::named(&p)) {
+            return it.call("xlwrite_", a, 0);
+        }
         let ap = take_opt(&mut a, "WriteMode").is_some_and(|v| v.str_opt().as_deref() == Some("append"));
         let d = take_opt(&mut a, "Delimiter").map_or(Ok(",".to_string()), |v| v.str())?;
         write_table(&a[0], &a[1].str()?, &unescape(&d), ap).map(|_| vec![])
@@ -356,18 +505,18 @@ pub fn register(t: &mut Table) {
         if option("-append") && p.is_file() {
             let b = std::fs::read(&p).map_err(|e| io_err(e, &p.display().to_string()))?;
             v73 |= hdf5::is_hdf5(&b);
-            let (mut old, lost) = matfile::read(&b)?;
-            if let Some(k) = lost.first() {
+            let (mut old, lost, classes) = objects::load(it, &b)?;
+            if let Some(k) = lost.first().or(classes.first()) {
                 return err(format!("Variable '{k}' in the file has a class that cannot be kept. Save to a new file instead of using '-append'."));
             }
             old.retain(|o| !vars.iter().any(|v| v.0 == o.0));
             old.append(&mut vars);
             vars = old;
         }
-        let (bytes, skipped) = if v73 { hdf5::write(&vars) } else { matfile::write(&vars) };
+        let (bytes, skipped) = if option("-v4") { matfile::write4(&vars) } else { objects::save(it, &vars, v73)? };
         std::fs::write(&p, bytes).map_err(|e| io_err(e, &p.display().to_string()))?;
         for s in skipped {
-            it.warn("RustLab:save", &format!("Variable '{s}' has a type that cannot be stored in a MAT-file and was not saved."));
+            it.warn("RustLab:save", &format!("Variable '{s}' has a type that cannot be stored in this kind of MAT-file and was not saved."));
         }
         Ok(vec![])
     });
@@ -391,10 +540,13 @@ pub fn register(t: &mut Table) {
             return Ok(vec![]);
         }
         let wanted = |k: &str| w.is_empty() || w.iter().any(|x| super::lang::wildcard(x, k));
-        let (mut vars, skipped) = matfile::read(&b)?;
+        let (mut vars, skipped, classes) = objects::load(it, &b)?;
+        for c in classes {
+            it.warn("MATLAB:load:classNotFound", &format!("The class '{c}' was not found, so its objects were loaded as structures."));
+        }
         vars.retain(|v| wanted(&v.0));
         for s in skipped.iter().filter(|s| wanted(s)) {
-            it.warn("RustLab:load", &format!("Variable '{s}' was not loaded because its class exists only in MATLAB. Convert it to numbers, text, cells or structs in MATLAB and save again."));
+            it.warn("RustLab:load", &format!("Variable '{s}' was not loaded because its class exists only in MATLAB or its data are damaged. Convert it to numbers, text, cells or structs in MATLAB and save again."));
         }
         if n > 0 {
             let mut s = StructArr::new();
