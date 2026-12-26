@@ -3,9 +3,11 @@ mod common;
 use std::path::Path;
 
 fn script(name: &str) {
-    // These change the folder of the whole process, so one at a time.
-    static FOLDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _turn = ["t_files.m", "t_slx.m"].contains(&name).then(|| FOLDER.lock().unwrap_or_else(|e| e.into_inner()));
+    // Two of them change the folder of the whole process, so they run while no other does.
+    static FOLDER: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    let alone = ["t_files.m", "t_slx.m"].contains(&name);
+    let _alone = alone.then(|| FOLDER.write().unwrap_or_else(|e| e.into_inner()));
+    let _shared = (!alone).then(|| FOLDER.read().unwrap_or_else(|e| e.into_inner()));
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts").join(name);
     let name = name.to_string();
     // Recursion tests need the same large stack the programs use.
