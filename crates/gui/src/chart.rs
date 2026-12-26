@@ -28,6 +28,8 @@ enum Pick {
 pub struct View {
     /// The Chart block, in the diagram that is open.
     pub id: u32,
+    /// An atomic subchart or a function whose block is to be opened.
+    pub enter: Option<String>,
     chart: Chart,
     /// Text that `chart` came from.
     text: String,
@@ -56,7 +58,7 @@ fn state_text(s: &State) -> String {
 }
 impl View {
     pub fn new(id: u32, text: &str) -> View {
-        let mut v = View { id: 0, chart: Chart::default(), text: String::new(), sheet: None, picked: None, drag: Drag::None, edit: None, data: None, source: None, menu: Pos2::ZERO, note: String::new(), origin: Vec2::ZERO, zoom: 1.0, fit: true, area: Rect::NOTHING };
+        let mut v = View { id: 0, enter: None, chart: Chart::default(), text: String::new(), sheet: None, picked: None, drag: Drag::None, edit: None, data: None, source: None, menu: Pos2::ZERO, note: String::new(), origin: Vec2::ZERO, zoom: 1.0, fit: true, area: Rect::NOTHING };
         // Not yet open: even an empty text is taken.
         v.take(text);
         v.id = id;
@@ -192,7 +194,7 @@ impl View {
         };
         while let Some(u) = up {
             let k = self.chart.states[u].kind;
-            if !self.chart.states[u].sub || Some(u) == self.sheet {
+            if (!self.chart.states[u].sub || Some(u) == self.sheet) && !self.chart.states[u].atom {
                 if matches!(k, Kind::State | Kind::Box) || k == Kind::Flow && kind == Kind::Junction {
                     break;
                 }
@@ -209,7 +211,7 @@ impl View {
         });
         let first = kind == Kind::State && !self.chart.is_parallel(up) && !self.chart.states.iter().any(|s| s.parent == up && s.kind == Kind::State);
         let (head, code) = match kind {
-            Kind::Flow => (format!("y = {name}(u)"), String::new()),
+            Kind::Flow | Kind::Diagram => (format!("y = {name}(u)"), String::new()),
             Kind::Matlab => (format!("y = {name}(u)"), format!("function y = {name}(u)\ny = u;\nend\n")),
             Kind::Table => (format!("y = {name}(u)"), "u > 0 : T F\nactions : 1 2\n1 : y = 1;\n2 : y = 0;\n".into()),
             _ => Default::default(),
@@ -301,7 +303,7 @@ impl View {
                             s.code = s.code.replacen(&old.head, &s.head, 1);
                         }
                     }
-                    Kind::Flow => s.head = first.into(),
+                    Kind::Flow | Kind::Diagram => s.head = first.into(),
                     _ => {}
                 }
                 if !matches!(old.kind, Kind::State | Kind::Matlab | Kind::Table) && !body.trim().is_empty() {
@@ -531,6 +533,7 @@ impl View {
             if resp.double_clicked() {
                 match k {
                     Some(Pick::State(i)) if self.chart.states[i].sub => self.open(Some(i)),
+                    Some(Pick::State(i)) if self.block(i) => self.enter = Some(self.chart.path(i)),
                     Some(k) => self.begin_edit(k),
                     None => {
                         self.add(p, Kind::State);
@@ -552,7 +555,7 @@ impl View {
     /// A state let go over another one goes inside it, and leaves its parent when it is outside.
     fn settle(&mut self, i: usize) {
         let r = self.rect(i);
-        let to = (0..self.chart.states.len()).filter(|j| !self.within(*j, i) && matches!(self.chart.states[*j].kind, Kind::State | Kind::Box) && !self.chart.states[*j].sub && self.chart.sheet(self.chart.states[*j].parent) == self.sheet && self.rect(*j).contains(r.center())).max_by_key(|j| self.depth(*j)).or(self.sheet);
+        let to = (0..self.chart.states.len()).filter(|j| !self.within(*j, i) && matches!(self.chart.states[*j].kind, Kind::State | Kind::Box) && !self.chart.states[*j].sub && !self.chart.states[*j].atom && self.chart.sheet(self.chart.states[*j].parent) == self.sheet && self.rect(*j).contains(r.center())).max_by_key(|j| self.depth(*j)).or(self.sheet);
         // Junctions of a function stay in it.
         let own = self.chart.states[i].parent;
         let to = if own.is_some_and(|p| self.chart.states[p].kind == Kind::Flow) { own } else { to };
@@ -585,6 +588,10 @@ impl View {
         if let Some(u) = to {
             self.room(u);
         }
+    }
+    /// Its inside is a block of its own.
+    fn block(&self, i: usize) -> bool {
+        self.chart.states[i].atom || self.chart.states[i].kind == Kind::Diagram
     }
     fn open(&mut self, sheet: Option<usize>) {
         (self.sheet, self.picked, self.fit) = (sheet, None, true);
@@ -638,7 +645,11 @@ impl View {
                 }
             }
         }
-        if matches!(kind, Kind::State | Kind::Box) && !self.chart.states[i].sub {
+        let block = self.block(i);
+        if block && ui.button("Open").clicked() {
+            self.enter = Some(self.chart.path(i));
+        }
+        if matches!(kind, Kind::State | Kind::Box) && !self.chart.states[i].sub && !block {
             for (n, k) in [("Add state inside", Kind::State), ("Add junction inside", Kind::Junction), ("Add history junction inside", Kind::History)] {
                 if (kind == Kind::State || k == Kind::State) && ui.button(n).clicked() {
                     self.add(self.menu, k);
@@ -646,10 +657,26 @@ impl View {
                 }
             }
         }
-        if kind == Kind::State {
+        if matches!(kind, Kind::State | Kind::Box) {
+            let mut on = self.chart.states[i].atom;
+            if ui.checkbox(&mut on, "Atomic").on_hover_text("Its inside is a chart of its own, with inputs, outputs and parameters").changed() {
+                if self.chart.kids(Some(i)).next().is_some() || self.chart.data.iter().any(|d| d.owner == Some(i)) {
+                    self.note = "Only a state without states and data inside can become atomic.".into();
+                } else {
+                    let s = &mut self.chart.states[i];
+                    (s.atom, s.sub, s.parallel) = (on, false, false);
+                    s.map.clear();
+                    changed = true;
+                }
+            }
+            if block && ui.button("Mapping…").on_hover_text("What the inputs, outputs and parameters of its chart are here").clicked() {
+                self.data = Some((Some(i), self.chart.states[i].map.iter().map(|(a, b)| format!("{a} = {b}\n")).collect()));
+            }
+        }
+        if kind == Kind::State && !block {
             changed |= ui.checkbox(&mut self.chart.states[i].parallel, "Parallel states inside").changed();
         }
-        if !kind.round() {
+        if !kind.round() && !block {
             if self.chart.states[i].sub && ui.button("Open").clicked() {
                 self.open(Some(i));
             }
@@ -734,11 +761,12 @@ impl View {
         if let Some((up, mut t)) = self.data.take() {
             let mut keep = true;
             egui::Window::new(up.map_or("Chart Data".into(), |i| format!("Data of {}", self.chart.states[i].name))).id(egui::Id::unique(("chart_data", self.id))).collapsible(false).default_width(430.0).pivot(Align2::CENTER_CENTER).default_pos(self.area.center()).show(ui.ctx(), |ui| {
-                ui.label("One on each line: input u, output y = 0, local n (2,3) int32 = 0, constant c = 5, parameter p,\noutput on active State1, event tick rising, event go output, event E local");
+                let atom = up.is_some_and(|i| self.chart.states[i].atom);
+                ui.label(if atom { "One on each line: the name in the atomic subchart, and what it is here:\nu = speed, y = out, gain = 2*k" } else { "One on each line: input u, output y = 0, local n (2,3) int32 = 0, constant c = 5, parameter p,\noutput on active State1, event tick rising, event go output, event E local" });
                 ui.add(egui::TextEdit::multiline(&mut t).code_editor().desired_rows(8).desired_width(f32::INFINITY)).accessible_name("Chart data");
                 ui.horizontal(|ui| {
                     if ui.button("OK").clicked() {
-                        match self.chart.declare(up, &t) {
+                        match if atom { self.chart.mapped(up.unwrap(), &t) } else { self.chart.declare(up, &t) } {
                             Ok(()) => {
                                 self.note.clear();
                                 (changed, keep) = (true, false);
@@ -799,11 +827,14 @@ impl View {
                 Kind::Flow => "function".into(),
                 Kind::Matlab => "MATLAB".into(),
                 Kind::Table => "truth table".into(),
+                Kind::Diagram => "Simulink".into(),
                 Kind::Box => "box".into(),
                 _ => order.map_or(String::new(), |n| (n + 1).to_string()),
             };
             q.text(r.right_top() + vec2(-8.0, 5.0) * z, Align2::RIGHT_TOP, tag, FontId::proportional(10.0 * z), k.weak);
-            if s.sub && self.chart.kids(Some(i)).next().is_some() {
+            if s.atom {
+                q.text(r.right_bottom() + vec2(-8.0, -4.0) * z, Align2::RIGHT_BOTTOM, "atomic", FontId::proportional(10.0 * z), k.weak);
+            } else if s.sub && self.chart.kids(Some(i)).next().is_some() {
                 q.text(r.right_bottom() + vec2(-8.0, -4.0) * z, Align2::RIGHT_BOTTOM, "subchart", FontId::proportional(10.0 * z), k.weak);
             }
             for (j, l) in self.chart.lines(i).iter().enumerate() {
@@ -845,12 +876,13 @@ impl View {
     }
 }
 /// What can be added besides states.
-const OTHERS: [(&str, Kind, &str); 6] = [
+const OTHERS: [(&str, Kind, &str); 7] = [
     ("Add junction", Kind::Junction, "Joins and splits transitions"),
     ("Add history junction", Kind::History, "The state around it goes on where it was left"),
     ("Add box", Kind::Box, "Groups states and functions"),
     ("Add function", Kind::Flow, "A flow chart of junctions that actions can call"),
     ("Add MATLAB function", Kind::Matlab, "A function written as text"),
+    ("Add Simulink function", Kind::Diagram, "A subsystem that actions can call"),
     ("Add truth table", Kind::Table, "Conditions, and which action follows from them"),
 ];
 /// The border of a box with round corners as a closed line.

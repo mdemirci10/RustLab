@@ -57,6 +57,9 @@ delete_line('tf/F', [q '/1'], [o '/1']); add_block('built-in/Gain', 'tf/F/g', 'G
 add_block('built-in/FunctionCaller', 'tf/k', 'FunctionPrototype', 'y = twice(u)'); add_block('built-in/Outport', 'tf/y'); add_line('tf', {'u/1', 'k/1'}, {'k/1', 'y/1'});
 add_block('built-in/Chart', 'tf/c', 'Chart', sprintf('input u\noutput y = 0\nstate S\n en, du: y = twice(u + 1);\nend\n')); add_block('built-in/Outport', 'tf/z'); add_line('tf', {'u/1', 'c/1'}, {'c/1', 'z/1'});
 y = [0 2 4 6; 2 4 6 8]'; r = sim('tf'); chk(r.yout, y); save_system('tf', fullfile(d, 'tf.slx')); close_system('tf'); load_system(fullfile(d, 'tf.slx')); r = sim('tf'); chk(r.yout, y);
+% MATLAB functions call them as well.
+add_block('simulink/User-Defined Functions/MATLAB Function', 'tf/m', 'Script', sprintf('function y = g(u)\ny = twice(u) - 1;\nend')); add_block('built-in/Outport', 'tf/v'); add_line('tf', {'u/1', 'm/1'}, {'m/1', 'v/1'}); r = sim('tf'); chk(r.yout, [y, y(:, 1) - 1]);
+bad(@() twice(3), 'twice');
 set_param('tf/k', 'FunctionPrototype', 'y = thrice(u)'); bad(@() sim('tf'), 'function ''thrice''');
 add_block('built-in/FunctionCaller', 'tf/F/me', 'FunctionPrototype', 'y = twice(u)'); add_line('tf/F', [q '/1'], 'me/1'); set_param('tf/k', 'FunctionPrototype', 'y = twice(u)'); bad(@() sim('tf'), 'must not call itself');
 clear done, rmdir(d, 's');

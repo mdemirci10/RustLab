@@ -1526,6 +1526,9 @@ impl Interp {
         if self.frame().missing.iter().any(|p| **p == *n) {
             return err_id("MATLAB:minrhs", "Not enough input arguments.");
         }
+        if let Some(r) = crate::sim::serve(self, n, &args) {
+            return r;
+        }
         err_id("MATLAB:UndefinedFunction", format!("Unrecognized function or variable '{n}'."))
     }
     /// Call a function handle, or a function given by name.

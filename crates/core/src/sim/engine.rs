@@ -1733,6 +1733,12 @@ impl Sim {
     }
     /// Run from the start to the stop time. `input` gives the model's inputs over time.
     pub fn run(&mut self, it: &mut Interp, input: Option<&(Vec<f64>, Vec<f64>, usize)>) -> R<Outcome> {
+        it.sim.servers = self.servers.clone();
+        let r = self.go(it, input);
+        it.sim.servers.clear();
+        r
+    }
+    fn go(&mut self, it: &mut Interp, input: Option<&(Vec<f64>, Vec<f64>, usize)>) -> R<Outcome> {
         self.settings(it)?;
         let get = |s: &Sim, n: &str| s.step_setting(n);
         let (t0, tf) = (get(self, "StartTime")?.unwrap_or(0.0), get(self, "StopTime")?.unwrap_or(10.0));

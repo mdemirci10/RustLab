@@ -1109,3 +1109,73 @@ fn physical_turned_dark() {
     shot(&mut h, "physical-turned");
     assert_eq!(root(&h).wires.len(), 4, "{}", text(&h));
 }
+#[test]
+fn model_charts_with_blocks_inside() {
+    let mut h = start();
+    console(&mut h, "new_system('at'); add_block('built-in/Chart','at/c','Chart',sprintf('option initialize\\noutput y = 0\\nstate S @ 40 30 150 80\\nend\\nstate T @ 260 30 100 80\\nend\\n-> S\\n')); open_system('at');");
+    let c = spot(&h, "c", None);
+    click_at(&mut h, c, 2);
+    let state = |h: &H, n: &str| h.state().diagrams[0].chart_spot(n);
+    let right = |h: &mut H, p: egui::Pos2| {
+        h.hover_at(p);
+        h.run_steps(30);
+        for on in [true, false] {
+            h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed: on, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(3);
+    };
+    let inner = |h: &H, n: &str| { let r = root(h); r.blocks[&r.find("c").unwrap()].sub.as_ref().and_then(|s| s.blocks.values().find(|b| b.name == n).cloned()) };
+    let s = state(&h, "S").center();
+    right(&mut h, s);
+    click(&mut h, "Atomic");
+    assert_eq!(inner(&h, "S").unwrap().kind, "Chart");
+    // Its inside is a chart; closing it leads back to the one around it.
+    click_at(&mut h, s, 2);
+    let a = state(&h, "A").center();
+    click_at(&mut h, a, 2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Text("Low\nentry: w = 7;".into()));
+    h.run_steps(2);
+    click(&mut h, "OK");
+    click(&mut h, "Data…");
+    h.get_by_label("Chart data").focus();
+    h.run_steps(2);
+    h.event(egui::Event::Text("output w = 0".into()));
+    h.run_steps(2);
+    click(&mut h, "OK");
+    let t = inner(&h, "S").unwrap().get("Chart").to_string();
+    assert!(t.contains("state Low") && t.contains("output w = 0"), "{t}");
+    click(&mut h, "Diagram c");
+    let s = state(&h, "S").center();
+    right(&mut h, s);
+    click(&mut h, "Mapping…");
+    h.get_by_label("Chart data").focus();
+    h.run_steps(2);
+    h.event(egui::Event::Text("w = y".into()));
+    h.run_steps(2);
+    shot(&mut h, "chart-atomic-map");
+    click(&mut h, "OK");
+    // A subsystem as a function.
+    click(&mut h, "Add Other");
+    click(&mut h, "Add Simulink function");
+    assert_eq!(inner(&h, "f1").unwrap().sub.unwrap().blocks.len(), 2);
+    let f = state(&h, "f1").center();
+    click_at(&mut h, f, 2);
+    assert!(h.query_by_label("Diagram f1").is_some());
+    shot(&mut h, "chart-function-inside");
+    click(&mut h, "Diagram c");
+    let r = root(&h);
+    let sub = r.blocks[&r.find("c").unwrap()].get("Chart").to_string();
+    assert!(sub.contains("map w = y") && sub.contains("simulink y = f1(u)"), "{sub}");
+    console(&mut h, "x = get_param('at/c/f1', 'Handle'); add_line('at/c/f1', 'u/1', 'y/1'); set_param('at','StopTime','1');");
+    h.get_all_by_label("Run").last().unwrap().click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    let s = state(&h, "S").center();
+    click_at(&mut h, s, 2);
+    shot(&mut h, "chart-atomic-live");
+    let mut on = h.state().engine.control.values.lock().unwrap().1["at/c"].clone();
+    on.sort();
+    assert_eq!(on, ["S", "S.Low"]);
+}

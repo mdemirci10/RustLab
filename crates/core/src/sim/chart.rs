@@ -780,6 +780,18 @@ impl Chart {
         self.data.extend(new);
         Ok(())
     }
+    /// Take what the names inside an atomic state stand for, `a = x` on each line.
+    pub fn mapped(&mut self, i: usize, text: &str) -> R<()> {
+        let mut v = vec![];
+        for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            match l.split_once('=').map(|(a, b)| (a.trim(), b.trim())) {
+                Some((a, b)) if word(a) && !b.is_empty() => v.push((a.to_string(), b.to_string())),
+                _ => return err(format!("'{l}' must look like name = value.")),
+            }
+        }
+        self.states[i].map = v;
+        Ok(())
+    }
     /// Put inputs, outputs and output events in the order of `names`.
     pub fn sort_ports(&mut self, names: &[&str]) {
         for scope in [Scope::Input, Scope::Output, Scope::EventOut] {

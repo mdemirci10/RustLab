@@ -811,6 +811,13 @@ pub struct Space {
     now: f64,
 }
 
+/// Call a Simulink Function block of the model at work.
+pub fn serve(it: &mut crate::interp::Interp, name: &str, args: &[crate::value::Value]) -> Option<crate::value::R<Vec<crate::value::Value>>> {
+    let s = it.sim.servers.iter().find(|s| s.try_borrow().is_ok_and(|s| s.name == name)).cloned()?;
+    let t = it.sim.now;
+    Some(chart_atom::Server::call(&s, it, t, args))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
