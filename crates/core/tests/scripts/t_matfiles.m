@@ -25,10 +25,10 @@ end
 % Options: a selection, adding to a file, strings become text
 x = 1; y = 'why'; s = "text"; t = ["a" "b"]; h = @sin;
 save(F('o.mat'), 'x', 's', 't', '-v7.3'); save(F('o.mat'), 'y', '-append'); x = 2; save(F('o.mat'), 'x', '-append');
-w = load(F('o.mat')); assert(w.x == 2 && strcmp(w.y, 'why') && strcmp(w.s, 'text') && ischar(w.s) && isequal(w.t, {'a', 'b'}))
+w = load(F('o.mat')); assert(w.x == 2 && strcmp(w.y, 'why') && strcmp(w.s, 'text') && isstring(w.s) && isequal(w.t, ["a" "b"]))
 w = load(F('o.mat'), 'y'); assert(isequal(fieldnames(w), {'y'}))
 f = fopen(F('o.mat')); l = fread_head(f); fclose(f); assert(startsWith(l, 'MATLAB 7.3 MAT-file'))
-save(F('h.mat'), 'h', 'x', '-v7.3'); assert(contains(lastwarn, '''h''')); assert(isequal(fieldnames(load(F('h.mat'))), {'x'}))
+save(F('h.mat'), 'h', 'x', '-v7.3'); w = load(F('h.mat')); assert(isequal(func2str(w.h), 'sin') && w.h(0) == 0)
 
 % The layout MATLAB writes, made with h5py: compressed chunks, references, compounds
 w = load(fullfile(fx, 'mat73.mat'));
@@ -73,7 +73,7 @@ put(F('be.mat'), [hd 1 0 'MI' i4([14 56 6 8 10 0 5 8 1 2]) 0 1 0 1 'b' 0 0 0 i4(
 le = @(x) double(typecast(int32(x), 'uint8'));
 put(F('ls.mat'), [hd 0 1 'IM' le([14 96 6 8 5 + 512 2 5 8 2 2]) 1 0 1 0 'k' 0 0 0 le([5 8 0 1 5 12 0 1 2 0 9 2]) 1 1 0 0 0 0 0 0]); s = load(F('ls.mat')); assert(issparse(s.k) && islogical(s.k) && isequal(full(s.k), logical(eye(2))))
 e = struct(); save(F('e.mat'), 'e'); s = load(F('e.mat')); assert(isstruct(s.e) && isempty(fieldnames(s.e)))
-put(F('v4.mat'), [le([0 1 1 0 2]) 'a' 0 zeros(1, 8)]); try, load(F('v4.mat')); m = ''; catch q, m = q.message; end, assert(contains(m, 'version 4'))
+put(F('v4.mat'), [le([0 1 1 0 2]) 'a' 0 zeros(1, 8)]); s = load(F('v4.mat')); assert(isequal(s, struct('a', 0)))
 rmdir(d, 's');
 
 function l = fread_head(f)

@@ -479,7 +479,7 @@ pub fn write(m: &Model) -> Vec<u8> {
     body.put("Version", "1.0");
     body.put("SavedCharacterEncoding", "UTF-8");
     body.put("ComputedModelVersion", "1.0");
-    for (k, v) in m.config.iter().filter(|(k, _)| k.ends_with("Fcn") || k == "Description") {
+    for (k, v) in m.config.iter().filter(|(k, _)| k.ends_with("Fcn") || ["Description", "ModelWorkspaceCode", "ModelWorkspaceData", "ParameterArgumentNames"].contains(&k.as_str())) {
         body.put(k, v);
     }
     body.kids.push(Elem::new("System").with("Ref", "system_root"));

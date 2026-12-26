@@ -1121,7 +1121,13 @@ impl Figure {
         let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         let list = |p: &[Pt]| p.iter().map(|(x, y)| format!("{x:.2},{y:.2}")).collect::<Vec<_>>().join(" ");
         let mut o = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"Helvetica, Arial, sans-serif\">\n");
-        for p in self.render(w, h) {
+        let mut all = self.render(w, h);
+        if !self.controls.is_empty() {
+            let (back, front) = self.draw_controls(w, h);
+            all.splice(1..1, back);
+            all.extend(front);
+        }
+        for p in all {
             match p {
                 Prim::Line { pts, color, width, dash } => {
                     let d = match dash {

@@ -370,7 +370,9 @@ pub(super) fn refresh(it: &mut Interp, model: &str, o: &engine::Outcome) -> R<()
 pub fn open_scope(it: &mut Interp, path: &str) -> R<()> {
     let path = &plain_name(path);
     let (m, at) = locate(it, path)?;
-    let xy = at.split_last().and_then(|(id, up)| it.sim.models[&m].system(up)?.blocks.get(id)).is_some_and(|b| b.kind == "XYGraph");
+    let model = it.sim.models[&m].clone();
+    let block = at.split_last().and_then(|(id, up)| model.system(up)?.blocks.get(id));
+    let xy = block.is_some_and(|b| b.kind == "XYGraph");
     // Before the first run the window is empty; the run then fills it.
     let trace = it.sim.traces.get(path).cloned();
     let before = it.gfx.current;
@@ -392,7 +394,14 @@ pub fn open_scope(it: &mut Interp, path: &str) -> R<()> {
         return Ok(());
     };
     let w: usize = tr.ports.iter().map(|p| p.0).sum();
-    let all = columns(&tr.data, w);
+    let view = match block {
+        Some(b) if !xy => scope::view(it, &model, b, &t, &tr, w)?,
+        _ => scope::View::default(),
+    };
+    // Only what the window shows, and one sample more on each side.
+    let (from, to) = view.rows.unwrap_or((0, t.len()));
+    let t = Arc::new(t[from..to].to_vec());
+    let all = columns(&tr.data[from * w..to * w], w);
     let rows = t.len();
     let col = |a: usize, k: usize| Value::from(Tensor::new(vec![rows, k], all.re[a * rows..(a + k) * rows].to_vec()));
     if xy {
@@ -409,11 +418,23 @@ pub fn open_scope(it: &mut Interp, path: &str) -> R<()> {
             }
             it.call(if *jumps { "stairs" } else { "plot" }, vec![Tensor::col(t.to_vec()).into(), col(a, *k)], 0)?;
             it.call("grid", vec!["on".into()], 0)?;
-            if rows > 1 && t[0] < t[rows - 1] {
+            if let Some((a, b)) = view.span {
+                it.call("xlim", vec![Tensor::row(vec![a, b]).into()], 0)?;
+            } else if rows > 1 && t[0] < t[rows - 1] {
                 it.call("xlim", vec![Tensor::row(vec![t[0], t[rows - 1]]).into()], 0)?;
             }
             if i + 1 == tr.ports.len() {
                 it.call("xlabel", vec!["Time (seconds)".into()], 0)?;
+            }
+            if let Some((c, level, when)) = view.mark.filter(|m| (a..a + k).contains(&m.0)) {
+                let _ = c;
+                it.call("yline", vec![level.into(), "--".into()], 0)?;
+                if let Some(x) = when {
+                    it.call("xline", vec![x.into(), "--".into()], 0)?;
+                }
+            }
+            if i == 0 && !view.note.is_empty() {
+                it.call("title", vec![view.note.as_str().into()], 0)?;
             }
             a += k;
         }
@@ -753,6 +774,7 @@ fn names(it: &Interp, path: &str, s: &System, depth: f64, o: &mut Vec<(String, u
 
 pub fn register(t: &mut Table) {
     codegen::register(t);
+    workspace::register(t);
     def!(t, "new_system", 0, 2, |it, a, n| {
         let name = match a.first() {
             Some(v) => v.str()?,
@@ -1006,6 +1028,7 @@ pub fn register(t: &mut Table) {
         let Some((id, up)) = at.split_last() else {
             return match low.as_str() {
                 "name" => one(&*m),
+                "modelworkspace" => Ok(it.call("Simulink.ModelWorkspace", vec![m.as_str().into()], 1)?),
                 "type" => one("block_diagram"),
                 "blockdiagramtype" => one(if model.library { "library" } else { "model" }),
                 "blocks" => one(Value::cellstr(&model.root.blocks.values().map(|b| b.name.clone()).collect::<Vec<_>>(), true)),

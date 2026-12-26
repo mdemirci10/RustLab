@@ -631,7 +631,7 @@ fn formula(a: &mut Args) -> R<Option<Boxed>> {
             extra.push(a.value("nbits")?);
             "@(u,n) bit2int(u,n)".into()
         }
-        _ => return Ok(None),
+        _ => return super::vision::kernel(a),
     };
     let mut c = Calls::formula(a.it, &f, extra).map_err(|e| super::engine::from(a.path, e))?;
     c.outs = outs;

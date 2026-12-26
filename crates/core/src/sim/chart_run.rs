@@ -1228,7 +1228,8 @@ impl Machine {
             }
         }
         let mut o = vec![];
-        below(c, &self.s, c.n, &mut o);
+        // While the step is not closed, what it came to.
+        below(c, self.new.as_ref().unwrap_or(&self.s), c.n, &mut o);
         o
     }
 }

@@ -3,6 +3,9 @@
 //! `store` turns models into trees that `mdl` and `slx` keep in files, and `commands`
 //! exposes all of it to programs.
 mod addon;
+mod scope;
+pub mod workspace;
+pub mod vision;
 mod cfun;
 pub mod chart;
 mod chart_code;
@@ -27,7 +30,7 @@ mod slx;
 mod solver;
 pub mod store;
 pub mod tree;
-mod zip;
+pub mod zip;
 
 pub use library::*;
 pub use mask::Mask;
@@ -53,6 +56,10 @@ fn plain(s: &str) -> String {
 pub fn find_spec(path: &str) -> Option<&'static Spec> {
     if let Some(k) = phys::kind_at(path) {
         return spec(k);
+    }
+    // Some blocks of add-on libraries share a name with others.
+    if let Some(x) = path.starts_with("vision").then(|| vision::SOURCES.iter().find(|x| plain(x.1) == plain(path))).flatten() {
+        return spec(x.0);
     }
     let n = plain(path.rsplit('/').next()?);
     let n = match n.as_str() {
@@ -232,6 +239,9 @@ impl Block {
         let on = |k: &str| self.on(k) as usize;
         let list = |k: &str| split_top(self.get(k)).len();
         let picked = || split_top(self.get("IndexOptions")).iter().filter(|s| s.contains("port")).count();
+        if let Some(p) = vision::ports(self) {
+            return p;
+        }
         match self.kind.as_str() {
             "Constant" | "Step" | "Ramp" | "DiscretePulseGenerator" | "SignalGenerator" | "RepeatingSequence" | "RepeatingSequenceInterpolated" | "RepeatingSequenceStair" | "ChirpSignal" | "Clock" | "DigitalClock" | "RandomNumber" | "UniformRandomNumber" | "BandLimitedNoise" | "CounterFreeRunning" | "CounterLimited" | "FromWorkspace" | "FromFile" | "FromSpreadsheet" | "DiscreteImpulse" | "BernoulliBinaryGenerator" | "RandomIntegerGenerator" | "Ground" | "Inport" | "From" | "DataStoreRead" | "FunctionCallGenerator" => (0, 1),
             "Sin" => (is("TimeSource", "Use external signal"), 1),
@@ -709,6 +719,9 @@ pub const CONFIG: &[Param] = &[
     p("PostLoadFcn", "", "PostLoadFcn: after the model is loaded"),
     p("CloseFcn", "", "CloseFcn: before the model is closed"),
     p("Description", "", "Description"),
+    p("ModelWorkspaceCode", "", "Code that sets the variables of the model workspace"),
+    p("ModelWorkspaceData", "", "Values kept in the model workspace"),
+    p("ParameterArgumentNames", "", "Model arguments (names, separated by commas)"),
     c("SystemTargetFile", "grt.tlc", "Kind of C code", &["grt.tlc", "ert.tlc"]),
     c("GenCodeOnly", "off", "Generate code only, without building the program", ONOFF),
 ];

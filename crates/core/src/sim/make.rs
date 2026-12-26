@@ -214,7 +214,10 @@ impl Sim {
             servers = it.sim.servers.clone();
         }
         let mut b = Builder { it, s, gotos: vec![], froms: vec![], scopes: vec![], stores: vec![], users: vec![], phys: Default::default(), like, servers, models: vec![m.name.clone()] };
-        let (path, vars) = call.map_or((m.name.as_str(), vec![]), |c| (c.0, c.1.clone()));
+        let (path, vars) = match call {
+            Some(c) => (c.0, c.1.clone()),
+            None => (m.name.as_str(), workspace::vars(b.it, m)?),
+        };
         let e = b.system(&m.root, &Place { path: path.into(), gate: None, unit: None, top: true, vars: Rc::new(vars) })?;
         // External inputs are numbered by port, not by the order they were added.
         let ids: Vec<u32> = m.root.numbered("Inport");
@@ -464,10 +467,16 @@ impl Builder<'_> {
             }
             let m = commands::referenced(self.it, &name).map_err(|e| from(path, e))?;
             self.models.push(name);
+            let mut own = workspace::vars(self.it, &m)?;
+            let given = b.get("ParameterArgumentValues");
+            if !given.trim().is_empty() {
+                let v = eval_in(self.it, &place.vars, given).map_err(|e| from(path, e))?;
+                workspace::arguments(&m, &v, &mut own).map_err(|e| from(path, e))?;
+            }
             let mut c = Block::bare(&b.name, "SubSystem", (10.0, 10.0));
             c.sub = Some(m.root);
-            // A model of its own sees the base workspace, not the masks around it.
-            let at = Place { vars: Rc::new(vec![]), ..place.clone() };
+            // A model of its own sees its workspace and the base workspace, not the masks around it.
+            let at = Place { vars: Rc::new(own), ..place.clone() };
             self.subsystem(id, &c, c.sub.as_ref().unwrap(), path, &at, e)?;
             self.models.pop();
             return Ok(());
@@ -1107,7 +1116,7 @@ impl Builder<'_> {
                     x if x == 0.0 && k == "Sin" => Rate::Continuous,
                     x if x == -1.0 => Rate::Inherit,
                     x if x == 0.0 && matches!(k, "MATLABFunction" | "Chart" | "RateTransition" | "Step" | "SignalGenerator" | "FromWorkspace" | "FromFile" | "FromSpreadsheet" | "Constant") => Rate::Inherit,
-                    x if x == f64::INFINITY && k == "Constant" => Rate::Inherit,
+                    x if x == f64::INFINITY && matches!(k, "Constant" | "ImageFromFile" | "ImageFromWorkspace") => Rate::Inherit,
                     _ => return a.fail("the sample time must be positive, or -1 to inherit it."),
                 };
             }

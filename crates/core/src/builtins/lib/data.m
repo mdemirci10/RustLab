@@ -367,6 +367,7 @@ function [d, k] = option_(a, name, d)
     k = find(cellfun(@(q) (ischar(q) || isstring(q) && isscalar(q)) && strcmpi(q, name), a), 1); if ~isempty(k), d = a{k + 1}; end
 end
 function T = readtable(file, varargin)
+    if isxl_(file), T = xltable_(file, varargin); return, end
     T = cells_to_table_(read_text_table_(char(file), delimiter_(varargin)), varargin{:});
 end
 function T = readtimetable(file, varargin), T = table2timetable(readtable(file, varargin{:})); end
@@ -407,6 +408,7 @@ function v = guess_column_(c, text)
     if strcmp(text, 'string'), v = string(c); v(e) = missing; end
 end
 function write_table_(T, file, varargin)
+    if isxl_(file), xltablewrite_(T, file, varargin); return, end
     a = varargin; d = delimiter_(a); if isempty(d), d = ','; elseif strcmp(d, '\t'), d = sprintf('\t'); end
     T = splitvars(T); n = column_names_(T); c = columns_(T); m = height(T); q = option_(a, 'QuoteStrings', false); if ischar(q) || isstring(q), q = strcmp(q, 'all'); end
     if option_(a, 'WriteRowNames', false), r = T.Properties.RowNames; n = [{'Row'} n]; c = [{r} c]; end

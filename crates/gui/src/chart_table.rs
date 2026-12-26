@@ -22,7 +22,15 @@ fn cell(ui: &mut Ui, name: String, now: &str, hint: &str, width: f32, rows: usiz
     let id = ui.scope_id().with(&name);
     let mut t = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| now.to_string());
     let e = if rows > 1 { egui::TextEdit::multiline(&mut t).desired_rows(rows) } else { egui::TextEdit::singleline(&mut t) };
-    let r = ui.add(e.id(id.with("text")).code_editor().hint_text(hint).desired_width(width));
+    // Columns of a grid would leave it no more than the width of its letters.
+    let r = ui.scope(|ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        ui.add(e.id(id.with("text")).code_editor().hint_text(hint).desired_width(width))
+    }).inner;
+    if !r.has_focus() {
+        ui.painter().rect_stroke(r.rect, 3.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
+    }
     r.clone().accessible_name(name);
     let out = r.lost_focus();
     if r.has_focus() && !out {

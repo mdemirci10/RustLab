@@ -361,22 +361,25 @@ impl View {
         ui.horizontal(|ui| {
             ui.add_space(6.0);
             let c = self.to_model(self.area.center()) - vec2(50.0, 30.0);
-            if ui.button("Add State").on_hover_text("Also: double-click an empty place").clicked() {
-                if self.tab() == Some(None) {
+            let tab = self.tab();
+            if !matches!(tab, Some(Some(_))) && ui.button("Add State").on_hover_text("Also: double-click an empty place").clicked() {
+                if tab == Some(None) {
                     chart_table::add(&mut self.chart, None, Kind::State);
                 } else {
                     self.add(c, Kind::State);
                 }
                 changed = true;
             }
-            ui.menu_button("Add Other", |ui| {
-                for (n, k, tip) in OTHERS {
-                    if ui.button(n).on_hover_text(tip).clicked() {
-                        self.add(c, k);
-                        changed = true;
+            if tab.is_none() {
+                ui.menu_button("Add Other", |ui| {
+                    for (n, k, tip) in OTHERS {
+                        if ui.button(n).on_hover_text(tip).clicked() {
+                            self.add(c, k);
+                            changed = true;
+                        }
                     }
-                }
-            });
+                });
+            }
             if ui.button("Data…").on_hover_text("Inputs, outputs, local data and events").clicked() {
                 self.data = Some((None, self.chart.declarations(None)));
             }
@@ -391,7 +394,7 @@ impl View {
                     changed |= ui.checkbox(v, n).on_hover_text(tip).changed();
                 }
             });
-            if ui.button("Fit").clicked() {
+            if tab.is_none() && ui.button("Fit").clicked() {
                 self.fit = true;
             }
             if let Some(i) = self.sheet {

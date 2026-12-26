@@ -1189,6 +1189,7 @@ fn model_charts_with_blocks_inside() {
     let c = h.state().engine.control.clone();
     assert_eq!((c.halted.lock().unwrap().as_str(), f64::from_bits(c.time.load(Ordering::Relaxed))), ("The state T was entered.", 2.0));
     shot(&mut h, "chart-break");
+    assert!(c.values.lock().unwrap().1["at/c"].contains(&"T".to_string()));
     h.get_by_label("Continue").click();
     h.run_steps(2);
     idle(&mut h);

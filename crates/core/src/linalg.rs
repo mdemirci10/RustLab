@@ -308,8 +308,7 @@ pub fn solve(a: &Tensor, b: &Tensor) -> R<Tensor> {
         return Ok(lu_solve(&x, &p, n, b).fit_class(cl));
     }
     // Basic least-squares solution from a column-pivoted QR factorisation.
-    let (q, r, perm) = qr_pivot(a);
-    let qtb = matmul(&transpose_t(&q, true), b)?;
+    let (qtb, r, perm) = if a.im.is_some() || b.im.is_some() { householder::<C>(a, true, 0, Some(b)) } else { householder::<f64>(a, true, 0, Some(b)) };
     let k = m.min(n);
     // The diagonal of R is real.
     let tol = m.max(n) as f64 * EPS * r.at(0, 0).abs();
@@ -350,11 +349,12 @@ pub fn inv(a: &Tensor) -> R<Tensor> {
     Ok(lu_solve(&x, &p, n, &eye(n)).fit_class(if a.class == Class::Single { a.class } else { Class::Double }))
 }
 
-/// Householder QR (full Q, real diagonal in R). With `pivot`, columns are ordered by decreasing norm.
-fn householder<T: Entry>(a: &Tensor, pivot: bool) -> (Tensor, Tensor, Vec<usize>) {
+/// Householder QR (real diagonal in R). With `pivot`, columns are ordered by decreasing norm.
+/// The first result is `cols` columns of Q or, with `b`, the product Q'b, which needs no Q.
+fn householder<T: Entry>(a: &Tensor, pivot: bool, cols: usize, b: Option<&Tensor>) -> (Tensor, Tensor, Vec<usize>) {
     let (m, n) = (a.dims[0], a.dims[1]);
     let mut r = T::load(a);
-    let mut q = T::load(&eye(m));
+    let mut steps: Vec<(usize, Vec<T>, f64, T)> = vec![];
     let mut perm: Vec<usize> = (0..n).collect();
     for k in 0..m.min(n) {
         if pivot {
@@ -384,32 +384,46 @@ fn householder<T: Entry>(a: &Tensor, pivot: bool) -> (Tensor, Tensor, Vec<usize>
         let alpha = if x.abs() == 0.0 { T::of(norm) } else { x.unit().scale(-norm) };
         v[0] = x.sub(alpha);
         let vv: f64 = v.iter().map(|x| x.abs2()).sum();
-        for c in r[k * m..].chunks_mut(m) {
-            let s = dot(&v, &c[k..]).scale(2.0 / vv);
-            c[k..].iter_mut().zip(&v).for_each(|(x, v)| *x = x.sub(s.mul(*v)));
-        }
+        r[k * m..].chunks_mut(m.max(1)).for_each(|c| reflect(&v, vv, &mut c[k..]));
         r[k + 1 + k * m..(k + 1) * m].fill(T::of(0.0));
-        for i in 0..m {
-            let s = (k..m).fold(T::of(0.0), |s, j| s.add(q[i + j * m].mul(v[j - k]))).scale(2.0 / vv);
-            (k..m).for_each(|j| q[i + j * m] = q[i + j * m].sub(s.mul(v[j - k].conj())));
-        }
         // Turn the pivot real, with the sign that LAPACK gives it.
         let beta = if x.re() > 0.0 { -norm } else { norm };
         let turn = T::of(beta).div(alpha).unit();
         if turn != T::of(1.0) {
             (k..n).for_each(|j| r[k + j * m] = r[k + j * m].mul(turn));
-            (0..m).for_each(|i| q[i + k * m] = q[i + k * m].mul(turn.conj()));
         }
         r[k + k * m] = T::of(beta);
+        steps.push((k, v, vv, turn));
     }
-    (T::store(vec![m, m], q), T::store(vec![m, n], r), perm)
+    let q = if let Some(b) = b {
+        let mut y = T::load(b);
+        for c in y.chunks_mut(m.max(1)) {
+            for (k, v, vv, turn) in &steps {
+                reflect(v, *vv, &mut c[*k..]);
+                c[*k] = c[*k].mul(*turn);
+            }
+        }
+        T::store(b.dims.clone(), y)
+    } else {
+        let mut q = vec![T::of(0.0); m * cols];
+        for (j, c) in q.chunks_mut(m.max(1)).enumerate() {
+            c[j] = T::of(1.0);
+            for (k, v, vv, turn) in steps.iter().rev() {
+                c[*k] = c[*k].mul(turn.conj());
+                reflect(v, *vv, &mut c[*k..]);
+            }
+        }
+        T::store(vec![m, cols], q)
+    };
+    (q, T::store(vec![m, n], r), perm)
 }
-pub fn qr(a: &Tensor) -> (Tensor, Tensor) {
-    let (q, r, _) = typed!(a, householder(a, false));
-    (q, r)
+fn reflect<T: Entry>(v: &[T], vv: f64, x: &mut [T]) {
+    let s = dot(v, x).scale(2.0 / vv);
+    x.iter_mut().zip(v).for_each(|(x, v)| *x = x.sub(s.mul(*v)));
 }
-pub fn qr_pivot(a: &Tensor) -> (Tensor, Tensor, Vec<usize>) {
-    typed!(a, householder(a, true))
+/// Q with `cols` columns, all of R, and the order of the columns.
+pub fn qr(a: &Tensor, pivot: bool, cols: usize) -> (Tensor, Tensor, Vec<usize>) {
+    typed!(a, householder(a, pivot, cols, None))
 }
 
 /// Upper Cholesky factor, or the 1-based index of the failing pivot.
