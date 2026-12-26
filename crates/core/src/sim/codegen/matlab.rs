@@ -685,7 +685,7 @@ impl Tr<'_, '_> {
     /// Constants that the following statements may change must be stored first.
     fn flush(&mut self, names: &[Rc<str>]) -> R<()> {
         for n in names {
-            if let Some(s) = self.f.env.get(n).cloned().filter(|s| s.lazy && matches!(s.v, V::Num(_))) {
+            if let Some(s) = self.f.env.get(n).cloned().filter(|s| s.lazy && matches!(s.v, V::Num(_) | V::Struct(_))) {
                 let ty = s.ty.clone();
                 self.save(n, &None, &ty, &s.v)?;
                 let mut r = self.refer(n, &None, &mut vec![], &ty);
@@ -2743,7 +2743,7 @@ pub(super) fn block(g: &mut Gen, i: usize, c: &Calls) -> R<Code> {
         g.it.warnings_off.pop();
         r?;
     }
-    let mut t = Tr::new(g, i, keeps, c.source.is_some());
+    let mut t = Tr::new(g, i, keeps, c.source.is_some() || g.kind(i) == "MATLABSystem");
     let mut args = vec![];
     for k in &ins {
         args.push(t.signal(*k)?);

@@ -881,6 +881,50 @@ fn model_scopes_follow_the_run() {
     h.run_steps(2);
     idle(&mut h);
 }
+/// The generated program runs on its own: connect, watch its signals, change a parameter, stop.
+#[test]
+fn model_external_mode() {
+    let _turn = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = start();
+    let back = h.state().cwd.clone();
+    let dir = std::env::temp_dir().join(format!("rl_ext_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    console(&mut h, &format!("cd('{}')", dir.display()));
+    console(&mut h, "disp(['cc' num2str(mex('-setup'))])");
+    if text(&h).contains("cc1") {
+        return;
+    }
+    console(&mut h, "new_system('ex'); add_block('simulink/Sources/Constant', 'ex/c', 'Value', '2', 'Position', [40 40 70 70]); add_block('simulink/Continuous/Integrator', 'ex/x', 'Position', [120 40 150 70]); add_block('simulink/Sinks/Scope', 'ex/s', 'Position', [200 40 230 70]); add_line('ex', 'c/1', 'x/1'); add_line('ex', 'x/1', 's/1'); set_param('ex', 'Solver', 'ode4', 'FixedStep', '0.01', 'StopTime', 'inf', 'SimulationMode', 'external', 'ExtModePort', '45893'); open_system('ex');");
+    // Drawing goes on while the program runs, so there is a limit instead of a fixed number of frames.
+    let until = |h: &mut H, what: &str, ok: &dyn Fn(&H) -> bool| {
+        let from = std::time::Instant::now();
+        while !ok(h) {
+            assert!(from.elapsed().as_secs() < 30, "{what}: {}", h.state().diagrams[0].error);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            h.run_steps(1);
+        }
+    };
+    let link = |h: &H| h.state().diagrams[0].control.links.lock().unwrap().get("ex").copied();
+    click(&mut h, "Connect");
+    until(&mut h, "connect", &|h| link(h) == Some(false) && !h.state().busy);
+    h.run_steps(3);
+    shot(&mut h, "model-external-connected");
+    h.get_all_by_label("Run").last().unwrap().click();
+    until(&mut h, "run", &|h| link(h) == Some(true));
+    let time = |h: &H| f64::from_bits(h.state().diagrams[0].control.time.load(std::sync::atomic::Ordering::Relaxed));
+    until(&mut h, "time", &|h| time(h) > 0.5);
+    shot(&mut h, "model-external");
+    h.get_all_by_label("Stop").last().unwrap().click();
+    until(&mut h, "stop", &|h| link(h) != Some(true) && !h.state().busy);
+    if link(&h).is_some() {
+        click(&mut h, "Disconnect");
+        until(&mut h, "disconnect", &|h| link(h).is_none());
+    }
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    console(&mut h, &format!("cd('{}')", back.display()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn model_c_code() {
     let _turn = FOLDER.lock().unwrap_or_else(|e| e.into_inner());

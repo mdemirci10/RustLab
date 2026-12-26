@@ -1,6 +1,7 @@
 % External mode: the generated program runs on its own, sends signals and takes parameters.
 if mex('-setup') ~= 0, disp('No C compiler: external mode is not tested.'), return, end
 cache = tempname; mkdir(cache); old = getenv('RUSTLAB_CACHE'); setenv('RUSTLAB_CACHE', cache); back = onCleanup(@() setenv('RUSTLAB_CACHE', old));
+cd(cache);
 % A port that is most likely free; without a listener the program is built and started.
 m = 'e1'; new_system(m); set_param(m, 'Solver', 'ode4', 'FixedStep', '0.01', 'StopTime', '2', 'SaveFormat', 'Array', 'ExtModePort', '45871', 'ExtModeRealTime', 'off');
 for b = {{'s', 'Sources/Sine Wave', 'Frequency', '[1 2]'}, {'g', 'Math Operations/Gain', 'Gain', '2'}, {'x', 'Continuous/Integrator', 'InitialCondition', '1'}, {'c', 'Sources/Constant', 'Value', '1'}, {'y', 'Sinks/Out1'}, {'z', 'Sinks/Out1'}, {'sc', 'Sinks/Scope'}, {'ds', 'Sinks/Display'}, {'w', 'Sinks/To Workspace', 'VariableName', 'w', 'SaveFormat', 'Array'}}, add_block(['simulink/' b{1}{2}], [m '/' b{1}{1}], b{1}{3:end}); end

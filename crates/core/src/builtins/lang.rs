@@ -469,6 +469,10 @@ pub fn register(t: &mut Table) {
         it.out(&format!("{s}\n"));
         Ok(vec![])
     });
+    def!(t, "rehash", 0, 1, |it, a, n| {
+        it.rescan();
+        Ok(vec![])
+    });
     def!(t, "help" | "doc", 0, 1, |it, a, n| {
         let Some(k) = a.first() else {
             let v = it.builtin_names();

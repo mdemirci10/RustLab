@@ -62,27 +62,41 @@ The second command saves every figure as `out/figure_N.svg`.
 - **Types**: double, single, all integer classes, logical, char, string, complex, N-D arrays,
   cell arrays, struct arrays, function handles, `containers.Map`, `table` and `timetable`,
   `datetime`, `duration` and `calendarDuration`, `categorical`, sparse matrices
-- **About 1500 functions**: linear algebra, statistics, polynomials, interpolation, FFT and
+- **About 2000 functions**: linear algebra, statistics, polynomials, interpolation, FFT and
   filtering, integration, root finding, optimisation, ODEs, text and regular expressions, JSON
-- **Files**: text files, CSV, MAT-files of versions 5 to 7.3, HDF5, and pictures (PNG, JPEG,
-  GIF, BMP, TIFF)
+- **Files**: text files, CSV, Excel workbooks (`.xlsx`), MAT-files of versions 4 to 7.3 with
+  objects, tables, strings and function handles, HDF5, and pictures (PNG, JPEG, GIF, BMP, TIFF)
 - **Plots**: lines, scatter, bars, histograms, areas, pies, error bars, contours, surfaces,
   meshes, images, quiver, polar, log axes, subplots, legends, colour maps; saved as PNG or SVG
 - **Figures** can be zoomed, and two cursors show the values of all lines, their differences,
   and the least, greatest, mean and RMS value between them
 - **Windows of your own**: `uicontrol`, `uifigure` and its components, menus, tabs, grid
-  layouts, dialogs, timers, and apps written as `matlab.apps.AppBase` classes; see
-  [interface.m](examples/interface.m)
-- **Toolbox functions**: control systems (`tf`, `ss`, `bode`, `margin`, `lqr`, `pidtune`),
-  signal processing (filter design, spectra, resampling), statistics (distributions, tests,
-  regression, clustering), optimization (`linprog`, `quadprog`, `fmincon`, `lsqnonlin`, `ga`),
-  curve fitting, stiff and boundary value problems, image processing, and digital modulation
-  (`qammod`, `pskmod`, `awgn`, `biterr`); see [toolboxes.m](examples/toolboxes.m)
-- **Symbolic math**: `syms`, `solve`, `diff`, `int`, `limit`, `taylor`, `dsolve`, `laplace`,
+  layouts, dialogs, timers, and apps: `matlab.apps.AppBase` classes and `.mlapp` files of App
+  Designer; see [interface.m](examples/interface.m)
+- **Toolbox functions**; see [toolboxes.m](examples/toolboxes.m)
+  - control systems (`tf`, `ss`, `bode`, `margin`, `lqr`, `pidtune`, `connect`, `hinfsyn`, `lqg`)
+    and system identification (`arx`, `tfest`, `n4sid`)
+  - signal processing: filter design (`designfilt`), spectra, `stft`, wavelets, resampling
+  - statistics and learning: distributions, tests, regression (`fitlm`, `fitglm`, `fitnlm`),
+    clustering, trees, ensembles, support vector machines, nearest neighbours, Gaussian processes
+  - optimization: `linprog`, `quadprog`, `fmincon`, `lsqnonlin`, `ga`, `gamultiobj`,
+    `GlobalSearch`, problems written with `optimvar`, and curve fitting
+  - differential equations: stiff, boundary value and delay problems
+  - communications: modulation, channel coding (convolutional, Reed-Solomon, BCH), OFDM,
+    synchronization and fading channels
+  - neural networks: `trainNetwork`, `trainnet`, `dlarray` with automatic gradients, dense,
+    convolution and LSTM layers, `feedforwardnet`; on the CPU only
+  - images and computer vision: filters, segmentation, registration, features and matching,
+    optical flow, tracking; see [vision.m](examples/vision.m)
+  - aerospace: atmosphere, gravity, coordinates, rotations, orbits; see
+    [aircraft.m](examples/aircraft.m)
+  - radar and phased arrays: waveforms, arrays, detection (CFAR), direction finding, and Kalman
+    and multi-object trackers; see [radar.m](examples/radar.m)
+- **Symbolic math**: `syms`, `solve` with inequalities and conditions, `diff`, `int`, `limit`, `taylor`, `dsolve`, `laplace`,
   `fourier`, `ztrans`, `simplify`, `factor`, matrices, `vpa`, `latex` and `matlabFunction`; see
   [symbolic.m](examples/symbolic.m)
-- **Functions in C and C++**: `mex` compiles them with the compiler of your computer; see
-  [mex_function.m](examples/mex_function.m)
+- **Functions in C and C++**: `mex` compiles them with the compiler of your computer, with the
+  C interface or the one of `mex.hpp`; see [mex_function.m](examples/mex_function.m)
 
 `help` lists every function. The [examples](examples) folder has programs to try.
 
@@ -97,23 +111,33 @@ saved one or shows an example. Opening a `.slx` or `.mdl` file, such as
   pull lines from port to port, bend and branch them, name and log signals; notes, colours,
   rotation, commenting out; undo, copy and paste, subsystems, automatic arrangement, a model
   explorer, and scopes and displays that follow a running simulation
-- **About 260 signal blocks**: sources, sinks, continuous and discrete systems, PID, maths,
+- **About 400 signal blocks**: sources, sinks, continuous and discrete systems, PID, maths,
   matrices, logic, lookup tables, buses, data types with fixed-point numbers (`fixdt`), signal
   routing, MATLAB functions, System objects, S-functions in MATLAB, C and C++, and subsystems
   that are enabled, triggered, called or iterated; and from the add-on libraries, blocks for
-  control systems, signal processing, communications and flip-flops
-- **Physical networks** in the style of Simscape: about 80 electrical, mechanical, thermal and
-  hydraulic parts with units, connected by lines without a direction and solved together with
-  the signals; see [motor_speed.mdl](examples/motor_speed.mdl)
+  control systems, signal processing, communications, computer vision, aerospace, radar and
+  flip-flops
+- **Physical networks** in the style of Simscape: about 200 electrical, semiconductor,
+  three-phase, magnetic, mechanical, driveline, multibody, thermal, hydraulic, gas and liquid
+  parts with units, connected by lines without a direction and solved together with the signals,
+  also with a fixed-step solver of their own or from steady state; see
+  [motor_speed.mdl](examples/motor_speed.mdl) and [bodies.m](examples/bodies.m)
 - **State charts** in the style of Stateflow: nested and parallel states, history, junctions,
-  events, timing (`after`, `every`, `temporalCount`), flow-chart and MATLAB functions, truth
-  tables and subcharts, in an editor of their own that shows the active states; see
+  events, timing (`after`, `every`, `count`, `duration`), flow-chart, MATLAB and Simulink
+  functions, atomic subcharts, truth tables and state transition tables, in an editor of their
+  own that shows the active states and stops at breakpoints; programs reach their parts through
+  `sfroot` and `Stateflow` objects; see
   [crossing.mdl](examples/crossing.mdl)
-- **C code**: `rtwbuild`, `slbuild` or the **C Code** button turn a model with a fixed step
-  (`ode1` to `ode5` or discrete) into readable C99 with a Makefile, and `codegen` does so for a function; see
-  [code_generation.m](examples/code_generation.m) and, for blocks written in C,
-  [s_function.m](examples/s_function.m)
-- **Reuse**: masks, libraries of your own with linked blocks, and model references
+- **C and Rust code**: `rtwbuild`, `slbuild` or the button for code turn a model with a fixed
+  step (`ode1` to `ode5` or discrete) into readable C99 with a Makefile, or with `TargetLang`
+  set to `Rust` into safe Rust with a Cargo project. `codegen` does so for a function, with
+  `-lang:rust` for Rust; see [code_generation.m](examples/code_generation.m) and, for blocks
+  written in C, [s_function.m](examples/s_function.m)
+- **Simulation modes**: normal; accelerator and rapid accelerator, which compile the model; and
+  external, in which the generated C program runs on its own, sends its signals and takes changed
+  parameters
+- **Reuse**: masks, model workspaces, libraries of your own with linked blocks, and model
+  references
 - **Simulation**: variable-step (`ode45`, `ode23`, `ode113`, `ode15s`, `ode23s`, `ode23t`,
   `ode23tb`), fixed-step (`ode1` to `ode5`, `ode8`, `ode14x`) and discrete solvers, several
   sample rates, zero-crossing detection and algebraic loops; pause, step and continue
@@ -130,40 +154,39 @@ Its limits:
   blocks: their form in files comes from public knowledge and is not tested with real files.
 - Fixed-point arithmetic without an output type of its own is done in double precision, and
   logged values are plain numbers, not `fi` objects.
-- Charts have no state transition tables, atomic subcharts, `enter`, `exit` and `change`
-  events, `count`, `duration`, edge operators, enumerated data or access from programs
-  through `Stateflow` objects.
-- Physical networks have only basic parts, with single values as physical signals: no
-  semiconductors beyond the diode, and no gas, magnetic, multibody or three-phase parts. There
-  is no start from steady state and no local solver, and the lines cannot be bent by hand. Stiff
-  circuits need `ode15s`, `ode23t` or `ode23s`.
-- Of the add-on libraries only the most used blocks exist. Aerospace, vehicle, radar, vision and
-  other blocksets are missing.
-- C code cannot be made from models with other solvers, physical networks, S-functions, System
-  objects, algebraic loops, and blocks that change the sample rate, such as Downsample or
-  Buffer; nor from functions with cell arrays, `try` or arrays that grow. An error names what
-  stands in the way. The code was tried with clang on a Mac, not on embedded targets.
-- Scopes have no triggers. Accelerator and external modes and model workspaces are missing.
+- Charts cannot hold arrays of enumerated or bus data, states cannot hold a diagram that runs,
+  and breakpoints are not saved with the model.
+- Physical networks: friction in clutches and brakes is smoothed, so they creep a little instead
+  of locking. Moist air, two-phase fluids, contact, joint limits, joints that follow a given
+  motion and a 3-D view of bodies are missing. Networks cannot be in triggered, called or iterated
+  subsystems. Stiff circuits need `ode15s`, `ode23t` or `ode23s`, or the local solver.
+- Of the add-on libraries only the most used blocks exist. Vehicle, robotics and other blocksets
+  are missing. Aerospace blocks use metric units, and aerospace, radar and most vision blocks in
+  models made elsewhere are not all recognised.
+- Code cannot be made from models with variable-step solvers, physical networks, vision, aerospace
+  and radar blocks, S-functions in the MATLAB language, or some features of charts, such as
+  `count`, edges and enumerated data; nor from functions with `try`, `rand` or arrays that grow.
+  C S-functions need C as the target. An error names what stands in the way; the accelerator then
+  simulates in normal mode. The code was tried on a Mac, not on embedded targets.
+- External mode works with C programs. Its connection has no password or encryption; it is
+  open to the same computer only unless `ExtModeHost` says otherwise.
 
 ## What does not work yet
 
 - **Toolboxes**: only the most used functions of the areas above. Among the missing ones are
-  - control: `connect`, `hinfsyn`, `h2syn`, `lqg`, `frd`, system identification
-  - signals: `designfilt`, `stft`, `pspectrum`, wavelets
-  - images: `watershed`, `imwarp` and registration, `adapthisteq`, `radon`, `imfindcircles`
-  - statistics: machine learning, `fitglm`, `fitnlm`, `anovan`, `multcompare`
-  - optimization: problems written with `optimvar`, `gamultiobj`, `GlobalSearch`, `dde23`
-  - communications: channel coding, OFDM, synchronization and channel models
-  - and all other toolboxes, such as deep learning
-- **Symbolic math**: inequalities, `ReturnConditions`, Airy and Bessel type equations, and some
-  definite integrals and sums, which stay unevaluated. Of assumptions such as `x > 5` only the
-  sign is kept. Symbolic values cannot be saved in MAT-files.
-- **Apps**: files of App Designer (`.mlapp`) cannot be opened; an app exported as a `.m`
-  file runs if it keeps to the supported components. Controls do not appear in saved pictures.
-- **MEX**: files compiled for MATLAB cannot be loaded, so the C or C++ source is needed. The C++
-  `mex.hpp` interface, Fortran, and MATLAB's BLAS and LAPACK libraries are missing.
-- **Files**: Excel sheets, version 4 MAT-files, and objects or function handles in MAT-files
+  LDPC and turbo codes, networks with branches, `gru` layers and GPUs, and whole toolboxes such as
+  robotics, automated driving, text analytics, finance and databases.
+- **Symbolic math**: inequalities in several unknowns, conditions of integrals, and some
+  definite integrals, sums and differential equations, which stay unevaluated. Assumptions can
+  tie one variable to numbers, not several variables to each other.
+- **Apps**: apps can only be opened and changed as programs; there is no designer to draw them.
+- **MEX**: files compiled for MATLAB cannot be loaded, so the C or C++ source is needed. Fortran and
+  MATLAB's BLAS and LAPACK libraries are missing, and `mex.hpp` has no asynchronous calls.
+- **Files**: old Excel files (`.xls`), and objects in MAT-files whose class RustLab does not know
 - The limits of block diagrams listed above
+
+Objects in MAT-files, Excel files, `.mlapp` and `.slx` files follow public descriptions of the
+formats. They were tested with files RustLab or its tests wrote, not with the original programs.
 
 Known differences:
 

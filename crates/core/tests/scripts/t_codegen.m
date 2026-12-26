@@ -135,6 +135,11 @@ set_param('m', 'SystemTargetFile', 'ert.tlc', 'GenCodeOnly', 'on'); r = make('m'
 mk('m', {s1; {['*// "x"' newline '%d\'], [M 'Gain'], 'Gain', '2'}; {'int', [M 'Bias'], 'Bias', '1'}; {'main', [M 'Abs']}; {'1 a', [C 'Integrator']}; {'m_step', [Z 'Memory']}; {char([287 252 351]), 'User-Defined Functions/MATLAB Function', 'Script', sprintf('function double = f(int)\ndouble = int + 1;\nend')}}, ...
   {'s/1', ['*// "x"' newline '%d\/1']; ['*// "x"' newline '%d\/1'], 'int/1'; 'int/1', 'main/1'; 'main/1', '1 a/1'; '1 a/1', 'm_step/1'; 'm_step/1', [char([287 252 351]) '/1']}, {'1 a/1', 'm_step/1', [char([287 252 351]) '/1']}); cg('m');
 
+% --- System objects: the state after 31 steps by hand, and the program ---
+mk('m', {{'s', 'Sources/Sine Wave', 'SampleTime', '0.1', 'Amplitude', '[1 2]'}; {'o', 'User-Defined Functions/MATLAB System', 'System', 'Recent', 'Gain', '3'}}, {'s/1', 'o/1'}, {'o/1', 'o/2'}); set_param('m', 'Solver', 'FixedStepDiscrete', 'FixedStep', '0.1', 'StopTime', '3', 'SaveFormat', 'Array');
+h = Recent; h.Gain = 3; y = []; for k = 1:31, [v, n] = step(h, sin(0.1*(k-1))*[1; 2]); y(k, :) = [v' n]; end
+a = sim('m'); assert(max(max(abs(a.yout - y))) < 1e-14); cg('m');
+
 % --- what is refused names the block ---
 set_param('m', 'Solver', 'ode45'); bad(@() rtwbuild('m'), 'fixed-step'); bad(@() rtwbuild('nobody'), 'nobody');
 mk('m', {s1; {'x y', 'User-Defined Functions/MATLAB Function', 'Script', sprintf('function y = f(u)\ny = rand + u;\nend')}}, {'s/1', 'x y/1'}, {'x y/1'}); bad(@() make('m'), 'm/x y');
@@ -150,6 +155,13 @@ bad(@() codegen('addup'), 'args'); bad(@() codegen('nothing_here', '-args', {1})
 mk('m', {s1; {'x', [C 'Integrator']}}, {'s/1', 'x/1'}, {'x/1'}); set_param('m', 'TargetLang', 'Rust'); r = make('m'); assert(contains(r.Folder, 'm_rust_rtw') && isequal(r.Files(:)', {'Cargo.toml', 'src/lib.rs', 'src/main.rs'}))
 c = fileread(fullfile(r.Folder, 'src', 'lib.rs')); assert(contains(c, 'pub fn step(&mut self)') && ~contains(c, 'unsafe {'))
 evalc('codegen addup -args {zeros(1,4), 0} -lang:rust'); c = fileread(fullfile('codegen', 'rust', 'addup', 'src', 'lib.rs')); assert(contains(c, 'pub fn addup('))
+i = fopen('held.m', 'w'); fprintf(i, 'function y = held(u, k)\npersistent s\nif isempty(s), s = zeros(3, 1); end\ns = [u; s(1:2)]; y = k*mean(s) + sum(s.^2);\nend\n'); fclose(i); rehash
+evalc('codegen held -args {0, 0} -lang:rust'); f = fullfile('codegen', 'rust', 'held', 'src'); w = fileread(fullfile(f, 'lib.rs')); assert(contains(w, 'self.dw.held_s['))
+if hasrust()
+    i = fopen('held_main.rs', 'w'); fprintf(i, '#[path = "%s"]\nmod held;\nfn main() { let mut m = held::%s::new(); for v in [1.0, 2.5, -3.0, 4.0] { println!("{:.17}", m.held(v, 2.0)); } }\n', strrep(fullfile(f, 'lib.rs'), '\', '/'), char(regexp(w, 'impl (\w+) \{', 'tokens', 'once'))); fclose(i);
+    [q, t] = system('rustc -A warnings -o held_main held_main.rs'); assert(q == 0, '%s', t); [q, t] = system(fullfile('.', 'held_main')); clear held
+    y = zeros(4, 1); v = [1 2.5 -3 4]; for k = 1:4, y(k) = held(v(k), 2); end, assert(max(abs(sscanf(t, '%f') - y)) < 1e-14)
+end
 if ~hasrust(), disp('No Rust compiler: Rust code is not tested.'), return, end
 rust('run', {'addup', c, 'let (mut s, mut m) = (0.0, 0.0); addup::addup(&[1.0, 5.0, 2.0, -1.0], 2.0, &mut s, &mut m); assert!(s == 14.0 && m == 5.0);'});
 r = make('m', false); assert(isfile(r.Program)); [q, t] = system(['"' r.Program '" 1']); assert(q == 0 && startsWith(t, 'time,') && numel(strfind(t, newline)) == 12, '%s', t)
