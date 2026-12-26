@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 /// Our own part, for charts; other programs skip it.
 const CHARTS: &str = "rustlab/charts.xml";
+/// The part that holds charts and functions.
+pub const MACHINE: &str = "simulink/stateflow.xml";
 const REL: &str = "http://schemas.mathworks.com/simulink/2010/relationships/";
 const ROOT_RELS: &str = "_rels/.rels";
 const DIAGRAM_RELS: &str = "simulink/_rels/blockdiagram.xml.rels";
@@ -69,7 +71,29 @@ pub fn read(bytes: &[u8]) -> R<(Model, Notes)> {
                 if b.sid.is_some() && b.sid.as_deref() == c.attr("SID") {
                     (b.kind, b.sub, b.params) = ("Chart".into(), None, vec![]);
                     c.values().for_each(|(k, v)| b.set(k, v));
+                    // Version 0.2.0 gave every event a port.
+                    if chart::triggered(b.get("Chart")) {
+                        let t = format!("option ports\n{}", b.get("Chart"));
+                        b.set("Chart", &t);
+                    }
                 }
+            }, "");
+        }
+        // Junctions have names here only.
+        for n in c.all("Names") {
+            each(&mut o.root, &mut |b, _| {
+                if b.kind != "Chart" || b.sid.is_none() || b.sid.as_deref() != n.attr("SID") {
+                    return;
+                }
+                let Ok(mut c) = chart::Chart::parse(b.get("Chart")) else { return };
+                for (k, v) in n.values() {
+                    if let Some(i) = c.states.iter().position(|s| s.kind.round() && s.id.to_string() == k) {
+                        if chart::word(v) && !c.states.iter().any(|s| s.parent == c.states[i].parent && s.name == v) {
+                            c.states[i].name = v.into();
+                        }
+                    }
+                }
+                b.set("Chart", &c.to_text());
             }, "");
         }
     }
@@ -91,64 +115,49 @@ fn each(s: &mut System, f: &mut dyn FnMut(&mut Block, &str), path: &str) {
 
 // ---- functions and charts ----
 
-/// The machine with all its charts, wherever the file keeps them.
+/// The machine with all its charts, wherever the file keeps them: in one part, or in a
+/// folder with a part for each chart, or in one part that refers to those.
 fn stateflow(parts: &Parts, info: &Elem) -> Option<Elem> {
-    let single = info.first("Stateflow").cloned().or_else(|| parts.tree("simulink/stateflow.xml")?.ok());
-    if let Some(s) = single {
-        return Some(s);
-    }
     let folder = "simulink/stateflow/";
-    let m = parts.tree(&format!("{folder}machine.xml"))?.ok()?;
-    let mut o = Elem::new("Stateflow");
-    let mut m = if m.name == "machine" { m } else { m.first("machine")?.clone() };
-    let mut c = Elem::new("Children");
-    for (n, d) in &parts.0 {
-        if n.starts_with(folder) && n.contains("chart_") && n.ends_with(".xml") {
-            if let Ok(x) = tree::xml(d) {
-                c.kids.push(if x.name == "chart" { x } else { x.first("chart")?.clone() });
-            }
-        }
-    }
-    m.kids.retain(|k| k.name != "Children");
-    m.kids.push(c);
-    o.kids.push(m);
-    Some(o)
-}
-/// The text format lists charts, states and data side by side; put each below its parent.
-pub fn linked(s: &Elem) -> Elem {
-    fn below(id: &str, all: &[&Elem], depth: usize) -> Elem {
-        let mut c = Elem::new("Children");
-        for x in all.iter().filter(|x| parent(x) == Some(id) && depth < 50) {
-            let mut x = (*x).clone();
-            if let Some(i) = x.get("id").map(String::from) {
-                let k = below(&i, all, depth + 1);
-                x.kids.push(k);
-                // Here ids play the part of the numbers that ends of transitions name.
-                x.attrs.push(("SSID".into(), i));
-            }
-            for e in x.kids.iter_mut().filter(|e| e.name == "src" || e.name == "dst") {
-                if let Some(i) = e.get("id").map(String::from) {
-                    e.put("SSID", &i);
+    let tree = |n: &str| parts.tree(n)?.ok();
+    // `Ref` names a part of the folder, with or without its ending.
+    fn fill(e: &mut Elem, tree: &dyn Fn(&str) -> Option<Elem>, folder: &str, depth: usize) {
+        for k in &mut e.kids {
+            if let Some(r) = k.attr("Ref").or(k.attr("ref")).filter(|_| depth < 20).map(String::from) {
+                let n = format!("{folder}{}.xml", r.trim_end_matches(".xml").rsplit('/').next().unwrap_or(""));
+                if let Some(x) = tree(&n) {
+                    let same = if x.name == k.name { Some(x) } else { x.first(&k.name).cloned() };
+                    if let Some(x) = same {
+                        *k = x;
+                    }
                 }
             }
-            c.kids.push(x);
+            fill(k, tree, folder, depth + 1);
         }
-        c
     }
-    fn parent(e: &Elem) -> Option<&str> {
-        e.get("treeNode").or(e.get("linkNode"))?.trim_start_matches('[').split([' ', ',']).next()
+    let mut o = info.first("Stateflow").cloned().or_else(|| tree(MACHINE));
+    if let Some(s) = &mut o {
+        fill(s, &tree, folder, 0);
+    } else if let Some(m) = tree(&format!("{folder}machine.xml")) {
+        let mut s = Elem::new("Stateflow");
+        if m.name == "Stateflow" { s = m } else { s.kids.push(m) }
+        fill(&mut s, &tree, folder, 0);
+        o = Some(s);
     }
-    let all: Vec<&Elem> = s.kids.iter().filter(|k| k.get("id").is_some()).collect();
-    let mut o = Elem::new("Stateflow");
-    let mut c = Elem::new("Children");
-    for x in all.iter().filter(|x| x.name == "chart") {
-        let mut x = (*x).clone();
-        let i = x.get("id").unwrap_or("").to_string();
-        x.kids.push(below(&i, &all, 0));
-        c.kids.push(x);
+    // Charts of the folder that nothing refers to.
+    let mut known = vec![];
+    if let Some(o) = &o {
+        o.walk(&mut |e| if e.name == "chart" && e.attr("Ref").is_none() { known.push(e.get("id").unwrap_or("").to_string()) });
     }
-    o.kids.push(c);
-    o.kids.extend(s.all("instance").cloned());
+    for (n, d) in &parts.0 {
+        if n.starts_with(folder) && n.contains("chart") && n.ends_with(".xml") {
+            let Ok(x) = tree::xml(d) else { continue };
+            let Some(x) = (if x.name == "chart" { Some(x) } else { x.first("chart").cloned() }) else { continue };
+            if !known.iter().any(|k| x.get("id") == Some(k)) {
+                o.get_or_insert_with(|| Elem::new("Stateflow")).kids.push(x);
+            }
+        }
+    }
     o
 }
 /// Texts of the functions and charts in `s`, given to the blocks they belong to.
@@ -177,8 +186,15 @@ pub fn charts(m: &mut Model, s: &Elem) {
                 data.push((e.get("name").unwrap_or(""), e.get("scope").unwrap_or("")));
             }
         });
+        // Older versions mark both kinds of blocks in the same way.
+        if b.kind == "Chart" && c.get("type").is_some_and(|t| t.starts_with("EML")) {
+            (b.kind, b.params, b.given) = ("MATLABFunction".into(), vec![], None);
+        }
         if b.kind == "Chart" {
-            b.set("Chart", &chart::import(c));
+            b.set("Chart", &chart::import(c).to_text());
+            if let Some(t) = c.get("sampleTime").filter(|t| !t.trim().is_empty() && c.get("updateMethod").is_some_and(|u| u.contains("DISCRETE"))) {
+                b.set("SampleTime", t);
+            }
             return;
         }
         let mut script = None;
@@ -190,35 +206,49 @@ pub fn charts(m: &mut Model, s: &Elem) {
         b.set("ParameterNames", &p.join(","));
     }, "");
 }
+/// Whether a chart has to be kept in our own way: its text has mistakes, or its events have ports of their own.
+pub fn separate(b: &Block) -> bool {
+    chart::Chart::parse(b.get("Chart")).map_or(true, |c| c.ports && c.data.iter().any(|d| d.scope == chart::Scope::EventIn))
+}
+/// What `machine` found: the machine, blocks to be kept in our own way, and names of junctions by block.
+type Machine = (Option<Elem>, Vec<(String, Block)>, Vec<(String, Vec<(u32, String)>)>);
 /// The machine for saving: what the file had, with today's scripts and names.
-fn machine(m: &Model, old: Option<Elem>, blocks: &[(String, String, Block)]) -> (Option<Elem>, Vec<(String, Block)>) {
+pub fn machine(m: &Model, old: Option<Elem>, blocks: &[(String, String, Block)]) -> Machine {
     let mut known = vec![];
     if let Some(o) = &old {
         o.walk(&mut |e| if e.name == "chart" { known.push(e.clone()) });
     }
-    let (mut kids, mut own, mut next) = (vec![], vec![], 2);
+    let taken: Vec<String> = known.iter().filter_map(|k| k.get("id").map(String::from)).collect();
+    let mut ids = (0..).map(|k| 2 + 100 * k).filter(|i: &usize| !taken.contains(&i.to_string()));
+    let (mut kids, mut own, mut marks) = (vec![], vec![], vec![]);
     let mut names = vec![];
     for (sid, path, b) in blocks {
         let path = plain_name(path.split_once('/').map_or("", |p| p.1)).replace("//", "/");
         let mut e = known.iter().find(|c| c.get("name").is_some_and(|n| plain_name(n) == path)).cloned();
         if b.kind == "Chart" {
-            // A chart that came with the file goes back as it was unless its text changed.
-            match e.filter(|e| chart::import(e) == b.get("Chart")) {
-                Some(e) => kids.push(e),
-                None => {
-                    own.push((sid.clone(), b.clone()));
-                    continue;
-                }
+            let Some(c) = chart::Chart::parse(b.get("Chart")).ok().filter(|_| !separate(b)) else {
+                own.push((sid.clone(), b.clone()));
+                continue;
+            };
+            let period = Some(b.get("SampleTime").trim()).filter(|t| !["", "-1", "0"].contains(t));
+            let was = e.as_ref().filter(|e| e.get("updateMethod").is_some_and(|u| u.contains("DISCRETE"))).and_then(|e| e.get("sampleTime")).map(str::trim).filter(|t| !t.is_empty());
+            // A chart that came with the file goes back as it was unless it changed.
+            let (e, j) = match e.as_ref().filter(|e| was == period && chart::Chart::parse(&chart::import(e).to_text()).is_ok_and(|o| o == c)) {
+                Some(e) => (e.clone(), vec![]),
+                None => chart::export(&c, e.as_ref().filter(|e| !e.get("type").is_some_and(|t| t.starts_with("EML"))), &path, ids.next().unwrap(), period),
+            };
+            kids.push(e);
+            if !j.is_empty() {
+                marks.push((sid.clone(), j));
             }
         } else {
             let done = e.as_mut().is_some_and(|e| script(e, b.get("Script")));
-            kids.push(if done { e.unwrap() } else { function(&path, b, next) });
+            kids.push(if done { e.unwrap() } else { function(&path, b, ids.next().unwrap()) });
         }
-        names.push((path, kids.last().unwrap().get("id").map_or(next.to_string(), String::from)));
-        next += 100;
+        names.push((path, kids.last().unwrap().get("id").unwrap_or("").to_string()));
     }
     if kids.is_empty() {
-        return (None, own);
+        return (None, own, marks);
     }
     let mut x = Elem::new("machine").with("id", "1");
     x.put("isLibrary", if m.library { "1" } else { "0" });
@@ -231,7 +261,7 @@ fn machine(m: &Model, old: Option<Elem>, blocks: &[(String, String, Block)]) -> 
     for (i, (n, c)) in names.iter().enumerate() {
         o.kids.push(Elem::new("instance").with("id", &(2_000_002 + i).to_string()).with("machine", "1").with("name", n).with("chart", c));
     }
-    (Some(o), own)
+    (Some(o), own, marks)
 }
 fn script(e: &mut Elem, text: &str) -> bool {
     if let Some(p) = e.kids.iter_mut().find(|k| k.name == "P" && k.attr("Name") == Some("script")) {
@@ -287,7 +317,7 @@ fn header_name(s: &str) -> String {
     l.split('(').next().unwrap_or("").trim().into()
 }
 /// Blocks Simulink expects inside a function or chart block.
-fn inside(b: &Block, k: usize) -> System {
+pub fn inside(b: &Block, k: usize) -> System {
     let mut s = System::default();
     let (ins, outs) = if b.kind == "Chart" { chart::names(b.get("Chart")) } else { header(b.get("Script")) };
     let params: Vec<&str> = b.get("ParameterNames").split([',', ' ']).collect();
@@ -302,7 +332,11 @@ fn inside(b: &Block, k: usize) -> System {
     for (k, n) in ins.iter().enumerate() {
         i.push(place("Inport", n, 20.0, 100.0 + 40.0 * k as f64));
     }
-    let f = (b.kind != "Chart").then(|| (place("Demux", " Demux ", 270.0, 230.0), place("S-Function", " SFunction ", 180.0, 100.0), place("Terminator", " Terminator ", 460.0, 240.0)));
+    let whole = b.kind != "Chart" || !separate(b);
+    let events = chart::Chart::parse(if b.kind == "Chart" && whole { b.get("Chart") } else { "" }).unwrap_or_default().data;
+    let edge = events.iter().find(|d| d.scope == chart::Scope::EventIn).map(|d| if d.init == "call" { "function-call".to_string() } else if d.init.is_empty() { "rising".into() } else { d.init.clone() });
+    let calls = events.iter().filter(|d| d.scope == chart::Scope::EventOut).count();
+    let f = whole.then(|| (place("Demux", " Demux ", 270.0, 230.0), place("S-Function", " SFunction ", 180.0, 100.0), (calls == 0).then(|| place("Terminator", " Terminator ", 460.0, 240.0)), edge.is_some().then(|| place("TriggerPort", " input events ", 180.0, 40.0))));
     let mut o = vec![];
     for (k, n) in outs.iter().enumerate() {
         o.push(place("Outport", n, 460.0, 100.0 + 40.0 * k as f64));
@@ -311,17 +345,27 @@ fn inside(b: &Block, k: usize) -> System {
         let n = if k < i.len() { k } else { k - i.len() } + 1;
         s.blocks.get_mut(id).unwrap().set("Port", &n.to_string());
     }
-    if let Some((d, f, t)) = f {
+    if let Some((d, f, t, e)) = f {
+        if let (Some(e), Some(k)) = (e, edge) {
+            let x = s.blocks.get_mut(&e).unwrap();
+            x.set("TriggerType", &k);
+            x.set("ShowOutputPort", "on");
+            s.lines.push(Line { from: (e, 0), to: (f, i.len()) });
+        }
+        let data = o.len() - calls;
         let x = s.blocks.get_mut(&f).unwrap();
         x.set("FunctionName", "sf_sfun");
         x.set("Tag", &format!("Stateflow S-Function {k}"));
-        x.given = Some((i.len(), o.len() + 1));
-        s.blocks.get_mut(&d).unwrap().set("Outputs", "1");
-        // The first output reports to the outside program and leads nowhere.
+        x.given = Some((i.len() + e.is_some() as usize, data + 1));
+        s.blocks.get_mut(&d).unwrap().set("Outputs", &calls.max(1).to_string());
+        // The first output holds the events that the chart sends.
         s.lines.push(Line { from: (f, 0), to: (d, 0) });
-        s.lines.push(Line { from: (d, 0), to: (t, 0) });
+        match t {
+            Some(t) => s.lines.push(Line { from: (d, 0), to: (t, 0) }),
+            None => s.lines.extend(o[data..].iter().enumerate().map(|(k, id)| Line { from: (d, k), to: (*id, 0) })),
+        }
         s.lines.extend(i.iter().enumerate().map(|(k, id)| Line { from: (*id, 0), to: (f, k) }));
-        s.lines.extend(o.iter().enumerate().map(|(k, id)| Line { from: (f, k + 1), to: (*id, 0) }));
+        s.lines.extend(o[..data].iter().enumerate().map(|(k, id)| Line { from: (f, k + 1), to: (*id, 0) }));
     }
     s
 }
@@ -361,7 +405,7 @@ pub fn write(m: &Model) -> Vec<u8> {
     let mut w = Writing::new(true);
     let root = w.system(&m.root, &m.name, &m.name);
     let info = Elem::new("ModelInformation");
-    let (sf, own) = machine(m, stateflow(&old, &info), &w.charts);
+    let (sf, own, marks) = machine(m, stateflow(&old, &info), &w.charts);
     let mut p = Package { parts: vec![], types: vec![] };
     // Each diagram becomes a part of its own; blocks refer to them.
     let mut rels = vec![];
@@ -446,7 +490,7 @@ pub fn write(m: &Model) -> Vec<u8> {
     rels.push(relation("configSet0", &format!("{REL}configSet"), "configSet0.xml"));
     rels.push(relation("configSetInfo", &format!("{REL}configSetInfo"), "configSetInfo.xml"));
     if let Some(s) = &sf {
-        p.put("simulink/stateflow.xml", "application/vnd.mathworks.simulink.stateflow+xml", s);
+        p.put(MACHINE, "application/vnd.mathworks.simulink.stateflow+xml", s);
         rels.push(relation("stateflow", &format!("{REL}stateflow"), "stateflow.xml"));
     }
 
@@ -466,8 +510,13 @@ pub fn write(m: &Model) -> Vec<u8> {
         relation("rId1", "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties", "metadata/coreProperties.xml"),
         relation("rId2", "http://schemas.mathworks.com/package/2012/relationships/coreProperties", "metadata/mwcoreProperties.xml"),
     ];
-    if !own.is_empty() {
+    if !own.is_empty() || !marks.is_empty() {
         let mut c = Elem::new("Charts");
+        for (sid, v) in &marks {
+            let mut x = Elem::new("Names").with("SID", sid);
+            v.iter().for_each(|(i, n)| x.put(&i.to_string(), n));
+            c.kids.push(x);
+        }
         for (sid, b) in &own {
             let mut x = Elem::new("Chart").with("SID", sid);
             b.params.iter().for_each(|(k, v)| x.put(k, v));

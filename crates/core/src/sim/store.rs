@@ -39,6 +39,8 @@ impl Reading<'_> {
         let func = match get("SFBlockType") {
             Some("MATLAB Function" | "Embedded MATLAB") => Some("MATLABFunction"),
             Some("Chart") => Some("Chart"),
+            // As older versions mark charts and functions; which one it is, the machine tells.
+            _ if kind == "SubSystem" && get("MaskType") == Some("Stateflow") => Some("Chart"),
             _ => None,
         };
         let found = match (kind, func) {
@@ -102,7 +104,7 @@ impl Reading<'_> {
             n.given = Some((c("in"), c("out")));
         }
         // Where the settings tell the ports, a second source would only disagree.
-        if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference"].contains(&n.kind.as_str()) {
+        if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference", "Chart"].contains(&n.kind.as_str()) {
             n.given = None;
         }
         n.sid = get("SID").map(String::from);
@@ -135,7 +137,7 @@ impl Reading<'_> {
                 }
             }
         }
-        n.mask = mask.map(Box::new);
+        n.mask = mask.filter(|_| n.kind != "Chart" || get("MaskType") != Some("Stateflow")).map(Box::new);
         n.extra = b.kids.iter().filter(|k| !["P", "InstanceData", "System", "Mask", "PortProperties", "PortCounts"].contains(&k.name.as_str())).cloned().collect();
         // Older files put a function's or chart's text in a part of its own; `slx` and `mdl` fill it in.
         Ok(n)
@@ -190,6 +192,8 @@ impl Reading<'_> {
                     let b = &o.blocks[&to];
                     let to_port = match port.parse::<usize>() {
                         Ok(p) => p.max(1) - 1,
+                        // The text of a chart is not there yet.
+                        Err(_) if b.kind == "Chart" => b.given.map_or(0, |g| g.0),
                         Err(_) => b.ports().0 + b.controls().iter().position(|c| c.eq_ignore_ascii_case(&port)).unwrap_or(0),
                     };
                     if !o.lines.iter().any(|l| l.to == (to, to_port)) {
@@ -356,8 +360,9 @@ impl Writing {
     fn block(&mut self, b: &Block, path: &str, signals: &[(usize, &Signal)], sid: &str) -> Elem {
         let source = SOURCES.iter().find(|s| s.0 == b.kind);
         let reference = b.link.as_deref().or(source.filter(|_| b.link.is_none()).map(|s| s.1));
-        let func = matches!(b.kind.as_str(), "MATLABFunction" | "Chart");
-        let kind = if reference.is_some() { "Reference" } else if func && self.slx { "SubSystem" } else { &b.kind };
+        // The text format keeps functions in a way of our own.
+        let func = self.slx && b.kind == "MATLABFunction" || b.kind == "Chart" && !slx::separate(b);
+        let kind = if reference.is_some() { "Reference" } else if func || self.slx && b.kind == "Chart" { "SubSystem" } else { &b.kind };
         let mut e = Elem::new("Block").with("BlockType", kind).with("Name", &b.name).with("SID", sid);
         let (i, o) = b.ports();
         let c = b.controls();
@@ -384,7 +389,7 @@ impl Writing {
         let own = spec(&b.kind).map_or(&[][..], |s| s.params);
         let mine = |k: &str| own.iter().any(|p| p.name == k);
         let mut data = Elem::new("InstanceData");
-        if func && self.slx {
+        if func || self.slx && b.kind == "Chart" {
             for (k, v) in [("ErrorFcn", "Stateflow.Translate.translate"), ("PermitHierarchicalResolution", "ExplicitOnly"), ("TreatAsAtomicUnit", "on"), ("RTWSystemCode", "Auto"), ("SFBlockType", if b.kind == "Chart" { "Chart" } else { "MATLAB Function" })] {
                 e.put(k, v);
             }
@@ -446,6 +451,11 @@ impl Writing {
         e.kids.extend(b.extra.iter().filter(|x| self.slx || x.name != "Port").cloned());
         if let Some(s) = b.sub.as_ref().filter(|_| b.link.is_none()) {
             e.kids.push(self.system(s, &b.name, path));
+        } else if func && !self.slx {
+            let n = self.charts.len();
+            // Numbers inside belong to the block alone.
+            let mut w = Writing::new(false);
+            e.kids.push(w.system(&slx::inside(b, n), &b.name, path));
         }
         e
     }

@@ -1217,6 +1217,7 @@ pub fn register(t: &mut Table) {
         let r = s.trim(it, [v(1)?, v(2)?, v(3)?], [v(4)?, v(5)?, v(6)?])?;
         Ok(r.into_iter().map(|v| if v.is_empty() { Value::empty() } else { Tensor::col(v).into() }).collect())
     });
+    def!(t, "chart_", 1, 99, |it, a, n| super::chart_run::builtin(it, a, n));
     def!(t, "add_state", 2, 99, |it, a, n| {
         let mut st = chart::State { name: a[1].str()?, ..Default::default() };
         let mut set = |st: &mut chart::State, k: &str, v: &Value| -> R<()> {
@@ -1225,7 +1226,18 @@ pub fn register(t: &mut Table) {
                 "during" => st.during = v.str()?,
                 "exit" => st.exit = v.str()?,
                 "position" => st.pos = Some(boxed(v)?),
-                "junction" => st.junction = v.is_true()?,
+                "junction" => st.kind = if v.is_true()? { chart::Kind::Junction } else { chart::Kind::State },
+                "bind" => st.bind = v.str()?,
+                // Actions as in a label: `on after(2, sec): y = 1;`.
+                "actions" => st.read_actions(&v.str()?),
+                "decomposition" => st.parallel = matches!(v.str()?.as_str(), "PARALLEL_AND" | "parallel"),
+                "type" => st.kind = match v.str()?.to_lowercase().as_str() {
+                    "state" => chart::Kind::State,
+                    "junction" | "connective" => chart::Kind::Junction,
+                    "history" => chart::Kind::History,
+                    "box" => chart::Kind::Box,
+                    t => return err(format!("Unknown type '{t}'. Use state, junction, history or box.")),
+                },
                 k => return err(format!("A state does not have a setting named '{k}'.")),
             }
             Ok(())
@@ -1255,7 +1267,7 @@ pub fn register(t: &mut Table) {
             // Without a source it is a default transition of the state around the target.
             let from = if from.is_empty() { None } else { Some(find(&from)?) };
             let parent = if from.is_none() { c.states[to].parent } else { None };
-            c.trans.push(chart::Trans { from, to, parent, label });
+            c.trans.push(chart::Trans { from, to, parent, label, ..Default::default() });
             Ok(())
         })
     });
@@ -1268,13 +1280,43 @@ pub fn register(t: &mut Table) {
             "local" => chart::Scope::Local,
             "event" => chart::Scope::EventIn,
             "call" => chart::Scope::EventOut,
-            s => return err(format!("Unknown scope '{s}'. Use Input, Output, Local, Event or Call.")),
+            "local event" => chart::Scope::EventLocal,
+            "constant" => chart::Scope::Constant,
+            "parameter" => chart::Scope::Parameter,
+            "temporary" => chart::Scope::Temp,
+            s => return err(format!("Unknown scope '{s}'. Use Input, Output, Local, Constant, Parameter, Temporary, Event, Local event or Call.")),
         };
         edit_chart(it, &a[0].str()?, |c| {
             if c.data.iter().any(|d| d.name == name) {
                 return err(format!("The chart already has '{name}'."));
             }
-            c.data.push(chart::Data { name, scope, init });
+            let init = match scope {
+                chart::Scope::EventLocal => "local",
+                chart::Scope::EventOut if init.is_empty() => "output",
+                _ => &init,
+            };
+            c.data.push(chart::Data::new(&name, scope, init));
+            Ok(())
+        })
+    });
+    // add_chart_function(block, 'y = f(x)', code): MATLAB text, or the lines of a truth table with 'table' behind.
+    def!(t, "add_chart_function", 3, 4, |it, a, n| {
+        let (head, mut code) = (a[1].str()?, a[2].str()?);
+        let Some((name, ..)) = chart::head(&head) else { return err(format!("'{head}' is not the head of a function, such as 'y = f(x)'.")) };
+        let kind = match a.get(3).map_or(Ok("matlab".into()), |v| v.str())?.as_str() {
+            "matlab" => chart::Kind::Matlab,
+            "table" => chart::Kind::Table,
+            k => return err(format!("Unknown type '{k}'. Use matlab or table.")),
+        };
+        if !code.ends_with('\n') {
+            code.push('\n');
+        }
+        edit_chart(it, &a[0].str()?, |c| {
+            if c.states.iter().any(|x| x.parent.is_none() && x.name == name) {
+                return err(format!("The chart already has '{name}'."));
+            }
+            c.states.push(chart::State { name, kind, head, code, ..Default::default() });
+            c.complete(c.states.len() - 1);
             Ok(())
         })
     });

@@ -380,8 +380,11 @@ impl Builder<'_> {
         Ok(())
     }
     fn block(&mut self, id: u32, b: &Block, path: &str, sys: &System, place: &Place, e: &mut Ends) -> R<()> {
-        let (ni, no) = b.ports();
+        let (mut ni, no) = b.ports();
         let k = b.kind.as_str();
+        if k == "Chart" {
+            ni = b.inputs();
+        }
         let (top, parent) = (place.top, &place.path);
         if let (Some(l), None) = (&b.link, &b.sub) {
             if spec(k).is_none() {
