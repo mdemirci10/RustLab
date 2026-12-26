@@ -84,8 +84,8 @@ c = sprintf('option C\ninput u\noutput y (2) = 0\nevent up rising\nevent go outp
 mk('m', {s1; s2; {'c', 'User-Defined Functions/Chart', 'Chart', c}; {'t', 'Ports & Subsystems/Function-Call Subsystem'}}, {'s/1', 'c/1'; 'v/1', 'c/Trigger'; 'c/2', 't/Trigger'; 'c/1', 't/1'}, {'c/1', 't/1'}); set_param('m', 'StopTime', '20'); cg('m');
 
 % --- the examples ---
-for x = {'bouncing_ball.mdl', 'pid_control.mdl', 'heating.slx'; {'Height/1', 'Velocity/1'}, {'Plant/1', 'Actuator/1'}, {'Room/1', 'Controller/1'}}
-  load_system(fullfile(ex, x{1})); [~, m] = fileparts(x{1}); set_param(m, 'Solver', 'ode4', 'FixedStep', '0.01', 'StopTime', '3', 'SaveFormat', 'Array');
+for x = {'bouncing_ball.mdl', 'pid_control.mdl', 'heating.slx', 'crossing.mdl'; {'Height/1', 'Velocity/1'}, {'Plant/1', 'Actuator/1'}, {'Room/1', 'Controller/1'}, {'Crossing/1', 'Crossing/2'}}
+  load_system(fullfile(ex, x{1})); [~, m] = fileparts(x{1}); set_param(m, 'Solver', 'ode4', 'FixedStep', '0.01', 'StopTime', '30', 'SaveFormat', 'Array');
   for k = 1:2, n = sprintf('o_%d', k); add_block('built-in/Outport', [m '/' n]); add_line(m, x{2}{k}, [n '/1']); end
   y = cg(m); assert(size(y, 2) > 2 && any(diff(y(:, 2)))); close_system(m, 0);
 end
@@ -95,6 +95,10 @@ mk('m', {s1; {'x', [C 'Integrator']}}, {'s/1', 'x/1'}, {'x/1'}); t = evalc('r = 
 for f = {'m.h', 'm.c', 'm_data.c', 'Makefile', 'CMakeLists.txt'}, assert(exist(fullfile(r.Folder, f{1}), 'file') == 2, '%s', f{1}); end
 if system('make --version > /dev/null 2>&1') == 0, [q, t] = system(['cd "' r.Folder '" && make 2>&1']); assert(q == 0, '%s', t); end
 set_param('m', 'SystemTargetFile', 'ert.tlc', 'GenCodeOnly', 'on'); r = make('m'); assert(isempty(r.Program) && any(endsWith(r.Files, 'ert_main.c')) && contains(r.Folder, 'ert'))
+
+% Any name of a block does.
+mk('m', {s1; {['*// "x"' newline '%d\'], [M 'Gain'], 'Gain', '2'}; {'int', [M 'Bias'], 'Bias', '1'}; {'main', [M 'Abs']}; {'1 a', [C 'Integrator']}; {'m_step', [Z 'Memory']}; {char([287 252 351]), 'User-Defined Functions/MATLAB Function', 'Script', sprintf('function double = f(int)\ndouble = int + 1;\nend')}}, ...
+  {'s/1', ['*// "x"' newline '%d\/1']; ['*// "x"' newline '%d\/1'], 'int/1'; 'int/1', 'main/1'; 'main/1', '1 a/1'; '1 a/1', 'm_step/1'; 'm_step/1', [char([287 252 351]) '/1']}, {'1 a/1', 'm_step/1', [char([287 252 351]) '/1']}); cg('m');
 
 % --- what is refused names the block ---
 set_param('m', 'Solver', 'ode45'); bad(@() rtwbuild('m'), 'fixed-step'); bad(@() rtwbuild('nobody'), 'nobody');
