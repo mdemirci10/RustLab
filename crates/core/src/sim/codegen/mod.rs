@@ -161,6 +161,9 @@ impl Built {
 /// C source of a plain function for arguments of given types.
 fn function(it: &mut Interp, name: &str, args: &[Value]) -> R<Vec<(String, String)>> {
     let Some(u) = it.declared(name)? else { return err_id("Coder:builtins:Explicit", format!("The function '{name}' was not found.")) };
+    if args.len() != u.def.params.len() {
+        return err_id("Coder:common:InvalidArgs", format!("'{name}' has {} inputs, but -args gives {}. Give one example for each input: codegen {name} -args {{...}}", u.def.params.len(), args.len()));
+    }
     let mut s = Sim::default();
     s.nodes.push(Node::new(Op::Sink, name, 0));
     s.ty.push(Ty::one());
@@ -226,6 +229,7 @@ pub(super) fn register(t: &mut Table) {
             k += 1;
         }
         let Some(name) = name else { return err_id("Coder:common:MissingArgument", "Specify a function: codegen fun -args {0}") };
+        it.rescan();
         let files = function(it, &name, &args)?;
         let folder = std::env::current_dir().unwrap_or_default().join(dir.unwrap_or(format!("codegen/lib/{name}")));
         write(&folder, &files)?;

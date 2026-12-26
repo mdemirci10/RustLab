@@ -345,6 +345,17 @@ fn command_args(word: &str, rest: &[char]) -> Option<(Vec<String>, usize)> {
             match ch {
                 // `syms f(x,y)`
                 ',' if word == "syms" && cur.contains('(') && !cur.contains(')') => cur.push(ch),
+                // `codegen f -args {0, zeros(3, 1)}`
+                '{' if word == "codegen" => {
+                    let mut d = 0;
+                    let n = rest[i..].iter().take_while(|x| **x != '\n').position(|x| {
+                        d += (*x == '{') as i32 - (*x == '}') as i32;
+                        d == 0
+                    });
+                    let n = n.unwrap_or(0);
+                    cur.extend(&rest[i..=i + n]);
+                    (i, has) = (i + n, true);
+                }
                 '\n' | '\r' | ';' | ',' | '%' => break,
                 '\'' => {
                     quote = true;
