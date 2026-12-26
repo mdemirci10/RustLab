@@ -138,7 +138,13 @@ impl Parser {
             name = self.ident()?;
             if self.eat("=") {
                 outs.push(name);
-                name = self.ident()?;
+                // A class may say what `end` means in its indices.
+                name = if matches!(self.peek(), Tok::Kw("end")) {
+                    self.p += 1;
+                    "end".into()
+                } else {
+                    self.ident()?
+                };
             }
         }
         while self.eat(".") {
