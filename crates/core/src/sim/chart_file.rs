@@ -77,8 +77,8 @@ impl<'a> Reader<'a> {
                         s.kind = if table.is_some() { Kind::Table } else if eml.is_some() { Kind::Matlab } else { Kind::Flow };
                         let mut code = table.map(rules).or(eml.map(|e| e.get("script").unwrap_or("").to_string())).unwrap_or_default();
                         if k.first("simulink").is_some_and(|e| yes(e, "isSimulinkFcn")) {
-                            s.kind = Kind::Matlab;
-                            code = format!("function {}\nerror('Stateflow:simulinkFunction', 'Simulink functions inside charts are not supported.');\nend\n", s.head);
+                            s.kind = Kind::Diagram;
+                            code.clear();
                         }
                         if !code.is_empty() && !code.ends_with('\n') {
                             code.push('\n');
@@ -95,6 +95,10 @@ impl<'a> Reader<'a> {
                             s.read_actions(body);
                         }
                     }
+                    s.atom = !s.kind.func() && k.first("simulink").is_some_and(|e| yes(e, "isComponent"));
+                    if s.atom {
+                        s.map = k.first("simulink").and_then(|e| e.get("mappingInfo")).map(maps).unwrap_or_default();
+                    }
                     s.name = self.free(up, s.name);
                     if let [x, y, w, h] = numbers(k.get("position").unwrap_or(""))[..] {
                         s.pos = Some([x, y, w.max(10.0), h.max(10.0)]);
@@ -102,7 +106,9 @@ impl<'a> Reader<'a> {
                     let i = self.o.states.len();
                     self.o.states.push(s);
                     self.ids.push((num, i));
-                    self.below(k, Some(i), depth + 1);
+                    if !self.o.states[i].atom {
+                        self.below(k, Some(i), depth + 1);
+                    }
                     self.o.complete(i);
                 }
                 "junction" => {
@@ -176,6 +182,10 @@ impl<'a> Reader<'a> {
     fn find(&self, n: &str) -> Option<usize> {
         self.ids.iter().find(|x| x.0 == n).map(|x| x.1)
     }
+}
+/// `a = x; b = y(2)`: what names inside an atomic subchart stand for.
+fn maps(s: &str) -> Vec<(String, String)> {
+    s.split(';').filter_map(|p| p.split_once('=')).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).filter(|(a, b)| word(a) && !b.is_empty()).collect()
 }
 /// What an output for the active state tells.
 fn tells(e: &Elem) -> Tells {
@@ -516,6 +526,14 @@ impl Writer<'_> {
                     put(x, "actionArray", &a);
                 }
                 _ => {}
+            }
+        }
+        if s.atom || s.kind == Kind::Diagram {
+            let x = part(&mut e, "simulink");
+            put(x, if s.atom { "isComponent" } else { "isSimulinkFcn" }, "1");
+            put(x, "blockName", &self.c.path(i));
+            if before.map_or(!s.map.is_empty(), |b| b.map != s.map) {
+                put(x, "mappingInfo", &s.map.iter().map(|(a, b)| format!("{a} = {b}")).collect::<Vec<_>>().join("; "));
             }
         }
         self.children(&mut e, Some(i));

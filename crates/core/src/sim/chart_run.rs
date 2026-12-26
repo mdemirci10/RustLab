@@ -2,6 +2,7 @@
 //! tried, and events passed on follows the semantics Stateflow documents.
 use super::chart::{head, label, Chart, Data, Kind, Scope, Tells};
 use super::chart_code::{margins, Code, Compiler, Raise, Watch};
+use super::chart_atom::{whole, Around, Server, Shared};
 use super::chart_type::{declared, define_enum, flat, Shape};
 use super::kernel::{eval_in, Ctx, Edge, Held, In, Kernel, Ty};
 use super::mask::Vars;
@@ -66,6 +67,10 @@ struct Core {
     /// Implicit events in use. Their numbers follow those of the data.
     raises: Vec<(Raise, usize)>,
     watches: Vec<Watched>,
+    /// Subsystems that functions call, by the number of the function, and those of Simulink Function blocks.
+    calls: Vec<(usize, Shared)>,
+    served: Vec<Shared>,
+    serves: bool,
 }
 /// An expression that is looked at whenever the chart wakes up: for `count`, `duration` and edges.
 struct Watched {
@@ -225,6 +230,7 @@ impl Core {
             (self.raises.iter().any(|r| r.0 == Raise::Change), "the implicit event 'change'"),
             (!self.raises.is_empty(), "the implicit events 'enter' and 'exit'"),
             (w(Watch::Count) || w(Watch::Duration), "the operators 'count' and 'duration'"),
+            (self.serves, "calls of Simulink functions"),
             (!self.watches.is_empty(), "the operators 'rising', 'falling' and 'crossing'"),
             (d.iter().any(|d| d.scope == Scope::Store), "data store memory"),
             (d.iter().any(|d| d.tells != Tells::Own), "the active state as an enumeration"),
@@ -590,7 +596,7 @@ impl Run {
         let c = self.core.clone();
         let begun = {
             let mut s = self.s.borrow_mut();
-            for d in (0..c.first.len()).filter(|d| c.c.data[*d].scope == Scope::Temp && c.c.data[*d].owner.is_none()) {
+            for d in (0..c.first.len()).filter(|d| c.c.data[*d].scope == Scope::Temp && c.c.data[*d].owner.is_none_or(|o| !c.c.states[o].kind.func())) {
                 s.data[d] = c.first[d].clone();
             }
             for i in 0..=c.n {
@@ -694,8 +700,14 @@ impl Run {
                         _ => {}
                     }
                 }
-                (Kind::Matlab, Some(k)) => {
-                    let r = self.call(it, k, given, Guard::None)?.unwrap_or_default();
+                (Kind::Matlab | Kind::Diagram, k) => {
+                    let r = match k {
+                        Some(k) => self.call(it, k, given, Guard::None)?.unwrap_or_default(),
+                        None => {
+                            let Some((_, s)) = c.calls.iter().find(|x| x.0 == f) else { return err(format!("The function '{}' has no code.", st.name)) };
+                            Server::call(s, it, self.t, &given)?
+                        }
+                    };
                     for (n, v) in outs.iter().zip(r) {
                         res.push(match place(n, Scope::Output) {
                             Some(d) => c.shaped(d, &v)?,
@@ -709,7 +721,7 @@ impl Run {
                 _ => {}
             }
             self.at.set(at);
-            if st.kind != Kind::Matlab {
+            if !matches!(st.kind, Kind::Matlab | Kind::Diagram) {
                 res = outs.iter().filter_map(|n| place(n, Scope::Output)).map(|d| self.s.borrow().data[d].clone()).collect();
             }
             res.truncate(nout.max(1));
@@ -786,6 +798,16 @@ pub fn builtin(it: &mut Interp, mut a: Vec<Value>, nout: usize) -> R<Vec<Value>>
             let f = index(1, c.n)?;
             let args = a.split_off(2);
             run.between(it, |r, it| r.function(it, f, args, nout))
+        }
+        "serve" => {
+            let f = index(1, c.served.len())?;
+            let args = a.split_off(2);
+            let mut r = Server::call(&c.served[f], it, run.t, &args)?;
+            if nout > r.len() {
+                return err_id("MATLAB:TooManyOutputs", "Too many output arguments.");
+            }
+            r.truncate(nout.max(1));
+            Ok(r)
         }
         "hasChanged" | "hasChangedFrom" | "hasChangedTo" => {
             let d = index(1, c.c.data.len())?;
@@ -909,8 +931,13 @@ pub struct Machine {
     stored: (Vec<Vec<f64>>, Vec<(usize, Vec<f64>)>),
 }
 impl Machine {
-    pub fn new(it: &mut Interp, vars: &Vars, src: &str, path: &str) -> R<Machine> {
-        let mut c = Chart::parse(src)?;
+    pub fn new(it: &mut Interp, vars: &Vars, src: &str, path: &str, around: &Around) -> R<Machine> {
+        let all = whole(&Chart::parse(src)?, around.sub, 0)?;
+        let mut c = all.c;
+        let mut calls = vec![];
+        for (i, b) in &all.calls {
+            calls.push((*i, Server::new(b, &c.states[*i].name, &format!("{path}/{}", c.path(*i)), vars, around.like)?));
+        }
         let mut states = vec![];
         for d in (0..c.data.len()).filter(|d| c.data[*d].continuous).collect::<Vec<_>>() {
             let x = c.data[d].clone();
@@ -949,7 +976,7 @@ impl Machine {
         for d in c.data.iter_mut().filter(|d| d.tells != Tells::Own && d.ty.is_empty()) {
             d.ty = format!("Enum: {}ModeType", d.name);
         }
-        let mut core = Core { n, up, kids, outer, inner, default, history, ways: vec![], acts: vec![], funcs: vec![], shapes: vec![], first: vec![], changes: false, raises: vec![], watches: vec![], c };
+        let mut core = Core { n, up, kids, outer, inner, default, history, ways: vec![], acts: vec![], funcs: vec![], shapes: vec![], first: vec![], changes: false, raises: vec![], watches: vec![], calls, served: around.servers.to_vec(), serves: false, c };
         for d in (0..core.c.data.len()).filter(|d| core.c.data[*d].tells != Tells::Own) {
             core.modes(it, d)?;
         }
@@ -979,7 +1006,7 @@ impl Machine {
             }
             let text = match d.scope {
                 // A parameter has the value of the variable with its name.
-                Scope::Parameter => &d.name,
+                Scope::Parameter if d.owner.is_none() || d.init.trim().is_empty() => &d.name,
                 _ => d.init.trim(),
             };
             let mut v: Value = base.unwrap_or(0.0.into());
@@ -1028,13 +1055,14 @@ impl Machine {
         let mut whose = vec![];
         let mut k = Compiler::new(it, &c, vars);
         k.changing = c.states.iter().flat_map(|s| s.on.iter().flat_map(|(a, b)| [a, b]).chain([&s.entry, &s.during, &s.exit, &s.code])).chain(c.trans.iter().map(|t| &t.label)).any(|s| s.contains("chg") || s.contains("change"));
+        k.served = around.servers.iter().map(|s| s.borrow().name.clone()).collect();
         for m in core.shapes.iter().filter_map(|s| s.members.as_ref()) {
             k.members.extend(m.all.iter().map(|(n, _, _)| (n.clone(), format!("{}.{n}", m.class))));
         }
         for (i, t) in c.trans.iter().enumerate() {
             let (ev, cond, ca, ta) = label(&t.label)?;
             // Names are looked up from the state that holds the transition.
-            let st = t.parent.or(t.from);
+            let st = t.parent.or(t.from.filter(|f| !c.states[*f].atom));
             let ev = words(&ev);
             let test = match (ev.is_empty(), cond.is_empty()) {
                 (true, _) => cond.clone(),
@@ -1062,7 +1090,8 @@ impl Machine {
             whose.resize(k.watch.len(), from);
         }
         for (i, s) in c.states.iter().enumerate() {
-            let at = Some(i);
+            // An atomic subchart itself belongs to the chart around it.
+            let at = if s.atom { s.parent } else { Some(i) };
             let mut on = vec![];
             for (e, a) in &s.on {
                 let e = words(e);
@@ -1091,6 +1120,11 @@ impl Machine {
             whose.resize(k.watch.len(), from.clone());
             core.watches.push(Watched { kind, code, from });
             j += 1;
+        }
+        let asks = |k: &Option<Rc<Code>>| k.iter().any(|k| k.asks.iter().any(|a| a.0 == "serve" || a.0 == "call" && c.states[a.1].kind == Kind::Diagram));
+        core.serves = ways.iter().any(|w: &Way| asks(&w.test) || asks(&w.act) || asks(&w.then)) || funcs.iter().any(asks) || acts.iter().any(|a: &Acts| asks(&a.entry) || asks(&a.during) || asks(&a.exit) || a.on.iter().any(|(a, b)| asks(&Some(a.clone())) || asks(&Some(b.clone()))));
+        if core.serves && c.continuous {
+            return err("A chart that runs together with the solver cannot call Simulink functions.");
         }
         core.raises = std::mem::take(&mut k.raises);
         core.changes = k.changes;
@@ -1231,6 +1265,7 @@ impl Kernel for Machine {
         let c = &self.core;
         let (n, m) = (c.n + 1, c.c.data.len());
         self.s = Now { data: c.first.clone(), on: vec![false; c.n], child: vec![None; n], since: vec![f64::NAN; n], ticks: vec![0.0; n], counts: vec![vec![0.0; m + c.raises.len()]; n], watch: c.watches.iter().map(|w| if w.kind.edge() { (f64::NAN, f64::NAN) } else { (0.0, 0.0) }).collect(), woke: f64::NEG_INFINITY, ..Default::default() };
+        self.core.calls.iter().for_each(|s| s.1.borrow_mut().reset());
         self.new = None;
         self.wake.clear();
         self.marks.clear();
@@ -1258,6 +1293,9 @@ impl Kernel for Machine {
             x.copy_from_slice(&self.x.0);
         }
         self.x.0 = x.to_vec();
+        if self.core.serves && self.new.is_some() {
+            return err("a chart that calls Simulink functions cannot be part of an algebraic loop.");
+        }
         if self.new.is_none() {
             self.stored.0 = self.stores.iter().map(|(_, k)| u.u(*k).to_vec()).collect();
         }

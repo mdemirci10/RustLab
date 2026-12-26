@@ -1,4 +1,5 @@
 //! Turns the blocks of a model into nodes the engine can run.
+use super::chart_atom::{Around, Server, Shared};
 use super::engine::*;
 use super::kernel::*;
 use super::mask::Vars;
@@ -157,6 +158,9 @@ struct Builder<'a> {
     /// Readers and writers of data stores: name, place, node, input, and whether it writes only.
     users: Vec<(String, String, usize, usize, bool)>,
     phys: phys::build::Collect,
+    /// Settings of the model, and its Simulink Function blocks.
+    like: Model,
+    servers: Vec<Shared>,
     /// Models being built, to notice one that contains itself.
     models: Vec<String>,
 }
@@ -172,6 +176,25 @@ impl Sim {
     }
     /// With `keep`, nodes remember the blocks they come from.
     pub(super) fn build(it: &mut Interp, m: &Model, keep: bool) -> R<Sim> {
+        Sim::assemble(it, m, keep, None)
+    }
+    /// A subsystem that runs when it is called with arguments of the types `u`. Also returns the types of its outputs.
+    pub(super) fn callable(it: &mut Interp, m: &Model, path: &str, vars: &Vars, u: &[Ty]) -> R<(Sim, Vec<Ty>)> {
+        let s = Sim::assemble(it, m, false, Some((path, vars, u)))?;
+        let bad = |t: &str| err_id("Simulink:Functions:Server", format!("Error in '{path}': {t}"));
+        if s.nx > 0 {
+            return bad("a function that is called cannot have continuous states.");
+        }
+        if !s.rates.is_empty() {
+            return bad("blocks in a function that is called must inherit their sample time (-1).");
+        }
+        if s.outs.len() != m.root.count("Outport") {
+            return bad("an output is not connected.");
+        }
+        let o = s.outs.iter().map(|n| s.ty[*n].clone()).collect();
+        Ok((s, o))
+    }
+    fn assemble(it: &mut Interp, m: &Model, keep: bool, call: Option<(&str, &Vars, &[Ty])>) -> R<Sim> {
         let config: HashMap<String, String> = CONFIG.iter().map(|p| (p.name.to_string(), m.get(p.name).unwrap().to_string())).collect();
         let mut s = Sim::default();
         (s.config, s.model, s.keep) = (config, m.name.clone(), keep);
@@ -182,8 +205,17 @@ impl Sim {
         if m.root.blocks.is_empty() {
             return err_id("Simulink:Engine:EmptyModel", format!("Model '{}' has no blocks.", m.name));
         }
-        let mut b = Builder { it, s, gotos: vec![], froms: vec![], scopes: vec![], stores: vec![], users: vec![], phys: Default::default(), models: vec![m.name.clone()] };
-        let e = b.system(&m.root, &Place { path: m.name.clone(), gate: None, unit: None, top: true, vars: Rc::new(vec![]) })?;
+        let like = Model { config: m.config.clone(), ..Model::new(&m.name) };
+        let mut servers = vec![];
+        if call.is_none() {
+            serving(&m.root, &m.name, &like, &mut servers)?;
+            it.sim.servers = servers.clone();
+        } else {
+            servers = it.sim.servers.clone();
+        }
+        let mut b = Builder { it, s, gotos: vec![], froms: vec![], scopes: vec![], stores: vec![], users: vec![], phys: Default::default(), like, servers, models: vec![m.name.clone()] };
+        let (path, vars) = call.map_or((m.name.as_str(), vec![]), |c| (c.0, c.1.clone()));
+        let e = b.system(&m.root, &Place { path: path.into(), gate: None, unit: None, top: true, vars: Rc::new(vars) })?;
         // External inputs are numbered by port, not by the order they were added.
         let ids: Vec<u32> = m.root.numbered("Inport");
         let (old, ty) = (b.s.external.clone(), b.s.external_ty.clone());
@@ -192,6 +224,10 @@ impl Sim {
                 (b.s.external[k], b.s.external_ty[k]) = (old[*port].clone(), ty[*port].clone());
                 *port = k;
             }
+        }
+        if let Some((_, _, u)) = call {
+            b.s.external_ty = u.to_vec();
+            b.s.external = u.iter().map(|t| vec![0.0; t.len()]).collect();
         }
         for id in m.root.numbered("Outport") {
             let Some(n) = e.ins.get(&(id, 0)) else { continue };
@@ -217,7 +253,10 @@ impl Sim {
             };
             if *write { b.s.nodes[*n].op = Op::Write(s.2) } else { b.s.nodes[*n].ins[*k] = s.2 }
         }
-        let Builder { mut s, it, phys, .. } = b;
+        let Builder { mut s, it, phys, servers, .. } = b;
+        if call.is_none() {
+            s.servers = servers;
+        }
         phys.finish(&mut s)?;
         s.finish(it)?;
         if it.sim.control.live.load(std::sync::atomic::Ordering::Relaxed) {
@@ -320,6 +359,13 @@ impl Builder<'_> {
         }
         if b.on("Variant") {
             return self.variant(id, b, sub, e, &inner);
+        }
+        if b.served().is_some() {
+            // It runs when it is called; its variables are known only now.
+            if let Some(s) = self.servers.iter().find(|s| s.borrow().path == path) {
+                s.borrow_mut().vars = (*inner.vars).clone();
+            }
+            return Ok(());
         }
         let controls = b.controls();
         let (en, tr, re) = (first("EnablePort"), first("TriggerPort"), first("ResetPort"));
@@ -946,7 +992,7 @@ impl Builder<'_> {
                 rate = r;
                 Op::Kernel(f)
             }
-            "Chart" => Op::Kernel(Box::new(chart::Machine::new(a.it, a.vars, b.get("Chart"), path).map_err(|e| from(path, e))?)),
+            "Chart" => Op::Kernel(Box::new(chart::Machine::new(a.it, a.vars, b.get("Chart"), path, &Around { sub: b.sub.as_ref(), like: &self.like, servers: &self.servers }).map_err(|e| from(path, e))?)),
             "BusCreator" => {
                 // Elements are named after the lines that lead here.
                 let mut names: Vec<String> = vec![];
@@ -1035,6 +1081,12 @@ impl Builder<'_> {
                     Loop::While { count, max, before: a.is("WhileBlockType", "while") }
                 };
                 Op::Count
+            }
+            "ArgIn" | "ArgOut" => return a.fail("an argument belongs into a Simulink Function block."),
+            "FunctionCaller" => {
+                let Some((name, ..)) = chart::head(b.get("FunctionPrototype")) else { return a.fail("the prototype must look like y = f(u).") };
+                let Some(s) = self.servers.iter().find(|s| s.borrow().name == name) else { return err_id("Simulink:Functions:Missing", format!("Error in '{path}': there is no Simulink Function block with the function '{name}'.")) };
+                Op::Kernel(Box::new(Client { s: s.clone(), n: no, done: false, tys: vec![] }))
             }
             "FunctionCallGenerator" => Op::Kernel(Box::new(Caller(a.num("numberOfIterations")?))),
             "AlgebraicConstraint" => Op::Constraint(a.vec("InitialGuess")?),
@@ -1384,6 +1436,72 @@ impl Kernel for Line1 {
             (self.t, self.begun) = (c.t, true);
         }
         Ok(())
+    }
+}
+/// Collect the Simulink Function blocks below `s`.
+fn serving(s: &System, path: &str, like: &Model, o: &mut Vec<Shared>) -> R<()> {
+    for b in s.blocks.values().filter(|b| b.get("Commented") == "off" || b.get("Commented").is_empty()) {
+        let Some(x) = &b.sub else { continue };
+        let p = format!("{path}/{}", plain_name(&b.name).replace('/', "//"));
+        let Some(n) = b.served() else {
+            serving(x, &p, like, o)?;
+            continue;
+        };
+        if o.iter().any(|s| s.borrow().name == n) {
+            return err_id("Simulink:Functions:Twice", format!("Error in '{p}': there is another Simulink Function block with the function '{n}'."));
+        }
+        o.push(Server::new(b, n, &p, &vec![], like)?);
+    }
+    Ok(())
+}
+/// Calls a Simulink Function block.
+struct Client {
+    s: Shared,
+    n: usize,
+    /// It was called at this step.
+    done: bool,
+    tys: Vec<Ty>,
+}
+impl Kernel for Client {
+    fn ty(&mut self, it: &mut Interp, u: &[Option<&Ty>]) -> R<Option<Ty>> {
+        let Some(u) = u.iter().copied().collect::<Option<Vec<&Ty>>>() else { return Ok(None) };
+        let u = u.iter().map(|t| Ty::of(&t.value(&vec![0.0; t.len()]))).collect::<R<Vec<_>>>()?;
+        self.tys = Server::types(&self.s, it, &u)?;
+        if self.tys.len() != self.n {
+            return err(format!("the function '{}' has {} outputs, but the prototype {}.", self.s.borrow().name, self.tys.len(), self.n));
+        }
+        Ok(Some(match &self.tys[..] {
+            [t] => t.clone(),
+            v => Ty::parts(v.to_vec()),
+        }))
+    }
+    fn sampled(&self) -> bool {
+        true
+    }
+    fn held(&self) -> Held {
+        Held::Jumps
+    }
+    fn output(&mut self, c: &mut Ctx, u: &In, _: &mut [f64], o: &mut [f64]) -> R<()> {
+        if !c.major {
+            return Ok(());
+        }
+        if std::mem::replace(&mut self.done, true) {
+            return err("a call of a Simulink function cannot be part of an algebraic loop.");
+        }
+        let args: Vec<Value> = (0..u.len()).map(|k| u.value(k)).collect();
+        let mut k = 0;
+        for (v, t) in Server::call(&self.s, c.it, c.t, &args)?.iter().zip(&self.tys) {
+            t.store(v, &mut o[k..k + t.len()]);
+            k += t.len();
+        }
+        Ok(())
+    }
+    fn commit(&mut self, _: &mut Ctx, _: &In, _: &[f64], _: &[f64]) -> R<()> {
+        self.done = false;
+        Ok(())
+    }
+    fn init(&mut self, _: &mut [f64]) {
+        self.done = false;
     }
 }
 /// Calls function-call subsystems at its sample times.

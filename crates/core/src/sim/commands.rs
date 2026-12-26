@@ -1284,6 +1284,17 @@ pub fn register(t: &mut Table) {
                     "box" => chart::Kind::Box,
                     t => return err(format!("Unknown type '{t}'. Use state, junction, history or box.")),
                 },
+                "atomic" => st.atom = v.is_true().unwrap_or(false) || v.str().is_ok_and(|s| s == "on"),
+                // Name inside and what it is outside, one pair in each row.
+                "map" => {
+                    let Value::Cell(c) = v else { return err("The map of an atomic subchart is a cell array with two columns.") };
+                    let w = v.str_list()?;
+                    if c.dims.get(1) != Some(&2) {
+                        return err("The map of an atomic subchart is a cell array with two columns.");
+                    }
+                    let n = w.len() / 2;
+                    st.map = (0..n).map(|k| (w[k].clone(), w[n + k].clone())).collect();
+                }
                 k => return err(format!("A state does not have a setting named '{k}'.")),
             }
             Ok(())
@@ -1357,9 +1368,13 @@ pub fn register(t: &mut Table) {
         let kind = match a.get(3).map_or(Ok("matlab".into()), |v| v.str())?.as_str() {
             "matlab" => chart::Kind::Matlab,
             "table" => chart::Kind::Table,
-            k => return err(format!("Unknown type '{k}'. Use matlab or table.")),
+            "simulink" => {
+                code.clear();
+                chart::Kind::Diagram
+            }
+            k => return err(format!("Unknown type '{k}'. Use matlab, table or simulink.")),
         };
-        if !code.ends_with('\n') {
+        if kind != chart::Kind::Diagram && !code.ends_with('\n') {
             code.push('\n');
         }
         edit_chart(it, &a[0].str()?, |c| {

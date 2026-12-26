@@ -286,6 +286,8 @@ pub struct Sim {
     pub(super) past: super::solver::Past,
     /// Block, output and node of every signal, to tell what flows in the lines.
     pub(super) ports: Vec<(String, usize, usize)>,
+    /// Subsystems that run when they are called.
+    pub(super) servers: Vec<super::chart_atom::Shared>,
 }
 impl Node {
     pub fn new(op: Op, path: &str, ins: usize) -> Node {
@@ -908,7 +910,17 @@ impl Sim {
 
     // ---- evaluation ----
 
+    /// The first states.
+    pub(super) fn begin(&mut self) -> Vec<f64> {
+        self.start()
+    }
+    /// One step of a subsystem that was called.
+    pub(super) fn once(&mut self, it: &mut Interp, t: f64, x: &mut Vec<f64>) -> R<()> {
+        self.major(it, t, x, &[])?;
+        self.commit(it, t, &[], x)
+    }
     fn major(&mut self, it: &mut Interp, t: f64, x: &mut Vec<f64>, hit: &[bool]) -> R<()> {
+        it.sim.now = t;
         let order = std::mem::take(&mut self.order);
         let r = self.evaluate(it, &order, t, x, Some(hit));
         self.order = order;
@@ -1702,6 +1714,7 @@ impl Sim {
 
     fn start(&mut self) -> Vec<f64> {
         let mut x = vec![0.0; self.nx];
+        self.servers.iter().for_each(|s| s.borrow_mut().reset());
         for i in 0..self.nodes.len() {
             self.reset(i, &mut x);
             self.nodes[i].last = f64::NEG_INFINITY;

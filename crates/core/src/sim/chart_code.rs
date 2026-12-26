@@ -216,6 +216,8 @@ pub struct Compiler<'a> {
     pub watch: Vec<(Watch, String, Option<usize>)>,
     /// Members of enumerations with their full names; in C they may stand alone.
     pub members: Vec<(String, String)>,
+    /// Functions that blocks of the model offer.
+    pub served: Vec<String>,
     st: Option<usize>,
     used: Vec<usize>,
     set: Vec<usize>,
@@ -229,17 +231,40 @@ const TIME: &str = "rl_t";
 type Path<'b> = Vec<&'b str>;
 impl<'a> Compiler<'a> {
     pub fn new(it: &'a mut Interp, c: &'a Chart, vars: &'a Vars) -> Compiler<'a> {
-        Compiler { it, c, vars, changes: false, changing: false, raises: vec![], watch: vec![], members: vec![], st: None, used: vec![], set: vec![], made: vec![], fixed: vec![], time: false, own: None }
+        Compiler { it, c, vars, changes: false, changing: false, raises: vec![], watch: vec![], members: vec![], served: vec![], st: None, used: vec![], set: vec![], made: vec![], fixed: vec![], time: false, own: None }
     }
     /// The data item called `n` that is seen from `at`.
     pub fn data(&self, n: &str, at: Option<usize>) -> Option<usize> {
-        let mut up = at;
+        let (mut up, mut n) = (at, n);
         loop {
             if let Some(i) = self.c.data.iter().position(|d| d.name == n && d.owner == up) {
                 return Some(i);
             }
-            up = self.c.states[up?].parent;
+            let s = &self.c.states[up?];
+            if s.atom {
+                // Names go on only as what they were mapped to.
+                n = &s.map.iter().find(|m| m.0 == n)?.1;
+            }
+            up = s.parent;
         }
+    }
+    /// The expression that an input of an atomic subchart stands for, and where it is seen from.
+    fn mapped(&self, n: &str) -> Option<(String, Option<usize>)> {
+        let (mut up, mut n) = (self.st, n);
+        while let Some(i) = up {
+            let s = &self.c.states[i];
+            if self.c.data.iter().any(|d| d.name == n && d.owner == up) {
+                return None;
+            }
+            up = s.parent;
+            if s.atom {
+                n = &s.map.iter().find(|m| m.0 == n)?.1;
+                if !super::chart::word(n) {
+                    return Some((n.to_string(), up));
+                }
+            }
+        }
+        None
     }
     /// The variable that stands for a data item.
     fn var(&self, d: usize) -> String {
@@ -266,7 +291,7 @@ impl<'a> Compiler<'a> {
         o
     }
     /// What a dotted name means: a data item or event, the state in front of it, and the tokens it takes.
-    fn known(&self, p: &Path) -> Option<(usize, Option<usize>, usize)> {
+    fn known(&self, p: &[&str]) -> Option<(usize, Option<usize>, usize)> {
         if let Some(d) = self.data(p[0], self.st) {
             return (self.own.is_none() || self.c.data[d].owner != self.own).then_some((d, None, 1));
         }
@@ -372,12 +397,23 @@ impl<'a> Compiler<'a> {
             }
             return Ok((self.uses(d), n, self.c.data[d].first));
         }
+        if let Some((e, up)) = self.mapped(w) {
+            let v = tokens(&e, self.c.c)?;
+            let st = std::mem::replace(&mut self.st, up);
+            let x = self.expr(&v);
+            self.st = st;
+            return Ok((format!("({})", x?), 1, 0));
+        }
         // Functions of the chart, perhaps with the box or state they are in.
         let after = i + 2 * p.len() - 1;
         if call(after) {
             if let Some(f) = self.c.find(&p.join("."), self.st).filter(|f| self.c.states[*f].kind.func()) {
                 let none = v.get(after + 1).is_some_and(|t| t.is(")"));
                 return Ok((format!("chart_('call',{f}{}", if none { "" } else { "," }), 2 * p.len(), 0));
+            }
+            if let Some(f) = self.served.iter().position(|f| p == [f]).filter(|_| self.c.find(w, None).is_none()) {
+                let none = v.get(after + 1).is_some_and(|t| t.is(")"));
+                return Ok((format!("chart_('serve',{f}{}", if none { "" } else { "," }), 2, 0));
             }
         }
         let plain = |s: &str| Ok((s.to_string(), 1, 0));
@@ -532,6 +568,9 @@ impl<'a> Compiler<'a> {
                 Ok(format!("{n} = chart_('set',{d},{n});\n{}", if self.changing { format!("chart_('wrote',{d});\n") } else { String::new() }))
             }
             None => {
+                if self.mapped(p[0]).is_some() {
+                    return err(format!("the input '{}' cannot be changed.", p[0]));
+                }
                 self.made.push(p[0].into());
                 Ok(String::new())
             }

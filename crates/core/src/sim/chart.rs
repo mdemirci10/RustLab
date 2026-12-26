@@ -16,6 +16,11 @@
 //!   -> Slow                    default transition
 //!   On -> Slow [u > 1]         inside its own source: an inner transition
 //! end
+//! state S                      also box: with the line `atomic` its inside is a chart of its own,
+//!   atomic                     found as the block S inside the chart's block; `map` tells what the
+//!   map a = x                  inputs, outputs and parameters of that chart are here
+//! end
+//! simulink y = f(x) ... end    a function that is the subsystem f inside the chart's block
 //! junction J
 //! On.Slow -> J  E[n > 2]{condition action}/transition action
 //! function y = f(x) ... end    a flow chart as a function
@@ -24,6 +29,7 @@
 //! ```
 //! Transitions of one source are tried in the order they are written, or in that of numbers: `A -> B *2 [u > 1]`.
 use super::store::numbers;
+use super::{Block, System};
 use crate::value::*;
 
 pub use super::chart_file::{export, import};
@@ -116,6 +122,8 @@ pub enum Kind {
     Flow,
     Matlab,
     Table,
+    /// A subsystem that the chart calls. It lies inside the chart's block, under the path of the function.
+    Diagram,
 }
 impl Kind {
     pub fn word(self) -> &'static str {
@@ -127,16 +135,17 @@ impl Kind {
             Kind::Flow => "function",
             Kind::Matlab => "matlab",
             Kind::Table => "table",
+            Kind::Diagram => "simulink",
         }
     }
     fn new(s: &str) -> Option<Kind> {
-        [Kind::State, Kind::Junction, Kind::History, Kind::Box, Kind::Flow, Kind::Matlab, Kind::Table].into_iter().find(|k| k.word() == s)
+        [Kind::State, Kind::Junction, Kind::History, Kind::Box, Kind::Flow, Kind::Matlab, Kind::Table, Kind::Diagram].into_iter().find(|k| k.word() == s)
     }
     pub fn round(self) -> bool {
         matches!(self, Kind::Junction | Kind::History)
     }
     pub fn func(self) -> bool {
-        matches!(self, Kind::Flow | Kind::Matlab | Kind::Table)
+        matches!(self, Kind::Flow | Kind::Matlab | Kind::Table | Kind::Diagram)
     }
 }
 /// A state, or another thing with a place of its own.
@@ -159,6 +168,10 @@ pub struct State {
     pub head: String,
     /// Text of a MATLAB function or truth table.
     pub code: String,
+    /// Atomic: its inside is a chart of its own, a block inside the chart's block under the path of the state.
+    pub atom: bool,
+    /// What the names of its inputs, outputs and parameters stand for here; the same name if not told.
+    pub map: Vec<(String, String)>,
     pub pos: Option<[f64; 4]>,
     pub id: u32,
 }
@@ -189,6 +202,48 @@ pub struct Chart {
     pub ports: bool,
 }
 
+/// Subsystems and charts inside the block of a chart follow its functions and atomic subcharts.
+pub fn sync(b: &mut Block) {
+    let text = b.get("Chart");
+    if b.sub.is_none() && !text.lines().any(|l| l.trim() == "atomic" || l.trim_start().starts_with("simulink ")) {
+        return;
+    }
+    let Ok(c) = Chart::parse(text) else { return };
+    let mut s = b.sub.take().unwrap_or_default();
+    let kinds = |b: &Block, k: &str| b.link.is_some() || b.kind == k;
+    let want: Vec<(String, &str, &State)> = c.states.iter().enumerate().filter(|x| x.1.atom || x.1.kind == Kind::Diagram).map(|(i, x)| (c.path(i), if x.atom { "Chart" } else { "SubSystem" }, x)).collect();
+    let fits = |b: &Block, w: &(String, &str, &State)| b.name == w.0 && kinds(b, w.1);
+    let lost: Vec<_> = want.iter().filter(|w| !s.blocks.values().any(|b| fits(b, w))).collect();
+    let spare: Vec<u32> = s.blocks.iter().filter(|(_, b)| !want.iter().any(|w| fits(b, w))).map(|x| *x.0).collect();
+    match (&lost[..], &spare[..]) {
+        // One that has gone and one that came is a new name.
+        ([w], [k]) if kinds(&s.blocks[k], w.1) => s.blocks.get_mut(k).unwrap().name = w.0.clone(),
+        _ => {
+            spare.iter().for_each(|k| s.remove(*k));
+            for (name, kind, _) in lost {
+                let mut b = Block::new(super::spec(kind).unwrap());
+                b.name = name.clone();
+                if let Some(s) = &mut b.sub { *s = System::default() } else { b.set("Chart", "state A\nend\n") }
+                s.add(b);
+            }
+        }
+    }
+    // Functions get the ports that their heads name.
+    for (name, _, x) in want.iter().filter(|w| w.2.kind == Kind::Diagram) {
+        let (_, ins, outs) = head(&x.head).unwrap_or_default();
+        let Some(s) = s.blocks.values_mut().find(|b| b.name == *name && b.link.is_none()).and_then(|b| b.sub.as_mut()) else { continue };
+        for (names, kind, x) in [(&ins, "Inport", 60.0), (&outs, "Outport", 360.0)] {
+            for (i, n) in names.iter().enumerate().filter(|n| n.0 >= s.count(kind)).collect::<Vec<_>>() {
+                let mut p = Block::new(super::spec(kind).unwrap());
+                p.name = n.clone();
+                p.move_to(x, 60.0 + 60.0 * i as f64);
+                p.set("Port", &(i + 1).to_string());
+                s.add(p);
+            }
+        }
+    }
+    b.sub = (!s.blocks.is_empty()).then_some(s);
+}
 pub fn word(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
@@ -392,6 +447,8 @@ impl Chart {
                 return here;
             }
             match up {
+                // The inside of an atomic subchart does not see what is around it.
+                Some(i) if self.states[i].atom => return None,
                 Some(i) => up = self.states[i].parent,
                 None => break,
             }
@@ -554,8 +611,17 @@ impl Chart {
                     Some(i) => o.states[i].parallel = true,
                     None => o.parallel = true,
                 },
+                "atomic" if rest.is_empty() && plain && inside.is_some_and(|k| matches!(k, Kind::State | Kind::Box)) => o.states[up.unwrap()].atom = true,
+                "map" if plain && up.is_some_and(|i| o.states[i].atom) => {
+                    let (a, b) = rest.split_once('=').map_or((rest, ""), |(a, b)| (a.trim(), b.trim()));
+                    let m = &mut o.states[up.unwrap()].map;
+                    if !word(a) || b.is_empty() || m.iter().any(|m| m.0 == a) {
+                        return Err(fail("a line such as 'map a = x' gives each name of the atomic subchart one meaning."));
+                    }
+                    m.push((a.into(), b.into()));
+                }
                 "subchart" if rest.is_empty() && plain && up.is_some() => o.states[up.unwrap()].sub = true,
-                "state" | "junction" | "history" | "box" | "function" | "matlab" | "table" if !rest.is_empty() && (plain || word(placed(rest).0)) => {
+                "state" | "junction" | "history" | "box" | "function" | "matlab" | "table" | "simulink" if !rest.is_empty() && (plain || word(placed(rest).0)) => {
                     let kind = Kind::new(first).unwrap();
                     let (name, p, id) = placed(rest);
                     let h = if kind.func() { name.to_string() } else { String::new() };
@@ -581,6 +647,10 @@ impl Chart {
                     }
                 }
                 "end" if rest.is_empty() && !open.is_empty() => {
+                    let i = up.unwrap();
+                    if o.states[i].atom && (o.kids(up).next().is_some() || later.iter().any(|t| t.3 == up) || o.data.iter().any(|d| d.owner == up)) {
+                        return Err(fail(&format!("the atomic '{}' holds nothing here; its inside is a chart of its own.", o.states[i].name)));
+                    }
                     o.complete(open.pop().unwrap());
                     last = Last::None;
                 }
@@ -741,10 +811,13 @@ impl Chart {
             if s.kind.round() {
                 continue;
             }
-            for (on, w) in [(s.parallel, "parallel"), (s.sub, "subchart")] {
+            for (on, w) in [(s.parallel, "parallel"), (s.sub, "subchart"), (s.atom, "atomic")] {
                 if on {
                     *o += &format!("{pad}  {w}\n");
                 }
+            }
+            for (a, b) in &s.map {
+                *o += &format!("{pad}  map {a} = {b}\n");
             }
             for l in s.code.lines() {
                 *o += format!("{pad}  | {l}").trim_end();
