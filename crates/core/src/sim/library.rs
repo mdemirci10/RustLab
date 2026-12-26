@@ -31,6 +31,7 @@ impl Param {
     }
 }
 /// A kind of block in the library.
+#[derive(Clone, Copy)]
 pub struct Spec {
     pub kind: &'static str,
     /// Name shown in the library, and given to new blocks.
@@ -63,7 +64,8 @@ const EXPORT: Param = c("export", "off", "Output the result of the check", ONOFF
 const TS0: Param = p("SampleTime", "0", "Sample time (0 for continuous)");
 const TS: Param = p("SampleTime", "-1", "Sample time (-1 to inherit)");
 
-pub const GROUPS: [&str; 18] = ["Commonly Used", "Continuous", "Discontinuities", "Discrete", "Logic and Bit Operations", "Lookup Tables", "Math Operations", "Model Verification", "Ports & Subsystems", "Signal Attributes", "Signal Routing", "Sinks", "Sources", "User-Defined Functions", CTL, DSP, COM, FLP];
+const OWN_GROUPS: &[&str] = &["Commonly Used", "Continuous", "Discontinuities", "Discrete", "Logic and Bit Operations", "Lookup Tables", "Math Operations", "Model Verification", "Ports & Subsystems", "Signal Attributes", "Signal Routing", "Sinks", "Sources", "User-Defined Functions", CTL, DSP, COM, FLP];
+pub const GROUPS: &[&str] = &both::<&str, { OWN_GROUPS.len() + super::phys::list::GROUPS.len() }>(OWN_GROUPS, &super::phys::list::GROUPS);
 const CTL: &str = "Control System";
 const DSP: &str = "Signal Processing";
 const COM: &str = "Communications";
@@ -93,7 +95,19 @@ const SQ: (f64, f64) = (30.0, 30.0);
 const BOX: (f64, f64) = (60.0, 36.0);
 const BAR: (f64, f64) = (5.0, 40.0);
 
-pub static LIBRARY: &[Spec] = &[
+/// Two lists as one.
+const fn both<T: Copy, const N: usize>(a: &[T], b: &[T]) -> [T; N] {
+    let mut o = [a[0]; N];
+    let mut i = 0;
+    while i < N {
+        o[i] = if i < a.len() { a[i] } else { b[i - a.len()] };
+        i += 1;
+    }
+    o
+}
+/// All blocks, those of physical networks last.
+pub const LIBRARY: &[Spec] = &both::<Spec, { SIGNAL_BLOCKS.len() + super::phys::list::SPECS.len() }>(SIGNAL_BLOCKS, super::phys::list::SPECS);
+const SIGNAL_BLOCKS: &[Spec] = &[
     // Sources
     s(SRC, "Constant", "Constant", SQ, "Output a constant value.", &[p("Value", "1", "Constant value"), c("VectorParams1D", "on", "Interpret vector parameters as 1-D", ONOFF), p("SampleTime", "inf", "Sample time")]),
     s(SRC, "Step", "Step", SQ, "Output a step.", &[p("Time", "1", "Step time"), p("Before", "0", "Initial value"), p("After", "1", "Final value"), TS0]),
@@ -363,6 +377,8 @@ const fn q(group: &'static str, name: &'static str, kind: &'static str, params: 
     Preset { name, group, kind, params }
 }
 pub static PRESETS: &[Preset] = &[
+    q("Electrical", "Battery", "SubSystem", &[("#", "battery")]),
+    q("Electrical", "DC Motor", "SubSystem", &[("#", "dc motor")]),
     q(MAT, "Add", "Sum", &[("Inputs", "++"), ("IconShape", "rectangular")]),
     q(MAT, "Subtract", "Sum", &[("Inputs", "+-"), ("IconShape", "rectangular")]),
     q(MAT, "Divide", "Product", &[("Inputs", "*/")]),

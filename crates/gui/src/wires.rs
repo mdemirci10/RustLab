@@ -1,6 +1,6 @@
 //! Signal lines: where they run and how they are pulled.
 use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
-use rustlab_core::sim::{Block, Line, System};
+use rustlab_core::sim::{Block, Line, System, Wire};
 
 fn p2(p: (f64, f64)) -> Pos2 {
     pos2(p.0 as f32, p.1 as f32)
@@ -93,23 +93,33 @@ pub fn path_of(s: &System, l: &Line) -> Option<Vec<Pos2>> {
     let (rf, rt) = (rect(f.pos), rect(t.pos));
     // Return lines pass under both blocks, each input a little lower.
     let lane = 7.0 * l.to.1 as f32;
-    let mut below = rf.max.y.max(rt.max.y) + 32.0 + lane;
     let n = t.ports().0 as f32;
     let shift = (l.to.1 as f32 - (n - 1.0) / 2.0) * if a.y > b.y { 7.0 } else { -7.0 };
     let (da, db) = (facing(f, a), facing(t, b));
     if let Some(r) = s.routes.get(&l.to).filter(|r| !r.is_empty()) {
         return Some(laid(a, da, b, db, r));
     }
+    Some(around(s, [l.from.0, l.to.0], (a, da), (b, db), rf.max.y.max(rt.max.y) + 32.0 + lane, lane, shift))
+}
+/// Where a physical line runs.
+pub fn path_of_wire(s: &System, w: &Wire) -> Option<Vec<Pos2>> {
+    let (f, t) = (s.blocks.get(&w.a.0)?, s.blocks.get(&w.b.0)?);
+    let (a, b) = (p2(f.conn_at(w.a.1, w.a.2)), p2(t.conn_at(w.b.1, w.b.2)));
+    let below = (f.pos[3].max(t.pos[3])) as f32 + 32.0;
+    Some(around(s, [w.a.0, w.b.0], (a, facing(f, a)), (b, facing(t, b)), below, 0.0, 0.0))
+}
+/// A path between two ports that keeps clear of the other blocks if it can.
+fn around(s: &System, own: [u32; 2], (a, da): (Pos2, Vec2), (b, db): (Pos2, Vec2), mut below: f32, lane: f32, shift: f32) -> Vec<Pos2> {
     let first = route(a, da, b, db, below, shift);
     // Blocks in the way, other than the two being connected.
     let hits = |v: &[Pos2]| -> Option<Rect> {
-        let others = s.blocks.iter().filter(|b| *b.0 != l.from.0 && *b.0 != l.to.0).map(|b| rect(b.1.pos));
+        let others = s.blocks.iter().filter(|b| !own.contains(b.0)).map(|b| rect(b.1.pos));
         others.filter(|r| v.windows(2).any(|w| Rect::from_two_pos(w[0], w[1]).intersects(r.expand(4.0)))).reduce(|a, b| a.union(b))
     };
     let mut v = first.clone();
     let mut above = a.y.min(b.y);
     for i in 0..10 {
-        let Some(r) = hits(&v) else { return Some(v) };
+        let Some(r) = hits(&v) else { return v };
         // Go under what is in the way, or over it when that fails.
         let y = if i < 5 {
             below = below.max(r.max.y + 24.0 + lane);
@@ -126,7 +136,7 @@ pub fn path_of(s: &System, l: &Line) -> Option<Vec<Pos2>> {
             route(a, da, b, db, below, shift)
         };
     }
-    Some(first)
+    first
 }
 
 /// A line through corners placed by hand. When a block has moved, the first and last corner follow it.

@@ -2,10 +2,10 @@
 use crate::blocks;
 use crate::icons::Icon;
 use crate::panels::{self, skin};
-use crate::wires::{corners_of, distance, facing, fork, path_of, piece, pull, route};
+use crate::wires::{corners_of, distance, facing, fork, path_of, path_of_wire, piece, pull, route};
 use crate::ribbon::{big, big_menu, group, look, small, stack};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Modifiers, Painter, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
-use rustlab_core::sim::{self, mdl, store::extent, Block, Control, Line, Model, Note, PortInfo, System, COMMON, CONFIG, GROUPS, LIBRARY, PRESETS};
+use rustlab_core::sim::{self, mdl, store::extent, Block, Control, Dom, Line, Model, Note, Pin, PortInfo, System, Wire, COMMON, CONFIG, GROUPS, LIBRARY, PRESETS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
@@ -67,6 +67,7 @@ struct Show {
 enum End {
     Out(u32, usize),
     In(u32, usize),
+    Phys(Pin),
 }
 enum Drag {
     None,
@@ -86,6 +87,7 @@ enum Hit {
     Block(u32),
     Name(u32),
     Line(Line),
+    Joint(Wire),
     Note(usize),
     NoteCorner(usize, usize),
     Nothing,
@@ -104,6 +106,8 @@ pub struct Diagram {
     pub at: Vec<u32>,
     pub picked: BTreeSet<u32>,
     pub wire: Option<Line>,
+    /// The chosen physical line.
+    pub joint: Option<Wire>,
     pub displays: BTreeMap<String, Vec<f64>>,
     pub error: String,
     pub running: bool,
@@ -165,6 +169,7 @@ impl Diagram {
             at: vec![],
             picked: BTreeSet::new(),
             wire: None,
+            joint: None,
             displays: BTreeMap::new(),
             error: String::new(),
             running: false,
@@ -251,7 +256,7 @@ impl Diagram {
         self.noted.clear();
         (self.write, self.label) = (None, None);
         self.picked.clear();
-        self.wire = None;
+        (self.wire, self.joint) = (None, None);
         self.drag = Drag::None;
         self.fit = true;
     }
@@ -264,6 +269,7 @@ impl Diagram {
         let (keep, w): (BTreeSet<u32>, _) = (self.sys().blocks.keys().copied().collect(), self.wire.filter(|w| self.sys().lines.contains(w)));
         self.picked.retain(|i| keep.contains(i));
         self.wire = w;
+        self.joint = self.joint.filter(|w| self.sys().wires.contains(w));
         self.drag = Drag::None;
         self.noted.clear();
         (self.write, self.label) = (None, None);
@@ -338,10 +344,11 @@ impl Diagram {
         }
     }
     fn delete(&mut self) {
-        let (ids, w, notes) = (std::mem::take(&mut self.picked), self.wire.take(), std::mem::take(&mut self.noted));
+        let (ids, w, j, notes) = (std::mem::take(&mut self.picked), self.wire.take(), self.joint.take(), std::mem::take(&mut self.noted));
         self.change(|s| {
             ids.iter().for_each(|i| s.remove(*i));
             s.lines.retain(|l| Some(*l) != w);
+            s.wires.retain(|l| Some(*l) != j);
             let mut i = 0;
             s.notes.retain(|_| {
                 i += 1;
@@ -356,17 +363,42 @@ impl Diagram {
         let (w, h) = (b.pos[2] - b.pos[0], b.pos[3] - b.pos[1]);
         b.move_to(snap(at.x as f64 - w / 2.0), snap(at.y as f64 - h / 2.0));
         let (i, o) = b.ports();
-        let into = if let (Hit::Line(l), true) = (self.hit(at), i > 0 && o > 0) { Some(l) } else { None };
+        let hit = self.hit(at);
+        let into = if let (Hit::Line(l), true) = (hit, i > 0 && o > 0) { Some(l) } else { None };
+        // A physical line is cut in two by a block with a fitting port on each side.
+        let between = if let Hit::Joint(w) = hit {
+            let dom = self.model.domain(&self.at, w.a);
+            let (l, r) = b.conns();
+            let find = |right: bool, n: usize| (0..n).rev().find(|n| b.conn(right, *n).is_some_and(|c| c.1 == dom));
+            find(false, l).zip(find(true, r)).filter(|_| dom != Dom::Signal).map(|p| (w, p))
+        } else {
+            None
+        };
+        // It sits level with the line.
+        if let Some((w, (l, _))) = between {
+            let s = self.sys();
+            if let Some(v) = path_of_wire(s, &w) {
+                let i = piece(&v, at);
+                if (v[i].y - v[i + 1].y).abs() < 0.5 && b.rot % 2 == 0 {
+                    b.move_to(b.pos[0], b.pos[1] + v[i].y as f64 - b.conn_at(false, l).1);
+                }
+            }
+        }
         let id = self.change(|s| {
             let id = s.add(b);
             if let Some(l) = into {
                 let _ = s.connect(Line { from: l.from, to: (id, 0) });
                 let _ = s.connect(Line { from: (id, 0), to: l.to });
             }
+            if let Some((w, (l, r))) = between {
+                s.wires.retain(|x| *x != w);
+                let _ = s.join(Wire { a: w.a, b: (id, false, l) });
+                let _ = s.join(Wire { a: (id, true, r), b: w.b });
+            }
             id
         });
         self.picked = [id].into();
-        self.wire = None;
+        (self.wire, self.joint) = (None, None);
         id
     }
     fn free_spot(&self) -> Pos2 {
@@ -386,6 +418,7 @@ impl Diagram {
         m.root.blocks = s.blocks.iter().filter(|b| self.picked.contains(b.0)).map(|(i, b)| (*i, b.clone())).collect();
         m.root.lines = s.lines.iter().filter(|l| self.picked.contains(&l.from.0) && self.picked.contains(&l.to.0)).copied().collect();
         (m.root.signals, m.root.routes) = (s.signals.clone(), s.routes.clone());
+        m.root.wires = s.wires.iter().filter(|w| self.picked.contains(&w.a.0) && self.picked.contains(&w.b.0)).copied().collect();
         m.root.notes = self.noted.iter().filter_map(|i| s.notes.get(*i)).cloned().collect();
         m.root.clean();
         Some(mdl::write(&m))
@@ -414,6 +447,10 @@ impl Diagram {
                     s.routes.insert(to, r.iter().map(|q| [q[0] + d, q[1] + d]).collect());
                 }
             }
+            for w in &m.root.wires {
+                let pin = |p: Pin| (ids[&p.0], p.1, p.2);
+                let _ = s.join(Wire { a: pin(w.a), b: pin(w.b) });
+            }
             for ((b, i), g) in &m.root.signals {
                 if let Some(b) = ids.get(b) {
                     s.signals.insert((*b, *i), g.clone());
@@ -426,7 +463,7 @@ impl Diagram {
             ids
         });
         self.picked = ids.into_values().collect();
-        self.wire = None;
+        (self.wire, self.joint) = (None, None);
     }
     fn flip(&mut self) {
         let ids = self.picked.clone();
@@ -477,7 +514,7 @@ impl Diagram {
         let ids: Vec<u32> = self.picked.iter().copied().collect();
         if let Some(i) = self.change(|s| s.group(&ids)) {
             self.picked = [i].into();
-            self.wire = None;
+            (self.wire, self.joint) = (None, None);
         }
     }
     fn nudge(&mut self, d: Vec2) {
@@ -933,6 +970,11 @@ impl Diagram {
         })
     }
     #[cfg(test)]
+    pub fn pin_spot(&self, name: &str, right: bool, n: usize) -> Pos2 {
+        let b = &self.sys().blocks[&self.sys().find(name).unwrap_or_else(|| panic!("no block {name}"))];
+        self.to_screen(p2(b.conn_at(right, n)))
+    }
+    #[cfg(test)]
     pub fn look_at(&mut self, c: Pos2, zoom: f32) {
         self.zoom = zoom;
         self.origin = c.to_vec2() - self.canvas.size() / 2.0 / zoom;
@@ -962,6 +1004,11 @@ impl Diagram {
             }
         }
         for (id, b) in s.blocks.iter().rev() {
+            if let Some(p) = pins(*id, b).find(|p| near(b, p2(b.conn_at(p.1, p.2)))) {
+                return Hit::Port(End::Phys(p));
+            }
+        }
+        for (id, b) in s.blocks.iter().rev() {
             let r = rect(b.pos);
             // Thin bars need a wider target.
             if r.expand(if r.width() < 12.0 { 4.0 } else { 1.0 }).contains(p) {
@@ -988,6 +1035,10 @@ impl Diagram {
         let l = s.lines.iter().filter_map(|l| Some((distance(p, &path_of(s, l)?), l))).filter(|x| x.0 < tol).min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some(l) = l {
             return Hit::Line(*l.1);
+        }
+        let l = s.wires.iter().filter_map(|w| Some((distance(p, &path_of_wire(s, w)?), w))).filter(|x| x.0 < tol).min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(l) = l {
+            return Hit::Joint(*l.1);
         }
         // An area is taken by its border or its title; inside it other things can be chosen.
         let on = |n: &Note| {
@@ -1048,6 +1099,7 @@ impl Diagram {
             // The right button pulls a branch out of a line.
             self.drag = match press.map(|p| self.hit(p)) {
                 Some(Hit::Line(l)) if resp.drag_started_by(PointerButton::Secondary) => Drag::Wire(End::Out(l.from.0, l.from.1)),
+                Some(Hit::Joint(w)) if resp.drag_started_by(PointerButton::Secondary) => Drag::Wire(End::Phys(w.a)),
                 _ => Drag::Pan,
             };
         } else if let (true, Some(p)) = (resp.drag_started_by(PointerButton::Primary), press) {
@@ -1129,12 +1181,13 @@ impl Diagram {
         if resp.double_clicked() {
             match self.hit(p) {
                 Hit::Name(i) => self.start_rename(i),
-                Hit::Block(i) | Hit::Corner(i, _) | Hit::Port(End::Out(i, _) | End::In(i, _)) => self.open(i, busy),
+                Hit::Block(i) | Hit::Corner(i, _) | Hit::Port(End::Out(i, _) | End::In(i, _) | End::Phys((i, ..))) => self.open(i, busy),
                 Hit::Line(l) => {
                     let t = self.sys().signals.get(&l.from).map_or(String::new(), |g| g.name.clone());
                     self.label = Some((l.from, t, true));
                 }
                 Hit::Note(i) | Hit::NoteCorner(i, _) => self.write = self.sys().notes.get(i).map(|n| (i, n.text.clone(), true)),
+                Hit::Joint(_) => {}
                 Hit::Nothing => self.quick = Some((p, String::new(), true)),
             }
         } else if resp.clicked() || resp.secondary_clicked() {
@@ -1144,7 +1197,7 @@ impl Diagram {
                 self.menu = Some(p);
             }
             match h {
-                Hit::Block(i) | Hit::Name(i) | Hit::Corner(i, _) | Hit::Port(End::Out(i, _) | End::In(i, _)) => {
+                Hit::Block(i) | Hit::Name(i) | Hit::Corner(i, _) | Hit::Port(End::Out(i, _) | End::In(i, _) | End::Phys((i, ..))) => {
                     if add && !secondary {
                         if !self.picked.remove(&i) {
                             self.picked.insert(i);
@@ -1153,7 +1206,7 @@ impl Diagram {
                         self.picked = [i].into();
                         self.noted.clear();
                     }
-                    self.wire = None;
+                    (self.wire, self.joint) = (None, None);
                 }
                 Hit::Note(i) | Hit::NoteCorner(i, _) => {
                     if add && !secondary {
@@ -1164,17 +1217,22 @@ impl Diagram {
                         self.noted = [i].into();
                         self.picked.clear();
                     }
-                    self.wire = None;
+                    (self.wire, self.joint) = (None, None);
                 }
                 Hit::Line(l) => {
                     self.noted.clear();
                     self.picked.clear();
-                    self.wire = Some(l);
+                    (self.wire, self.joint) = (Some(l), None);
+                }
+                Hit::Joint(w) => {
+                    self.noted.clear();
+                    self.picked.clear();
+                    (self.wire, self.joint) = (None, Some(w));
                 }
                 Hit::Nothing => {
                     self.noted.clear();
                     self.picked.clear();
-                    self.wire = None;
+                    (self.wire, self.joint) = (None, None);
                 }
             }
         }
@@ -1201,7 +1259,7 @@ impl Diagram {
             Hit::Line(l) => {
                 self.picked.clear();
                 self.noted.clear();
-                self.wire = Some(l);
+                (self.wire, self.joint) = (Some(l), None);
                 let s = self.sys();
                 let v = path_of(s, &l).unwrap_or_default();
                 let i = piece(&v, p);
@@ -1214,6 +1272,13 @@ impl Diagram {
                 }).collect();
                 Drag::Piece { lines, before: self.snapshot() }
             }
+            // A branch of a physical line starts at one of its ends.
+            Hit::Joint(w) => {
+                self.picked.clear();
+                self.noted.clear();
+                (self.wire, self.joint) = (None, Some(w));
+                if add { Drag::Wire(End::Phys(w.a)) } else { Drag::None }
+            }
             Hit::NoteCorner(note, corner) => Drag::Stretch { note, corner, before: self.snapshot() },
             Hit::Note(i) => {
                 if !self.noted.contains(&i) {
@@ -1222,7 +1287,7 @@ impl Diagram {
                         self.picked.clear();
                     }
                     self.noted.insert(i);
-                    self.wire = None;
+                    (self.wire, self.joint) = (None, None);
                 }
                 self.lift(p, None)
             }
@@ -1234,7 +1299,7 @@ impl Diagram {
                         self.picked.clear();
                     }
                     self.picked.insert(i);
-                    self.wire = None;
+                    (self.wire, self.joint) = (None, None);
                 }
                 self.lift(p, Some(i))
             }
@@ -1242,7 +1307,7 @@ impl Diagram {
                 if !add {
                     self.noted.clear();
                     self.picked.clear();
-                    self.wire = None;
+                    (self.wire, self.joint) = (None, None);
                 }
                 Drag::Band(p)
             }
@@ -1262,7 +1327,49 @@ impl Diagram {
             _ => None,
         }
     }
+    /// The physical line made by letting go of one at `p`, or why there is none.
+    fn joint_to(&self, a: Pin, p: Pos2) -> Result<Option<Wire>, String> {
+        let s = self.sys();
+        let fits = |b: Pin| {
+            let (x, y) = (self.model.domain(&self.at, a), self.model.domain(&self.at, b));
+            let w = Wire { a, b };
+            s.may_join(w).map_err(|e| e.msg).and_then(|_| if x == y || x == Dom::Any || y == Dom::Any { Ok(w) } else { Err(format!("Ports of different kinds cannot be connected: {} and {}.", x.name(), y.name())) })
+        };
+        match self.hit(p) {
+            Hit::Port(End::Phys(b)) if b == a => Ok(None),
+            Hit::Port(End::Phys(b)) => fits(b).map(Some),
+            Hit::Joint(w) => fits(if w.a == a { w.b } else { w.a }).map(Some),
+            // Anywhere on a block means its first open port of the same kind.
+            Hit::Block(c) | Hit::Corner(c, _) if c != a.0 && s.blocks[&c].conns() != (0, 0) => {
+                let mut e = None;
+                for b in pins(c, &s.blocks[&c]).filter(|b| !s.wires.iter().any(|w| w.has(*b))) {
+                    match fits(b) {
+                        Ok(w) => return Ok(Some(w)),
+                        Err(t) => e = e.or(Some(t)),
+                    }
+                }
+                Err(e.unwrap_or_else(|| "All physical ports of the block are in use.".into()))
+            }
+            Hit::Port(End::In(..) | End::Out(..)) | Hit::Line(_) => Err(MIXED.into()),
+            Hit::Block(c) if c != a.0 => Err(MIXED.into()),
+            _ => Ok(None),
+        }
+    }
     fn finish_wire(&mut self, e: End, p: Pos2) {
+        if let End::Phys(a) = e {
+            match self.joint_to(a, p) {
+                Ok(Some(w)) => {
+                    self.error.clear();
+                    let _ = self.change(|s| s.join(w));
+                }
+                Ok(None) => {}
+                Err(t) => self.error = t,
+            }
+            return;
+        }
+        if matches!(self.hit(p), Hit::Port(End::Phys(_)) | Hit::Joint(_)) {
+            self.error = MIXED.into();
+        }
         if let Some(l) = self.wire_to(e, p) {
             self.change(|s| {
                 let _ = s.connect(l);
@@ -1343,14 +1450,14 @@ impl Diagram {
             self.fit = true;
         }
         if hit(n, Key::Escape) {
-            if self.picked.is_empty() && self.wire.is_none() && self.noted.is_empty() && !self.at.is_empty() {
+            if self.picked.is_empty() && self.wire.is_none() && self.joint.is_none() && self.noted.is_empty() && !self.at.is_empty() {
                 let from = self.at.pop().unwrap();
                 self.enter();
                 self.picked = [from].into();
             }
             self.picked.clear();
             self.noted.clear();
-            self.wire = None;
+            (self.wire, self.joint) = (None, None);
         }
         if hit(n, Key::Enter) && self.picked.len() == 1 {
             self.open(*self.picked.first().unwrap(), busy);
@@ -1429,6 +1536,31 @@ impl Diagram {
                     *b -= (*b - *a).normalized() * 7.0 * z;
                 }
                 p.add(Shape::line(q, Stroke::new((w - 2.0).max(0.6), k.paper)));
+            }
+        }
+        // Physical lines have the colour of what they carry, and no arrow.
+        let dark = ui.visuals().dark_mode;
+        let mut kinds: BTreeMap<Pin, Dom> = BTreeMap::new();
+        for q in s.wires.iter().map(|w| w.a) {
+            if !kinds.contains_key(&q) {
+                let d = self.model.domain(&self.at, q);
+                kinds.extend(s.joined(q).into_iter().map(|q| (q, d)));
+            }
+        }
+        let joints: Vec<(&Wire, Vec<Pos2>)> = s.wires.iter().filter_map(|w| Some((w, path_of_wire(s, w)?))).collect();
+        for (w, v) in &joints {
+            let on = self.joint == Some(**w) || self.picked.contains(&w.a.0) && self.picked.contains(&w.b.0);
+            let c = if on { k.accent } else { blocks::parts::tint(kinds[&w.a], dark, k.text) };
+            p.add(Shape::line(screen(v), Stroke::new(width + if on { 1.4 } else { 0.4 }, c)));
+        }
+        for (i, (a, v)) in joints.iter().enumerate() {
+            for (b, w) in &joints[i + 1..] {
+                for q in [a.a, a.b].into_iter().filter(|q| b.has(*q)) {
+                    let from = |x: &Wire, v: &[Pos2]| -> Vec<Pos2> { if x.a == q { v.to_vec() } else { v.iter().rev().copied().collect() } };
+                    if let Some(f) = fork(&from(a, v), &from(b, w)) {
+                        p.circle_filled(self.to_screen(f), 2.6 * z.max(0.6), blocks::parts::tint(kinds[&q], dark, k.text));
+                    }
+                }
             }
         }
         // Names of signals, and what they carry, once for each source.
@@ -1513,6 +1645,12 @@ impl Diagram {
                 let d = facing(b, q);
                 mark(q + d * 3.0, d);
             }
+            // Physical ports are small squares, hollow until something is connected.
+            for q in pins(*id, b) {
+                let d = kinds.get(&q).copied().unwrap_or_else(|| self.model.domain(&self.at, q));
+                let c = blocks::parts::tint(d, dark, k.text);
+                p.rect(Rect::from_center_size(self.to_screen(p2(b.conn_at(q.1, q.2))), Vec2::splat(5.0 * z)), 0.0, if kinds.contains_key(&q) { c } else { k.paper }, Stroke::new(width, c), StrokeKind::Middle);
+            }
             if self.picked.contains(id) {
                 p.rect_stroke(r.expand(2.5), 1.0, Stroke::new(1.6, k.accent), StrokeKind::Middle);
                 if self.picked.len() == 1 {
@@ -1536,7 +1674,10 @@ impl Diagram {
             }
             (Drag::Wire(e), Some(q)) => {
                 let m = self.to_model(q);
-                let made = self.wire_to(*e, m).and_then(|l| path_of(s, &l));
+                let made = match *e {
+                    End::Phys(a) => self.joint_to(a, m).ok().flatten().and_then(|w| path_of_wire(s, &w)),
+                    e => self.wire_to(e, m).and_then(|l| path_of(s, &l)),
+                };
                 let c = if made.is_some() { k.accent } else { red };
                 let v = made.or_else(|| {
                     Some(match *e {
@@ -1544,6 +1685,11 @@ impl Diagram {
                             let b = s.blocks.get(&b)?;
                             let a = p2(b.out_at(i));
                             route(a, facing(b, a), m, vec2(-1.0, 0.0), rect(b.pos).max.y.max(m.y) + 30.0, 0.0)
+                        }
+                        End::Phys((b, right, n)) => {
+                            let b = s.blocks.get(&b)?;
+                            let a = p2(b.conn_at(right, n));
+                            route(a, facing(b, a), m, vec2(if m.x < a.x { 1.0 } else { -1.0 }, 0.0), rect(b.pos).max.y.max(m.y) + 30.0, 0.0)
                         }
                         End::In(b, i) => {
                             let b = s.blocks.get(&b)?;
@@ -1553,7 +1699,11 @@ impl Diagram {
                     })
                 });
                 if let Some(v) = v {
-                    line(&p, &screen(&v), width + 0.6, c, z);
+                    if let End::Phys(_) = e {
+                        p.add(Shape::line(screen(&v), Stroke::new(width + 0.6, c)));
+                    } else {
+                        line(&p, &screen(&v), width + 0.6, c, z);
+                    }
                 }
             }
             (Drag::None, Some(q)) if resp.hovered() => {
@@ -1723,7 +1873,7 @@ impl Diagram {
                 self.write = self.sys().notes.get(i).map(|n| (i, n.text.clone(), true));
             }
         }
-        if self.picked.is_empty() && self.wire.is_none() && self.noted.is_empty() {
+        if self.picked.is_empty() && self.wire.is_none() && self.joint.is_none() && self.noted.is_empty() {
             if item(ui, true, "Add area", None) {
                 self.add_area();
             }
@@ -1808,6 +1958,12 @@ impl Diagram {
         }
     }
 
+}
+const MIXED: &str = "A signal and a physical line cannot be joined. Put a Simulink-PS Converter or a PS-Simulink Converter between them.";
+/// The physical ports of a block.
+fn pins(id: u32, b: &Block) -> impl Iterator<Item = Pin> {
+    let (l, r) = b.conns();
+    (0..l).map(move |n| (id, false, n)).chain((0..r).map(move |n| (id, true, n)))
 }
 /// The room a note takes; its stored corner may be too small for the text.
 fn note_rect(n: &Note) -> Rect {

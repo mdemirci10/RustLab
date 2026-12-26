@@ -155,6 +155,7 @@ struct Builder<'a> {
     /// Name, diagram and node of data stores; and blocks that use them.
     stores: Vec<(String, String, usize)>,
     users: Vec<(String, String, usize, bool)>,
+    phys: phys::build::Collect,
     /// Models being built, to notice one that contains itself.
     models: Vec<String>,
 }
@@ -180,7 +181,7 @@ impl Sim {
         if m.root.blocks.is_empty() {
             return err_id("Simulink:Engine:EmptyModel", format!("Model '{}' has no blocks.", m.name));
         }
-        let mut b = Builder { it, s, gotos: vec![], froms: vec![], scopes: vec![], stores: vec![], users: vec![], models: vec![m.name.clone()] };
+        let mut b = Builder { it, s, gotos: vec![], froms: vec![], scopes: vec![], stores: vec![], users: vec![], phys: Default::default(), models: vec![m.name.clone()] };
         let e = b.system(&m.root, &Place { path: m.name.clone(), gate: None, unit: None, top: true, vars: Rc::new(vec![]) })?;
         // External inputs are numbered by port, not by the order they were added.
         let ids: Vec<u32> = m.root.numbered("Inport");
@@ -215,7 +216,8 @@ impl Sim {
             };
             if *write { b.s.nodes[*n].op = Op::Write(s.2) } else { b.s.nodes[*n].ins[0] = s.2 }
         }
-        let Builder { mut s, it, .. } = b;
+        let Builder { mut s, it, phys, .. } = b;
+        phys.finish(&mut s)?;
         s.finish(it)?;
         if it.sim.control.live.load(std::sync::atomic::Ordering::Relaxed) {
             let mut o: std::collections::BTreeMap<String, Vec<PortInfo>> = Default::default();
@@ -271,6 +273,9 @@ impl Builder<'_> {
                 self.s.nodes[*n].ins[*k] = from;
             }
         }
+        for w in &sys.wires {
+            self.phys.join((&at.path, w.a), (&at.path, w.b));
+        }
         for ((id, k), n) in &e.outs {
             if let Some(b) = sys.blocks.get(id) {
                 self.s.ports.push((format!("{}/{}", at.path, plain_name(&b.name).replace('/', "//")), *k, *n));
@@ -287,6 +292,7 @@ impl Builder<'_> {
     /// Build what is inside a subsystem and connect its ports.
     fn inside(&mut self, id: u32, b: &Block, sub: &System, e: &mut Ends, inner: &Place) -> R<()> {
         let x = self.system(sub, inner)?;
+        self.phys.border(id, sub, &inner.path);
         let (i, o) = b.ports();
         for (i, p) in sub.numbered("Inport").into_iter().enumerate() {
             // A port that is commented out leads nowhere.
@@ -365,6 +371,7 @@ impl Builder<'_> {
         let Some((k, c)) = pick else { return err_id("Simulink:Variants:NoActive", format!("Error in '{}': no variant is active. Set LabelModeActiveChoice, or conditions of which one holds.", at.path)) };
         let mut x = Ends::default();
         self.block(*k, c, &format!("{}/{}", at.path, plain_name(&c.name)), sub, at, &mut x)?;
+        self.phys.variant(id, sub, *k, c, &at.path);
         // Ports pair up by name, else by number.
         let pair = |kind: &str, i: usize, p: u32| -> usize {
             let n = plain_name(&sub.blocks[&p].name);
@@ -452,6 +459,23 @@ impl Builder<'_> {
             return Ok(());
         }
         let vars = place.vars.clone();
+        if phys::part(k).is_some() {
+            if k == "PMIOPort" {
+                return Ok(());
+            }
+            if place.gate.is_some() || place.unit.is_some() {
+                return err(format!("Error in '{path}': physical blocks cannot be in a subsystem that runs only at times."));
+            }
+            let n = match k {
+                "SimulinkPSConverter" | "PSSimulinkConverter" => Some(self.node(Op::Wire, path, 1, place)),
+                _ => None,
+            };
+            if let Some(n) = n {
+                if ni > 0 { e.ins.insert((id, 0), vec![(n, 0)]) .map_or((), |_| ()) } else { e.outs.insert((id, 0), n).map_or((), |_| ()) }
+            }
+            let mut a = Args { it: self.it, b, path, vars: &vars };
+            return self.phys.block(&mut a, parent, id, n);
+        }
         let mut a = Args { it: self.it, b, path, vars: &vars };
         // A mask on a single block gives its settings names.
         let own;

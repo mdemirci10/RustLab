@@ -430,7 +430,10 @@ pub fn write(m: &Model) -> Vec<u8> {
     let mut solver = section("Simulink.SolverCC", "", &["StartTime", "StopTime", "AbsTol", "FixedStep", "InitialStep", "MaxStep", "MaxOrder", "ExtrapolationOrder", "RelTol", "Solver"]);
     solver.put("SolverType", if fixed { "Fixed-step" } else { "Variable-step" });
     solver.put("ZeroCrossControl", if value("ZeroCrossControl") == "off" { "DisableAll" } else { "UseLocalSettings" });
-    let sections = vec![solver, section("Simulink.DataIOCC", "", &["LoadExternalInput", "ExternalInput", "LoadInitialState", "InitialState", "SaveFormat", "SaveState", "SignalLogging", "SignalLoggingName"]), section("Simulink.DebuggingCC", "", &["AlgebraicLoopMsg", "UnconnectedInputMsg"])];
+    let mut sections = vec![solver, section("Simulink.DataIOCC", "", &["LoadExternalInput", "ExternalInput", "LoadInitialState", "InitialState", "SaveFormat", "SaveState", "SignalLogging", "SignalLoggingName"]), section("Simulink.DebuggingCC", "", &["AlgebraicLoopMsg", "UnconnectedInputMsg"])];
+    if value("SimscapeLogType") == "all" || !["", "simlog"].contains(&value("SimscapeLogName").as_str()) {
+        sections.push(section("SSC.SimscapeCC", "Simscape", &["SimscapeLogType", "SimscapeLogName"]));
+    }
     let mut list = Elem::new("Array").with("PropName", "Components").with("Type", "Handle").with("Dimension", &format!("1*{}", sections.len()));
     list.kids = sections;
     let mut set = Elem::new("Object").with("Version", "1.13.0").with("ClassName", "Simulink.ConfigSet");

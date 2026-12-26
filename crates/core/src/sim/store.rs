@@ -31,7 +31,7 @@ impl Reading<'_> {
         values.extend(b.attrs.iter().map(|a| (a.0.as_str(), a.1.as_str())));
         let get = |k: &str| values.iter().find(|v| v.0 == k).map(|v| v.1);
         let source = get("SourceBlock");
-        let own = |s: &str| SOURCES.iter().any(|x| plain_name(x.1) == plain_name(s));
+        let own = |s: &str| phys::kind_at(s).is_some() || SOURCES.iter().any(|x| plain_name(x.1) == plain_name(s));
         let builtin = |s: &str| {
             let first = s.split('/').next().unwrap_or("");
             own(s) || ["simulink", "built-in", "slpidlib", "simulink3", "simulink_extras"].contains(&first) || first.starts_with("simulink")
@@ -44,6 +44,7 @@ impl Reading<'_> {
         let found = match (kind, func) {
             (_, Some(k)) => spec(k),
             ("Reference", _) => source.filter(|s| builtin(s)).and_then(find_spec),
+            ("SimscapeBlock", _) => get("SourceFile").or(get("ComponentPath")).and_then(phys::component).and_then(spec),
             (k, _) => spec(k).or_else(|| LIBRARY.iter().find(|s| plain(s.kind) == plain(k) && !k.is_empty())),
         };
         let nested = b.first("System").map(|s| match s.attr("Ref") {
@@ -95,15 +96,18 @@ impl Reading<'_> {
         if let Some(p) = get("Ports") {
             let p = numbers(p);
             n.given = Some((p.first().map_or(0, |x| *x as usize).min(1000), p.get(1).map_or(0, |x| *x as usize).min(1000)));
+            let c = |k: usize| p.get(k).map_or(0, |x| *x as usize).min(1000);
+            n.given_conns = Some((c(5), c(6)));
         }
         // The newest files count ports in an element of their own.
         if let Some(p) = b.first("PortCounts") {
             let c = |k: &str| p.attr(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(1000);
             n.given = Some((c("in"), c("out")));
+            n.given_conns = Some((c("lconn"), c("rconn")));
         }
         // Where the settings tell the ports, a second source would only disagree.
         if spec(&n.kind).is_some() && !["S-Function", "M-S-Function", "ModelReference", "MATLABSystem"].contains(&n.kind.as_str()) {
-            n.given = None;
+            (n.given, n.given_conns) = (None, None);
         }
         n.sid = get("SID").map(String::from);
         if let Some(d) = self.defaults.get(kind) {
@@ -122,6 +126,7 @@ impl Reading<'_> {
                     mask.get_or_insert_with(Mask::new).set(k, &[v.to_string()]);
                 }
             } else {
+                let k = &phys::renamed(&n.kind, k);
                 n.set(k, choice(&n.kind, k, v));
             }
         }
@@ -174,6 +179,20 @@ impl Reading<'_> {
                 }
                 Some((find(e.get(&format!("{k}Block"))?)?, e.get(&format!("{k}Port")).unwrap_or("1").to_string()))
             };
+            // Physical lines join ports named `LConn1`, or `5#lconn:1`.
+            let pin = |e: &Elem, k: &str| -> Option<Pin> {
+                let (id, port) = match e.get(k) {
+                    Some(v) => v.rsplit_once('#').and_then(|(s, p)| Some((*sids.get(s)?, p.replace(':', ""))))?,
+                    None => (find(e.get(&format!("{k}Block"))?)?, e.get(&format!("{k}Port"))?.to_string()),
+                };
+                phys::wire::port_name(&port).map(|(right, n)| (id, right, n))
+            };
+            let mut ends: Vec<Pin> = vec![];
+            l.walk(&mut |x| ends.extend(["Src", "Dst"].iter().filter_map(|k| pin(x, k))));
+            if let Some((a, rest)) = ends.split_first() {
+                o.wires.extend(rest.iter().filter(|b| *b != a).map(|b| Wire { a: *a, b: *b }));
+                continue;
+            }
             let Some((from, port)) = end(l, "Src") else { continue };
             let from = (from, if port.eq_ignore_ascii_case("state") { 1 } else { port.parse::<usize>().unwrap_or(1).max(1) - 1 });
             if let Some(n) = l.get("Name").filter(|n| !n.is_empty()) {
@@ -355,7 +374,8 @@ impl Writing {
     }
     fn block(&mut self, b: &Block, path: &str, signals: &[(usize, &Signal)], sid: &str) -> Elem {
         let source = SOURCES.iter().find(|s| s.0 == b.kind);
-        let reference = b.link.as_deref().or(source.filter(|_| b.link.is_none()).map(|s| s.1));
+        let part = phys::part(&b.kind).filter(|p| p.kind != "PMIOPort");
+        let reference = b.link.as_deref().or(source.filter(|_| b.link.is_none()).map(|s| s.1)).or(part.map(|p| p.lib));
         let func = matches!(b.kind.as_str(), "MATLABFunction" | "Chart");
         let kind = if reference.is_some() { "Reference" } else if func && self.slx { "SubSystem" } else { &b.kind };
         let mut e = Elem::new("Block").with("BlockType", kind).with("Name", &b.name).with("SID", sid);
@@ -363,7 +383,7 @@ impl Writing {
         let c = b.controls();
         // Inputs, outputs, enable, trigger, state, left and right connections, action, reset.
         let has = |k: &str| c.contains(&k) as u8;
-        let ports = [i, o, has("Enable") as usize, has("Trigger") as usize, 0, 0, 0, has("Ifaction") as usize, has("Reset") as usize];
+        let ports = [i, o, has("Enable") as usize, has("Trigger") as usize, 0, b.conns().0, b.conns().1, has("Ifaction") as usize, has("Reset") as usize];
         let last = ports.iter().rposition(|p| *p > 0).map_or(0, |p| p + 1).max(2);
         if !(b.kind == "Integrator" || b.kind == "Inport" || b.kind == "Outport") {
             e.put("Ports", &format!("[{}]", ports[..last].iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")));
@@ -379,7 +399,7 @@ impl Writing {
         }
         if let Some(s) = reference {
             e.put("SourceBlock", s);
-            e.put("SourceType", source.map_or(b.get("SourceType"), |s| s.2));
+            e.put("SourceType", source.map(|s| s.2).or(part.and_then(|p| p.lib.rsplit('/').next())).map_or(b.get("SourceType").to_string(), |s| s.replace("\n", " ")).as_str());
         }
         let own = spec(&b.kind).map_or(&[][..], |s| s.params);
         let mine = |k: &str| own.iter().any(|p| p.name == k);
@@ -397,7 +417,7 @@ impl Writing {
             for q in own {
                 let v = b.get(q.name);
                 let hidden = q.name.starts_with("Breakpoints") && q.name.ends_with(|c: char| c.is_ascii_digit()) && q.name.ends_with(|c: char| c.to_digit(10).unwrap_or(0) as usize > i);
-                if hidden || v == q.default && (!self.slx || v.is_empty()) {
+                if hidden || v == q.default && (!self.slx || v.is_empty()) && phys::part(&b.kind).is_none() {
                     continue;
                 }
                 if reference.is_some() && self.slx { &mut data } else { &mut e }.put(q.name, v);
@@ -508,6 +528,37 @@ impl Writing {
                 l.kids.extend(ends.into_iter().next().unwrap().kids);
             } else {
                 l.kids.extend(ends);
+            }
+            e.kids.push(l);
+        }
+        // Every point where physical lines meet becomes one line with branches.
+        let mut done = std::collections::BTreeSet::new();
+        for w in &s.wires {
+            let all = s.joined(w.a);
+            if all.iter().any(|p| !s.blocks.contains_key(&p.0)) || !done.insert(*all.first().unwrap()) {
+                continue;
+            }
+            let hub = *all.iter().max_by_key(|p| s.wires.iter().filter(|w| w.has(**p)).count()).unwrap();
+            let put = |x: &mut Elem, k: &str, p: Pin| {
+                if self.slx {
+                    x.put(k, &format!("{}#{}conn:{}", sids[&p.0], if p.1 { 'r' } else { 'l' }, p.2 + 1));
+                } else {
+                    x.put(&format!("{k}Block"), &s.blocks[&p.0].name);
+                    x.put(&format!("{k}Port"), &phys::wire::port_text(p.1, p.2));
+                }
+            };
+            let mut l = Elem::new("Line");
+            l.put("LineType", "Connection");
+            put(&mut l, "Src", hub);
+            let rest: Vec<Pin> = all.into_iter().filter(|p| *p != hub).collect();
+            if let [p] = rest[..] {
+                put(&mut l, "Dst", p);
+            } else {
+                for p in rest {
+                    let mut x = Elem::new("Branch");
+                    put(&mut x, "Dst", p);
+                    l.kids.push(x);
+                }
             }
             e.kids.push(l);
         }

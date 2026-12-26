@@ -275,6 +275,8 @@ pub struct Sim {
     /// Keep the blocks behind the nodes.
     pub(super) keep: bool,
     pub warnings: Vec<String>,
+    /// Physical networks and the fastest rate of change in them.
+    pub(super) stiff: Vec<(String, f64)>,
     /// States to start from.
     pub x0: Option<Vec<f64>>,
     t0: f64,
@@ -1748,6 +1750,7 @@ impl Sim {
         if solver.contains("Discrete") && self.nx > 0 {
             return err_id("Simulink:Engine:DiscSolver", "A discrete solver cannot run a model with continuous states. Choose a solver such as ode45.");
         }
+        self.advise(it, &solver, if fixed { hfix } else { span });
         let detect = !fixed && self.config["ZeroCrossControl"] != "off";
         for r in &mut self.rates {
             r.2 = ((t0 - r.1) / r.0 - 1e-9).ceil() as i64;

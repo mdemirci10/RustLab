@@ -19,11 +19,27 @@ pub struct MaskForm {
 /// The pages of the settings dialog, and the settings on each.
 const PAGES: [(&str, &[&str]); 4] = [
     ("Solver", &["StartTime", "StopTime", "Solver", "FixedStep", "MaxStep", "InitialStep", "RelTol", "AbsTol", "MaxOrder", "ExtrapolationOrder", "ZeroCrossControl"]),
-    ("Data Import/Export", &["LoadExternalInput", "ExternalInput", "LoadInitialState", "InitialState", "SaveState", "SaveFormat", "SignalLogging", "SignalLoggingName"]),
+    ("Data Import/Export", &["SimscapeLogType", "SimscapeLogName", "LoadExternalInput", "ExternalInput", "LoadInitialState", "InitialState", "SaveState", "SaveFormat", "SignalLogging", "SignalLoggingName"]),
     ("Diagnostics", &["AlgebraicLoopMsg", "UnconnectedInputMsg"]),
     ("Callbacks", &["PreLoadFcn", "PostLoadFcn", "InitFcn", "StartFcn", "StopFcn", "CloseFcn", "Description"]),
 ];
 
+/// A unit: chosen from the usual ones, or typed when it is another.
+fn unit_field(ui: &mut Ui, id: &str, label: &str, default: &str, v: &mut String) {
+    let known = sim::phys::units::offers(default);
+    if known.is_empty() {
+        if default != "1" || v != "1" {
+            ui.add(egui::TextEdit::singleline(v).desired_width(78.0)).accessible_name(label);
+        }
+        return;
+    }
+    egui::ComboBox::from_id_salt(id).width(78.0).selected_text(v.as_str()).show_ui(ui, |ui| {
+        for c in known {
+            ui.selectable_value(v, c.to_string(), *c);
+        }
+        ui.add(egui::TextEdit::singleline(v).desired_width(90.0)).accessible_name(label);
+    });
+}
 /// A field for one setting: a text, a check box or a list.
 fn field(ui: &mut Ui, id: &str, label: &str, choices: &[&str], v: &mut String) {
     let on = choices.len() == 2 && choices.contains(&"on") && choices.contains(&"off");
@@ -142,9 +158,21 @@ impl Diagram {
                         }
                         return;
                     }
-                    for (p, v) in spec.map_or(&[][..], |s| s.params).iter().zip(&mut f.values).filter(|x| x.0.name != "Script" && x.0.name != "Chart") {
+                    let params = spec.map_or(&[][..], |s| s.params);
+                    let physical = sim::phys::part(&b.kind).is_some();
+                    let mut rows = params.iter().zip(&mut f.values).filter(|x| x.0.name != "Script" && x.0.name != "Chart").peekable();
+                    while let Some((p, v)) = rows.next() {
                         ui.label(p.label);
-                        field(ui, p.name, p.label, p.choices, v);
+                        // A quantity and its unit stand in one row.
+                        let unit = rows.next_if(|u| physical && u.0.name.strip_suffix("_unit") == Some(p.name));
+                        if let Some((u, w)) = unit {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(v).desired_width(130.0)).accessible_name(p.label);
+                                unit_field(ui, u.name, &format!("Unit of {}", p.label), u.default, w);
+                            });
+                        } else {
+                            field(ui, p.name, p.label, p.choices, v);
+                        }
                         ui.end_row();
                     }
                     if spec.is_none() {

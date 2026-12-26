@@ -2,7 +2,7 @@
 use eframe::egui::{self, epaint, pos2, Color32, FontFamily, FontId, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle, Vec2};
 use crate::controls::{Local, View};
 use rustlab_core::controls::{Action, UiEvent};
-use rustlab_core::plot::{Dash, Figure, Prim, Rgb};
+use rustlab_core::plot::{measure, value_at, Dash, Figure, Kind, Prim, Rgb};
 
 /// One open figure window.
 pub struct FigView {
@@ -19,8 +19,22 @@ pub struct FigView {
     /// Drawing area last seen, and the one the program was told about.
     seen: Option<Vec2>,
     told: (f64, f64),
+    tool: Tool,
+    /// Limits of the axes before zooming.
+    whole: Option<Vec<[Option<(f64, f64)>; 3]>>,
+    /// Corner where a box to zoom into begins.
+    from: Option<Pos2>,
+    /// Places of the two cursors along x, and the one being moved.
+    pub cursors: Option<[f64; 2]>,
+    held: usize,
     /// The user closed the window; hide it until the program has done so.
     pub closed: bool,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    None,
+    Zoom,
+    Cursors,
 }
 fn rgb(c: Rgb) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
@@ -29,13 +43,19 @@ fn rgb(c: Rgb) -> Color32 {
 impl FigView {
     pub fn new(fig: Figure) -> Self {
         let (want, told) = (fig.size, fig.size);
-        FigView { fig, prims: vec![], size: Vec2::ZERO, textures: vec![], drag: None, note: String::new(), local: Local::default(), want, seen: None, told, closed: false }
+        FigView { fig, prims: vec![], size: Vec2::ZERO, textures: vec![], drag: None, note: String::new(), local: Local::default(), want, seen: None, told, tool: Tool::None, whole: None, from: None, cursors: None, held: 0, closed: false }
     }
     pub fn set(&mut self, fig: Figure) {
         if fig.size != self.told {
             (self.want, self.told, self.seen) = (fig.size, fig.size, None);
         }
+        // A zoomed view stays while the program adds to the same axes.
+        let near = self.whole.take().filter(|w| w.len() == fig.axes.len()).map(|_| self.fig.axes.iter().map(|a| a.lim).collect::<Vec<_>>());
         self.fig = fig;
+        if let Some(l) = near {
+            self.whole = Some(self.fig.axes.iter().map(|a| a.lim).collect());
+            self.fig.axes.iter_mut().zip(l).for_each(|(a, l)| a.lim = l);
+        }
         self.size = Vec2::ZERO;
         self.local.renew();
     }
@@ -69,8 +89,23 @@ impl FigView {
                     }
                 }
             }
+            if self.fig.controls.is_empty() && self.fig.axes.iter().any(|a| !a.is3d) {
+                ui.separator();
+                if ui.selectable_label(self.tool == Tool::Zoom, "Zoom").on_hover_text("Drag a box around what you want to see; double-click to see everything").clicked() {
+                    self.tool = if self.tool == Tool::Zoom { Tool::None } else { Tool::Zoom };
+                }
+                if ui.selectable_label(self.cursors.is_some(), "Cursors").on_hover_text("Two cursors to drag, with the values of all lines there and between them").clicked() {
+                    (self.tool, self.cursors) = if self.cursors.is_some() { (Tool::None, None) } else { (Tool::Cursors, self.start_cursors()) };
+                }
+                if self.whole.is_some() && ui.button("Reset View").clicked() {
+                    self.unzoom();
+                }
+            }
             ui.weak(if !self.note.is_empty() { self.note.as_str() } else if self.fig.axes.iter().any(|a| a.is3d) { "Drag to rotate" } else { "" });
         });
+        }
+        if let Some(c) = self.cursors {
+            self.measurements(ui, c);
         }
         let room = if fixed { egui::vec2(self.want.0 as f32, self.want.1 as f32) } else { ui.available_size().max(Vec2::splat(40.0)) };
         let (r, resp) = ui.allocate_exact_size(room, egui::Sense::click_and_drag());
@@ -100,6 +135,7 @@ impl FigView {
         if resp.drag_stopped() {
             self.drag = None;
         }
+        self.tools(ui, r, &resp);
         if self.size != r.size() {
             self.size = r.size();
             self.prims = self.fig.render(r.width() as f64, r.height() as f64);
@@ -132,6 +168,7 @@ impl FigView {
             view.out.sort_by_key(|e| !matches!(e.what, Action::Text(_) | Action::Number(_) | Action::Cell(..)));
             out.extend(view.out);
         }
+        self.overlay(&p, r);
         let mut view = View { fig: &self.fig, local: &mut self.local, out };
         if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
             let (x, y) = at(p);
@@ -141,6 +178,133 @@ impl FigView {
             view.keys(ui);
         }
         view.out
+    }
+    /// Cursors at a third and two thirds of the first flat axes.
+    fn start_cursors(&self) -> Option<[f64; 2]> {
+        let f = self.fig.axes.iter().find_map(|a| self.fig.frame(a, 600.0, 400.0))?;
+        let x = |k: f64| f.data(f.rect[0] + k * f.rect[2], f.rect[1]).0;
+        Some([x(1.0 / 3.0), x(2.0 / 3.0)])
+    }
+    fn unzoom(&mut self) {
+        if let Some(w) = self.whole.take() {
+            self.fig.axes.iter_mut().zip(w).for_each(|(a, l)| a.lim = l);
+            self.size = Vec2::ZERO;
+        }
+    }
+    /// Zooming, and moving the cursors.
+    fn tools(&mut self, ui: &egui::Ui, r: Rect, resp: &egui::Response) {
+        let (w, h) = (r.width() as f64, r.height() as f64);
+        let here = |p: Pos2| ((p.x - r.min.x) as f64, (p.y - r.min.y) as f64);
+        if self.tool == Tool::Zoom {
+            ui.ctx().output_mut(|o| if resp.hovered() { o.cursor_icon = egui::CursorIcon::Crosshair });
+            if resp.double_clicked() {
+                self.unzoom();
+            }
+            if resp.drag_started() {
+                self.from = ui.input(|i| i.pointer.press_origin());
+            }
+            if let (true, Some(a), Some(b)) = (resp.drag_stopped(), self.from.take_if(|_| resp.drag_stopped()), resp.interact_pointer_pos()) {
+                self.zoom(here(a), here(b), w, h);
+            }
+        }
+        if let Some(c) = &mut self.cursors {
+            let Some(p) = resp.interact_pointer_pos().or(resp.hover_pos()).map(here) else { return };
+            let fig = &self.fig;
+            let Some(f) = fig.axes.iter().filter_map(|a| fig.frame(a, w, h)).find(|f| f.holds(p.0.clamp(f.rect[0], f.rect[0] + f.rect[2]), p.1)) else { return };
+            let far = |k: usize| (f.at(c[k], 1.0).0 - p.0).abs();
+            let near = if far(0) <= far(1) { 0 } else { 1 };
+            if resp.hovered() && far(near) < 8.0 && self.from.is_none() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if resp.drag_started() {
+                self.held = if far(near) < 12.0 { near } else { 2 };
+            }
+            if resp.dragged() && self.held < 2 && self.tool != Tool::Zoom {
+                c[self.held] = f.data(p.0.clamp(f.rect[0], f.rect[0] + f.rect[2]), p.1).0;
+            }
+        }
+    }
+    /// Show only what lies between two points; axes that shared their x limits keep doing so.
+    fn zoom(&mut self, a: (f64, f64), b: (f64, f64), w: f64, h: f64) {
+        let Some((i, f)) = self.fig.axes.iter().enumerate().find_map(|(i, q)| self.fig.frame(q, w, h).filter(|f| f.holds(a.0, a.1)).map(|f| (i, f))) else { return };
+        if (a.0 - b.0).abs() < 4.0 || (a.1 - b.1).abs() < 4.0 {
+            return;
+        }
+        let into = |p: (f64, f64)| f.data(p.0.clamp(f.rect[0], f.rect[0] + f.rect[2]), p.1.clamp(f.rect[1], f.rect[1] + f.rect[3]));
+        let (p, q) = (into(a), into(b));
+        let same: Vec<bool> = self.fig.axes.iter().map(|q| self.fig.frame(q, w, h).is_some_and(|g| g.x == f.x && g.log[0] == f.log[0])).collect();
+        self.whole.get_or_insert_with(|| self.fig.axes.iter().map(|a| a.lim).collect());
+        for (k, x) in self.fig.axes.iter_mut().enumerate() {
+            if same[k] || k == i {
+                x.lim[0] = Some((p.0.min(q.0), p.0.max(q.0)));
+            }
+            if k == i {
+                x.lim[1] = Some((p.1.min(q.1), p.1.max(q.1)));
+            }
+        }
+        self.size = Vec2::ZERO;
+    }
+    fn overlay(&self, p: &egui::Painter, r: Rect) {
+        let (w, h) = (r.width() as f64, r.height() as f64);
+        if let (Some(a), Some(b)) = (self.from, p.ctx().input(|i| i.pointer.interact_pos())) {
+            p.rect(Rect::from_two_pos(a, b), 0.0, Color32::from_rgba_unmultiplied(0, 90, 200, 24), Stroke::new(1.0, Color32::from_rgb(0, 90, 200)), egui::StrokeKind::Middle);
+        }
+        let Some(c) = self.cursors else { return };
+        for f in self.fig.axes.iter().filter_map(|a| self.fig.frame(a, w, h)) {
+            for (k, x) in c.iter().enumerate() {
+                let x = f.at(*x, 1.0).0;
+                if x < f.rect[0] - 0.5 || x > f.rect[0] + f.rect[2] + 0.5 {
+                    continue;
+                }
+                let at = |y: f64| pos2(r.min.x + x as f32, r.min.y + y as f32);
+                let ink = Color32::from_rgb(90, 90, 90);
+                let (top, end) = (at(f.rect[1]), at(f.rect[1] + f.rect[3]));
+                if k == 0 {
+                    p.line_segment([top, end], Stroke::new(1.2, ink));
+                } else {
+                    p.extend(Shape::dashed_line(&[top, end], Stroke::new(1.2, ink), 5.0, 3.0));
+                }
+                p.rect_filled(Rect::from_center_size(top + Vec2::new(0.0, 7.0), Vec2::new(14.0, 14.0)), 2.0, ink);
+                p.text(top + Vec2::new(0.0, 7.0), egui::Align2::CENTER_CENTER, format!("{}", k + 1), FontId::proportional(10.0), Color32::WHITE);
+            }
+        }
+    }
+    /// Values of every line at the cursors and between them.
+    fn measurements(&self, ui: &mut egui::Ui, c: [f64; 2]) {
+        let num = |v: f64| rustlab_core::format::g(v, 5);
+        egui::ScrollArea::both().id_salt("measurements").max_height(130.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::Grid::new("measurements").striped(true).spacing([14.0, 2.0]).show(ui, |ui| {
+                for t in ["", "Cursor 1", "Cursor 2", "Difference", "Min", "Max", "Mean", "RMS"] {
+                    ui.strong(t);
+                }
+                ui.end_row();
+                ui.label("x");
+                for v in [c[0], c[1], c[1] - c[0]] {
+                    ui.monospace(num(v));
+                }
+                if c[0] != c[1] {
+                    ui.weak("1/|difference|");
+                    ui.monospace(num(1.0 / (c[1] - c[0]).abs()));
+                }
+                ui.end_row();
+                for a in self.fig.axes.iter().filter(|a| !a.is3d) {
+                    let lines = a.items.iter().filter_map(|i| if let Kind::Line(l) = &i.kind { Some((i, l)) } else { None });
+                    for (k, (i, l)) in lines.enumerate() {
+                        let named = a.legend.as_ref().and_then(|g| g.0.get(k)).unwrap_or(&i.name);
+                        let name = if !named.is_empty() { named.clone() } else if !a.title.is_empty() { format!("{} {}", a.title, k + 1) } else { format!("Line {}", k + 1) };
+                        ui.colored_label(rgb(l.color), name);
+                        let v = c.map(|x| value_at(&l.x, &l.y, x));
+                        let d = v[0].zip(v[1]).map(|(a, b)| b - a);
+                        let m = measure(&l.x, &l.y, c[0], c[1]);
+                        for v in [v[0], v[1], d].into_iter().chain((0..4).map(|k| m.map(|m| m[k]))) {
+                            ui.monospace(v.map_or("-".into(), num));
+                        }
+                        ui.end_row();
+                    }
+                }
+            });
+        });
+        ui.separator();
     }
 }
 

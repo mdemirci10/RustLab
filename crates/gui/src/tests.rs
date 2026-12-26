@@ -430,7 +430,7 @@ fn every_block_draws() {
     click(&mut h, "Fit View");
     shot(&mut h, "model-blocks");
     if std::env::var_os("RUSTLAB_SHOTS").is_some() {
-        for (i, c) in [(300.0, 200.0), (850.0, 200.0), (300.0, 560.0), (850.0, 560.0), (300.0, 920.0), (850.0, 920.0), (300.0, 1280.0), (850.0, 1280.0), (300.0, 1540.0), (850.0, 1540.0)].iter().enumerate() {
+        for (i, c) in [(300.0, 200.0), (850.0, 200.0), (300.0, 560.0), (850.0, 560.0), (300.0, 920.0), (850.0, 920.0), (300.0, 1280.0), (850.0, 1280.0), (300.0, 1540.0), (850.0, 1540.0), (300.0, 1800.0), (850.0, 1800.0)].iter().enumerate() {
             h.state_mut().diagrams[0].look_at(egui::pos2(c.0, c.1), 1.7);
             shot(&mut h, &format!("blocks-{i}"));
         }
@@ -442,7 +442,7 @@ fn every_block_draws() {
 #[test]
 fn example_models_open() {
     let mut h = start();
-    for n in ["bouncing_ball", "pid_control"] {
+    for n in ["bouncing_ball", "pid_control", "motor_speed"] {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../examples/{n}.mdl"));
         h.state_mut().open_doc(&p);
         idle(&mut h);
@@ -478,6 +478,35 @@ fn models_from_the_toolstrip() {
     h.state_mut().close_model(0);
     h.run_steps(2);
     assert!(h.state().models.is_empty());
+}
+
+#[test]
+fn zoom_and_cursors() {
+    let mut h = start();
+    console(&mut h, "t = 0:0.01:10; subplot(2,1,1); plot(t, sin(t), t, 2*t); legend('sine', 'ramp'); subplot(2,1,2); plot(t, cos(t)); grid on");
+    h.run_steps(4);
+    click(&mut h, "Cursors");
+    h.state_mut().figs.get_mut(&1).unwrap().cursors = Some([2.0, 6.0]);
+    h.run_steps(3);
+    shot(&mut h, "figure-cursors");
+    // sine, ramp and cosine at the first cursor, and the mean of the ramp
+    for v in ["0.9093", "4", "-0.41615", "8"] {
+        assert!(h.query_all_by_label(v).next().is_some(), "{v}");
+    }
+    click(&mut h, "Zoom");
+    let r = h.query_all_by_label("Cursors").next().unwrap().rect();
+    let (a, b) = (egui::pos2(r.max.x + 60.0, r.max.y + 200.0), egui::pos2(r.max.x + 160.0, r.max.y + 240.0));
+    h.drag_at(a);
+    h.run_steps(2);
+    h.hover_at(b);
+    h.run_steps(2);
+    h.drop_at(b);
+    h.run_steps(3);
+    shot(&mut h, "figure-zoom");
+    let l = h.state().figs[&1].fig.axes.iter().map(|a| a.lim[0]).collect::<Vec<_>>();
+    assert!(l[0].is_some() && l[0] == l[1], "{l:?}");
+    click(&mut h, "Reset View");
+    assert!(h.state().figs[&1].fig.axes.iter().all(|a| a.lim[0].is_none()));
 }
 
 #[test]
@@ -858,4 +887,92 @@ fn model_example_with_a_chart() {
     let c = spot(&h, "Controller", None);
     click_at(&mut h, c, 2);
     shot(&mut h, "heating-chart");
+}
+
+fn pin(h: &H, name: &str, right: bool, n: usize) -> egui::Pos2 {
+    h.state().diagrams[0].pin_spot(name, right, n)
+}
+#[test]
+fn model_physical_lines() {
+    let mut h = start();
+    console(&mut h, "new_system('c'); \
+        b = {'DC Voltage Source','V',[60 60 100 100]; 'Resistor','R',[200 62 250 98]; 'Capacitor','C',[340 62 390 98]; 'Electrical Reference','G',[200 200 230 230]; \
+        'Mass','M',[480 60 520 100]; 'PS-Simulink Converter','P',[480 160 510 180]; 'Voltage Sensor','U',[340 160 380 200]; 'PS Constant','K',[60 300 90 320]; 'Gain','A',[560 155 590 185]}; \
+        for i = 1:size(b,1), add_block(b{i,1}, ['c/' b{i,2}], 'Position', b{i,3}); end, open_system('c')");
+    assert_eq!(root(&h).blocks.len(), 9, "{}", text(&h));
+    let join = |h: &mut H, a: (&str, bool, usize), b: (&str, bool, usize)| {
+        let (p, q) = (pin(h, a.0, a.1, a.2), pin(h, b.0, b.1, b.2));
+        drag(h, p, q);
+    };
+    // From any port to any other of its kind, in both directions.
+    join(&mut h, ("V", true, 0), ("R", false, 0));
+    join(&mut h, ("C", false, 0), ("R", true, 0));
+    join(&mut h, ("G", false, 0), ("V", false, 0));
+    assert_eq!(root(&h).wires.len(), 3, "{}", h.state().diagrams[0].error);
+    // Two on the same point, and once more the same line.
+    join(&mut h, ("G", false, 0), ("C", true, 0));
+    join(&mut h, ("C", true, 0), ("G", false, 0));
+    assert_eq!(root(&h).wires.len(), 4);
+    // Other kinds are refused and say why.
+    join(&mut h, ("C", true, 0), ("M", false, 0));
+    assert_eq!(root(&h).wires.len(), 4);
+    assert!(h.state().diagrams[0].error.contains("different kinds"), "{}", h.state().diagrams[0].error);
+    shot(&mut h, "physical-refused");
+    let (a, b) = (pin(&h, "C", true, 0), spot(&h, "A", Some((false, 0))));
+    drag(&mut h, a, b);
+    drag(&mut h, b, a);
+    assert!(h.state().diagrams[0].error.contains("Simulink-PS Converter"), "{}", h.state().diagrams[0].error);
+    assert_eq!((root(&h).wires.len(), root(&h).lines.len()), (4, 0));
+    // Two outputs cannot be joined; an output let go over a block finds the port that fits.
+    join(&mut h, ("K", true, 0), ("U", true, 0));
+    assert_eq!(root(&h).wires.len(), 4);
+    let (a, b) = (pin(&h, "U", true, 0), spot(&h, "P", None));
+    drag(&mut h, a, b);
+    assert_eq!(root(&h).wires.len(), 5, "{}", h.state().diagrams[0].error);
+    // Signals of the converter go on as before.
+    let (a, b) = (spot(&h, "P", Some((true, 0))), spot(&h, "A", Some((false, 0))));
+    drag(&mut h, a, b);
+    assert_eq!(root(&h).lines.len(), 1);
+    shot(&mut h, "physical-lines");
+    // A block let go over a line goes into it.
+    let mid = pin(&h, "R", true, 0) + (pin(&h, "C", false, 0) - pin(&h, "R", true, 0)) / 2.0;
+    h.get_all_by_label("Search blocks").next().unwrap().focus();
+    h.run_steps(1);
+    h.event(egui::Event::Text("induct".into()));
+    h.run_steps(2);
+    let from = h.get_all_by_label("Inductor").next().unwrap().rect().center();
+    drag(&mut h, from, mid);
+    let s = root(&h);
+    let l = s.find("Inductor").expect("inductor");
+    assert_eq!((s.wires.len(), s.wires.iter().filter(|w| w.a.0 == l || w.b.0 == l).count()), (6, 2));
+    // Its dialog shows a value next to its unit.
+    let p = spot(&h, "Inductor", None);
+    click_at(&mut h, p, 2);
+    shot(&mut h, "physical-form");
+    click(&mut h, "Cancel");
+    // A line is chosen and deleted, and comes back.
+    let q = pin(&h, "V", true, 0) + (pin(&h, "R", false, 0) - pin(&h, "V", true, 0)) / 2.0;
+    click_at(&mut h, q, 1);
+    assert!(h.state().diagrams[0].joint.is_some());
+    h.key_press(Key::Delete);
+    h.run_steps(2);
+    assert_eq!(root(&h).wires.len(), 5);
+    chord(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(root(&h).wires.len(), 6);
+    // Copy, paste, group.
+    chord(&mut h, Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Copy);
+    h.run_steps(1);
+    let t = h.output().platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None }).expect("copied");
+    h.event(egui::Event::Paste(t));
+    h.run_steps(2);
+    assert_eq!((root(&h).blocks.len(), root(&h).wires.len(), root(&h).lines.len()), (20, 12, 2));
+    chord(&mut h, Modifiers::COMMAND, Key::Z);
+    let c = pin(&h, "R", false, 0) + egui::vec2(10.0, 0.0);
+    click_at(&mut h, c, 1);
+    chord(&mut h, Modifiers::COMMAND, Key::G);
+    let s = root(&h);
+    let sub = s.blocks.values().find(|b| b.sub.is_some()).expect("subsystem");
+    assert_eq!((s.wires.len(), sub.conns()), (6, (1, 1)));
+    shot(&mut h, "physical-group");
 }

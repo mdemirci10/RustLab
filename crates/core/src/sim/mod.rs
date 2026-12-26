@@ -14,6 +14,7 @@ mod make;
 pub mod mask;
 pub mod mdl;
 mod more;
+pub mod phys;
 mod sfun;
 mod slx;
 mod solver;
@@ -23,6 +24,7 @@ mod zip;
 
 pub use library::*;
 pub use mask::Mask;
+pub use phys::{Dom, Pin, Wire};
 
 use crate::value::{err, R};
 use std::collections::BTreeMap;
@@ -42,6 +44,9 @@ fn plain(s: &str) -> String {
 }
 /// Find a library block from a path such as `simulink/Sources/Sine Wave`.
 pub fn find_spec(path: &str) -> Option<&'static Spec> {
+    if let Some(k) = phys::kind_at(path) {
+        return spec(k);
+    }
     let n = plain(path.rsplit('/').next()?);
     let n = match n.as_str() {
         "inport" => "in1",
@@ -62,7 +67,7 @@ pub fn find_spec(path: &str) -> Option<&'static Spec> {
 /// A new block for a library path, with the settings that path implies.
 pub fn from_library(path: &str) -> Option<Block> {
     let n = plain(path.rsplit('/').next()?);
-    let own = LIBRARY.iter().any(|s| plain(s.name) == n || plain(s.kind) == n);
+    let own = phys::kind_at(path).is_some() || LIBRARY.iter().any(|s| plain(s.name) == n || plain(s.kind) == n);
     match PRESETS.iter().find(|p| plain(p.name) == n && !own) {
         Some(p) => Some(p.block()),
         None => find_spec(path).map(Block::new),
@@ -75,6 +80,9 @@ impl Preset {
         for (k, v) in self.params {
             if *k != "#" {
                 b.set(k, v);
+                continue;
+            }
+            if phys::ready::fill(v, &mut b) {
                 continue;
             }
             let s = b.sub.as_mut().unwrap();
@@ -132,6 +140,8 @@ pub struct Block {
     pub sub: Option<System>,
     /// Ports of a block whose settings do not tell them.
     pub given: Option<(usize, usize)>,
+    /// Its physical ports on the left and right.
+    pub given_conns: Option<(usize, usize)>,
     pub mask: Option<Box<Mask>>,
     /// The block of another library file that this is a copy of.
     pub link: Option<String>,
@@ -142,7 +152,7 @@ pub struct Block {
 }
 impl Block {
     pub fn bare(name: &str, kind: &str, size: (f64, f64)) -> Block {
-        Block { name: name.into(), kind: kind.into(), params: vec![], pos: [0.0, 0.0, size.0, size.1], flip: false, rot: 0, sub: None, given: None, mask: None, link: None, extra: vec![], sid: None }
+        Block { name: name.into(), kind: kind.into(), params: vec![], pos: [0.0, 0.0, size.0, size.1], flip: false, rot: 0, sub: None, given: None, given_conns: None, mask: None, link: None, extra: vec![], sid: None }
     }
     pub fn new(spec: &Spec) -> Block {
         let mut b = Block::bare(spec.name, spec.kind, spec.size);
@@ -250,6 +260,9 @@ impl Block {
             "WhileIterator" => (1 + is("WhileBlockType", "while"), 1),
             "MATLABFunction" => signature(self.get("Script"), self.get("ParameterNames")),
             "Chart" => chart::ports(self.get("Chart")),
+            "SimulinkPSConverter" => (1, 0),
+            "PSSimulinkConverter" => (0, 1),
+            k if phys::part(k).is_some() => (0, 0),
             _ => self.given.unwrap_or((1, 1)),
         }
     }
@@ -295,14 +308,14 @@ impl Block {
             let a = std::f64::consts::PI * if total > 1 { k as f64 / (total - 1) as f64 } else { 0.5 };
             return self.turned(-w * a.sin(), -w * a.cos());
         }
-        self.turned(-w, -h + 2.0 * h * (2 * i + 1) as f64 / (2 * n) as f64)
+        self.turned(-w, -h + 2.0 * h * (2 * i + 1) as f64 / (2 * (n + self.conns().0)) as f64)
     }
     pub fn out_at(&self, i: usize) -> (f64, f64) {
         let (w, h) = self.half();
         if self.kind == "Integrator" && i == 1 {
             return self.turned(0.0, h);
         }
-        let n = if self.kind == "Integrator" { 1 } else { self.ports().1.max(1) };
+        let n = if self.kind == "Integrator" { 1 } else { (self.ports().1 + self.conns().1).max(1) };
         self.turned(w, -h + 2.0 * h * (2 * i + 1) as f64 / (2 * n) as f64)
     }
 }
@@ -375,6 +388,8 @@ pub struct Note {
 pub struct System {
     pub blocks: BTreeMap<u32, Block>,
     pub lines: Vec<Line>,
+    /// Lines between physical ports.
+    pub wires: Vec<Wire>,
     /// Names and logging, by output port.
     pub signals: BTreeMap<(u32, usize), Signal>,
     /// Corners of lines laid by hand, by the input port where they end.
@@ -399,7 +414,7 @@ impl System {
     }
     pub fn add(&mut self, mut b: Block) -> u32 {
         b.name = self.free_name(&b.name);
-        if b.kind == "Inport" || b.kind == "Outport" {
+        if ["Inport", "Outport", "PMIOPort"].contains(&b.kind.as_str()) {
             let used: Vec<usize> = self.blocks.values().filter(|x| x.kind == b.kind).filter_map(|x| x.get("Port").parse().ok()).collect();
             if b.get("Port").parse().map_or(true, |p: usize| used.contains(&p)) {
                 b.set("Port", &(1..).find(|i| !used.contains(i)).unwrap().to_string());
@@ -412,6 +427,7 @@ impl System {
     pub fn remove(&mut self, id: u32) {
         self.blocks.remove(&id);
         self.lines.retain(|l| l.from.0 != id && l.to.0 != id);
+        self.wires.retain(|w| w.a.0 != id && w.b.0 != id);
         self.clean();
     }
     /// Forget names and corners of lines that are gone.
@@ -439,6 +455,7 @@ impl System {
     pub fn tidy(&mut self) {
         let b = &self.blocks;
         self.lines.retain(|l| b.get(&l.from.0).is_some_and(|x| l.from.1 < x.ports().1) && b.get(&l.to.0).is_some_and(|x| l.to.1 < x.inputs()));
+        self.tidy_wires();
         self.clean();
     }
     /// Blocks of one kind ordered by port number.
@@ -450,13 +467,16 @@ impl System {
     /// Place blocks in columns that follow the signals from left to right.
     pub fn arrange(&mut self) {
         self.routes.clear();
+        // Physical lines count like others, from the right side of one block to the left of the next.
+        let mut lines = self.lines.clone();
+        lines.extend(self.wires.iter().map(|w| if w.b.1 && !w.a.1 { (w.b, w.a) } else { (w.a, w.b) }).map(|(a, b)| Line { from: (a.0, usize::MAX - a.1 as usize), to: (b.0, usize::MAX - b.1 as usize) }));
         let ids: Vec<u32> = self.blocks.keys().copied().collect();
-        let next = |i: u32| self.lines.iter().filter(move |l| l.from.0 == i).map(|l| l.to.0);
+        let next = |i: u32| lines.iter().filter(move |l| l.from.0 == i).map(|l| l.to.0);
         // Lines that close a loop do not count; find them by walking from the sources.
         let (mut state, mut order) = (BTreeMap::new(), vec![]);
         let mut back = vec![];
         let mut starts = ids.clone();
-        starts.sort_by_key(|i| self.lines.iter().any(|l| l.to.0 == *i));
+        starts.sort_by_key(|i| lines.iter().any(|l| l.to.0 == *i));
         for s in starts {
             let mut work = vec![(s, 0)];
             while let Some((v, k)) = work.pop() {
@@ -481,7 +501,7 @@ impl System {
             }
         }
         order.reverse();
-        let ahead: Vec<Line> = self.lines.iter().filter(|l| l.from.0 != l.to.0 && !back.contains(&(l.from.0, l.to.0))).copied().collect();
+        let ahead: Vec<Line> = lines.iter().filter(|l| l.from.0 != l.to.0 && !back.contains(&(l.from.0, l.to.0))).copied().collect();
         let mut col: BTreeMap<u32, usize> = ids.iter().map(|i| (*i, 0)).collect();
         for i in &order {
             for l in ahead.iter().filter(|l| l.from.0 == *i) {
@@ -506,7 +526,7 @@ impl System {
                 .filter(|i| col[i] == c)
                 .map(|i| {
                     let b = &self.blocks[i];
-                    let y: Vec<f64> = ahead.iter().filter(|l| l.to.0 == *i).map(|l| self.blocks[&l.from.0].out_at(l.from.1).1 - (b.in_at(l.to.1).1 - b.pos[1])).collect();
+                    let y: Vec<f64> = ahead.iter().filter(|l| l.to.0 == *i).map(|l| if l.from.1 > 1 << 40 { let p = self.blocks[&l.from.0].pos; (p[1] + p[3] - b.pos[3] + b.pos[1]) / 2.0 } else { self.blocks[&l.from.0].out_at(l.from.1).1 - (b.in_at(l.to.1).1 - b.pos[1]) }).collect();
                     // Feedback paths go below.
                     let loops = back.iter().any(|q| q.0 == *i) && !ahead.iter().any(|l| l.from.0 == *i);
                     (if y.is_empty() { 60.0 } else { y.iter().sum::<f64>() / y.len() as f64 } + if loops { 70.0 } else { 0.0 }, *i)
@@ -586,10 +606,11 @@ impl System {
                 }
             }
         }
+        let cut = self.cut(&ids, &mut s, at);
         for i in &ids {
             self.blocks.remove(i);
         }
-        let h = 20.0 * ins.len().max(outs.len()).max(2) as f64;
+        let h = 20.0 * (ins.len() + s.sided(false).len()).max(outs.len() + s.sided(true).len()).max(2) as f64;
         let (cx, cy) = ((at[0] + at[2]) / 2.0, (at[1] + at[3]) / 2.0);
         b.pos = [cx - 50.0, cy - h / 2.0, cx + 50.0, cy + h / 2.0];
         b.sub = Some(s);
@@ -603,6 +624,8 @@ impl System {
             }
         }
         self.lines = outer;
+        let real = |p: Pin| if p.0 == 0 { (id, p.1, p.2) } else { p };
+        self.wires = cut.into_iter().map(|w| Wire { a: real(w.a), b: real(w.b) }).collect();
         self.clean();
         Some(id)
     }
@@ -636,6 +659,8 @@ pub const CONFIG: &[Param] = &[
     c("SaveFormat", "Dataset", "Format of yout", &["Array", "Structure", "StructureWithTime", "Dataset"]),
     c("SignalLogging", "on", "Log marked signals", ONOFF),
     p("SignalLoggingName", "logsout", "Name of the logged signals"),
+    c("SimscapeLogType", "none", "Log data of physical blocks", &["none", "all"]),
+    p("SimscapeLogName", "simlog", "Name of the data of physical blocks"),
     c("SaveState", "off", "Save states as xout", ONOFF),
     c("LoadExternalInput", "off", "Read the inputs of the model", ONOFF),
     p("ExternalInput", "[t, u]", "External input"),
@@ -767,7 +792,7 @@ mod tests {
                 let (x, y) = b.in_at(k);
                 assert!(x >= b.pos[0] && y >= b.pos[1] && x <= b.pos[2] && y <= b.pos[3], "{}", s.kind);
             }
-            assert!(i + o > 0 || ["EnablePort", "TriggerPort", "ResetPort", "ActionPort", "DataStoreMemory", "GotoTagVisibility"].contains(&s.kind), "{}", s.kind);
+            assert!(i + o > 0 || b.conns() != (0, 0) || ["EnablePort", "TriggerPort", "ResetPort", "ActionPort", "DataStoreMemory", "GotoTagVisibility"].contains(&s.kind), "{}", s.kind);
         }
         for p in PRESETS {
             assert!(GROUPS.contains(&p.group) && spec(p.kind).is_some(), "{}", p.name);
