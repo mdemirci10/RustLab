@@ -161,6 +161,19 @@ return -0.5;
 }
 return cos(r * (3.14159265358979323846 / 180.0));
 }"),
+    ("rt_due", &[], "/* Whether t is a sample time of the period ts with the offset off. */
+static int_T rt_due(real_T t, real_T ts, real_T off)
+{
+const real_T n = floor((t - off) / ts + 0.5);
+return n >= 0.0 && fabs(off + n * ts - t) <= 1e-9 * ts + 1e-13 * fabs(t);
+}"),
+    ("rt_check", &["rt_fail"], "/* Keep the message of an S-function. */
+static void rt_check(const char *e)
+{
+if (e != NULL) {
+rt_fail(e);
+}
+}"),
     ("rt_index", &["rt_fail"], "/* Position of an element counted from 0; x counts from 1. */
 static int_T rt_index(real_T x, int_T n)
 {
@@ -454,6 +467,121 @@ a[i + j * n] -= f * a[k + j * n];
 }
 }
 return d;
+}"),
+    ("rt_svd", &[], "/* Singular values of a (m >= n) by rotations of its columns: a becomes u * s; gives the largest. */
+static real_T rt_svd(real_T *a, int_T m, int_T n, real_T *v, real_T *s)
+{
+real_T most = 0.0;
+for (int_T i = 0; i < n * n; i++) {
+v[i] = i % (n + 1) == 0 ? 1.0 : 0.0;
+}
+for (int_T turn = 0; turn < 60; turn++) {
+int_T moved = 0;
+for (int_T p = 0; p < n - 1; p++) {
+for (int_T q = p + 1; q < n; q++) {
+real_T x = 0.0, y = 0.0, z = 0.0;
+for (int_T i = 0; i < m; i++) {
+x += a[i + m * p] * a[i + m * p];
+y += a[i + m * q] * a[i + m * q];
+z += a[i + m * p] * a[i + m * q];
+}
+if (fabs(z) > 1e-16 * sqrt(x * y)) {
+const real_T b = (y - x) / (2.0 * z), t = (b >= 0.0 ? 1.0 : -1.0) / (fabs(b) + sqrt(1.0 + b * b));
+const real_T c = 1.0 / sqrt(1.0 + t * t), d = c * t;
+moved = 1;
+for (int_T i = 0; i < m; i++) {
+const real_T e = a[i + m * p], f = a[i + m * q];
+a[i + m * p] = c * e - d * f;
+a[i + m * q] = d * e + c * f;
+}
+for (int_T i = 0; i < n; i++) {
+const real_T e = v[i + n * p], f = v[i + n * q];
+v[i + n * p] = c * e - d * f;
+v[i + n * q] = d * e + c * f;
+}
+}
+}
+}
+if (moved == 0) {
+break;
+}
+}
+for (int_T k = 0; k < n; k++) {
+real_T sum = 0.0;
+for (int_T i = 0; i < m; i++) {
+sum += a[i + m * k] * a[i + m * k];
+}
+s[k] = sqrt(sum);
+most = fmax(most, s[k]);
+}
+return most;
+}"),
+    ("rt_pinv", &[], "/* The pseudoinverse from what rt_svd gives; turned if the matrix was. */
+static void rt_pinv(const real_T *a, int_T m, int_T n, const real_T *v, const real_T *s, real_T most, int_T turned, real_T *y)
+{
+const real_T least = most > 0.0 ? (real_T)m * pow(2.0, floor(log2(most)) - 52.0) : 0.0;
+for (int_T j = 0; j < m; j++) {
+for (int_T i = 0; i < n; i++) {
+real_T sum = 0.0;
+for (int_T k = 0; k < n; k++) {
+if (s[k] > least) {
+sum += v[i + n * k] * a[j + m * k] / (s[k] * s[k]);
+}
+}
+if (turned != 0) {
+y[j + m * i] = sum;
+} else {
+y[i + n * j] = sum;
+}
+}
+}
+}"),
+    ("rt_fourier", &[], "/* The discrete Fourier transform of n complex numbers, or the way back. */
+static void rt_fourier(const real_T *xr, const real_T *xi, int_T n, int_T back, real_T *yr, real_T *yi)
+{
+const real_T w = (back != 0 ? 2.0 : -2.0) * 3.141592653589793 / (real_T)n;
+if ((n & (n - 1)) == 0) {
+int_T j = 0;
+for (int_T i = 0; i < n; i++) {
+int_T b = n / 2;
+yr[j] = xr[i];
+yi[j] = xi[i];
+while (b > 0 && (j & b) != 0) {
+j -= b;
+b /= 2;
+}
+j += b;
+}
+for (int_T m = 1; m < n; m *= 2) {
+for (int_T k = 0; k < m; k++) {
+const real_T a = w * (real_T)(k * (n / (2 * m))), c = cos(a), s = sin(a);
+for (int_T i = k; i < n; i += 2 * m) {
+const real_T re = c * yr[i + m] - s * yi[i + m], im = c * yi[i + m] + s * yr[i + m];
+yr[i + m] = yr[i] - re;
+yi[i + m] = yi[i] - im;
+yr[i] += re;
+yi[i] += im;
+}
+}
+}
+} else {
+for (int_T k = 0; k < n; k++) {
+real_T re = 0.0, im = 0.0;
+for (int_T i = 0; i < n; i++) {
+const real_T a = w * (real_T)((int64_T)i * k % n), c = cos(a), s = sin(a);
+re += c * xr[i] - s * xi[i];
+im += c * xi[i] + s * xr[i];
+}
+yr[k] = re;
+yi[k] = im;
+}
+}
+if (back != 0) {
+for (int_T i = 0; i < n; i++) {
+yr[i] /= n;
+yi[i] /= n;
+}
+}
 }"),
     ("rt_quotient", &[], "/* (a + bi) / (c + di) */
 static void rt_quotient(real_T a, real_T b, real_T c, real_T d, real_T *re, real_T *im)

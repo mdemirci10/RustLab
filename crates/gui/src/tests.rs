@@ -891,12 +891,12 @@ fn model_c_code() {
     console(&mut h, &format!("cd('{}')", dir.display()));
     console(&mut h, LOOP);
     // A solver with a variable step cannot be used on a device; the window says so.
-    h.get_all_by_label("C Code").last().unwrap().click();
+    click(&mut h, "Code");
     h.run_steps(2);
     idle(&mut h);
     assert!(h.state().diagrams[0].error.contains("fixed-step"), "{}", h.state().diagrams[0].error);
     console(&mut h, "set_param('servo', 'Solver', 'ode4', 'FixedStep', '0.01', 'GenCodeOnly', 'on')");
-    h.get_all_by_label("C Code").last().unwrap().click();
+    click(&mut h, "Code");
     h.run_steps(2);
     idle(&mut h);
     assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
@@ -907,6 +907,18 @@ fn model_c_code() {
     click(&mut h, "servo.h");
     h.run_steps(2);
     assert!(shown(&h).contains("#ifndef"));
+    // The same in Rust, chosen in the window itself.
+    click(&mut h, "Rust");
+    h.run_steps(2);
+    idle(&mut h);
+    h.run_steps(3);
+    assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+    assert!(shown(&h).contains("pub fn step(&mut self)"), "{}", shown(&h));
+    assert_eq!(h.state().diagrams[0].model.get("TargetLang"), Some("Rust"));
+    shot(&mut h, "model-code-rust");
+    click(&mut h, "Cargo.toml");
+    h.run_steps(2);
+    assert!(shown(&h).contains("edition = \"2021\""));
     console(&mut h, &format!("cd('{}')", back.display()));
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -248,8 +248,13 @@ pub struct Outcome {
     pub open: Vec<String>,
 }
 
-struct Watch {
+pub(super) struct Watch {
     next: Instant,
+}
+impl Watch {
+    pub fn new() -> Watch {
+        Watch { next: Instant::now() + Duration::from_millis(100) }
+    }
 }
 #[derive(Default)]
 pub struct Sim {
@@ -1776,6 +1781,16 @@ impl Sim {
         self.past.clear();
         x
     }
+    /// Records without any steps yet.
+    pub(super) fn blank(&self) -> Outcome {
+        let mut o = Outcome { ny: self.outs.iter().map(|i| self.y[*i].len()).sum(), nx: self.nx, ..Default::default() };
+        o.scopes = self.scopes.iter().map(|s| (s.path.clone(), Trace { ports: s.ins.iter().map(|i| (self.y[*i].len(), self.nodes[*i].held)).collect(), data: vec![] })).collect();
+        o.stored = self.stores.iter().map(|(s, n)| Stored { name: s.name.clone(), path: s.path.clone(), format: s.format.clone(), ty: self.ty[*n].clone(), data: vec![], to: s.to.clone() }).collect();
+        o.outs = self.outs.iter().zip(&self.names).map(|(i, n)| (n.0.clone(), n.1.clone(), self.ty[*i].clone())).collect();
+        o.states = self.nodes.iter().filter(|n| !n.x.is_empty()).map(|n| (n.path.clone(), n.x.len())).collect();
+        o.open = self.open.clone();
+        o
+    }
     /// Run from the start to the stop time. `input` gives the model's inputs over time.
     pub fn run(&mut self, it: &mut Interp, input: Option<&(Vec<f64>, Vec<f64>, usize)>) -> R<Outcome> {
         it.sim.servers = self.servers.clone();
@@ -1827,12 +1842,7 @@ impl Sim {
             r.2 = ((t0 - r.1) / r.0 - 1e-9).ceil() as i64;
         }
         self.step = fixed.then_some(hfix);
-        let mut o = Outcome { ny: self.outs.iter().map(|i| self.y[*i].len()).sum(), nx: self.nx, ..Default::default() };
-        o.scopes = self.scopes.iter().map(|s| (s.path.clone(), Trace { ports: s.ins.iter().map(|i| (self.y[*i].len(), self.nodes[*i].held)).collect(), data: vec![] })).collect();
-        o.stored = self.stores.iter().map(|(s, n)| Stored { name: s.name.clone(), path: s.path.clone(), format: s.format.clone(), ty: self.ty[*n].clone(), data: vec![], to: s.to.clone() }).collect();
-        o.outs = self.outs.iter().zip(&self.names).map(|(i, n)| (n.0.clone(), n.1.clone(), self.ty[*i].clone())).collect();
-        o.states = self.nodes.iter().filter(|n| !n.x.is_empty()).map(|n| (n.path.clone(), n.x.len())).collect();
-        o.open = self.open.clone();
+        let mut o = self.blank();
         let mut x = self.start();
         if let Some(v) = &self.x0 {
             if v.len() != self.nx {
@@ -1843,7 +1853,7 @@ impl Sim {
         let (mut t, mut h, mut steps, mut count) = (t0, get(self, "InitialStep")?, 0u64, 0u32);
         let mut quiet = !detect;
         let most = super::solver::growth(&solver);
-        let mut shown = Watch { next: Instant::now() + Duration::from_millis(100) };
+        let mut shown = Watch::new();
         // Signals just before a jump, and the states.
         let mut before: Option<(Vec<Vec<f64>>, Vec<f64>)> = None;
         if !detect && !fixed {
@@ -1996,7 +2006,7 @@ impl Sim {
         Ok(o)
     }
     /// Show progress to whoever watches, and wait while the simulation is paused.
-    fn watch(&mut self, it: &mut Interp, t: f64, o: &Outcome, w: &mut Watch) -> R<()> {
+    pub(super) fn watch(&mut self, it: &mut Interp, t: f64, o: &Outcome, w: &mut Watch) -> R<()> {
         let c = it.sim.control.clone();
         let halt = it.sim.halt.take();
         if !c.live.load(Ordering::Relaxed) {
@@ -2044,7 +2054,7 @@ impl Sim {
         }
         Ok(())
     }
-    fn feed(&mut self, t: f64, ts: &[f64], ys: &[f64], w: usize) {
+    pub(super) fn feed(&mut self, t: f64, ts: &[f64], ys: &[f64], w: usize) {
         let col = |k: usize| -> Vec<f64> { (0..ts.len()).map(|i| ys[i * w + k]).collect() };
         let mut k = 0;
         for e in &mut self.external {
@@ -2056,7 +2066,7 @@ impl Sim {
             }
         }
     }
-    fn record(&self, t: f64, y: &[Vec<f64>], x: &[f64], o: &mut Outcome) {
+    pub(super) fn record(&self, t: f64, y: &[Vec<f64>], x: &[f64], o: &mut Outcome) {
         o.t.push(t);
         self.outs.iter().for_each(|i| o.y.extend(&y[*i]));
         o.x.extend(x);

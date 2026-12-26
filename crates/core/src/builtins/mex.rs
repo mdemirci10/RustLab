@@ -12,7 +12,7 @@ pub mod block;
 
 /// Extension of compiled files. Not MATLAB's own, whose files need its libraries.
 pub const EXT: &str = "mexrl";
-const HEADERS: [(&str, &str); 10] = [
+pub(crate) const HEADERS: [(&str, &str); 10] = [
     ("mex.h", include_str!("mex/mex.h")),
     ("matrix.h", include_str!("mex/matrix.h")),
     ("tmwtypes.h", include_str!("mex/tmwtypes.h")),
@@ -24,12 +24,12 @@ const HEADERS: [(&str, &str); 10] = [
     ("MatlabDataArray.hpp", include_str!("mex/MatlabDataArray.hpp")),
     ("rl_data.hpp", include_str!("mex/rl_data.hpp")),
 ];
-const GLUE: &str = include_str!("mex/glue.c");
+pub(crate) const GLUE: &str = include_str!("mex/glue.c");
 
 // ---- shared libraries ----
 
 #[cfg(unix)]
-mod os {
+pub(crate) mod os {
     use super::*;
     extern "C" {
         fn dlopen(p: *const c_char, flags: c_int) -> *mut c_void;
@@ -61,7 +61,7 @@ mod os {
     }
 }
 #[cfg(windows)]
-mod os {
+pub(crate) mod os {
     use super::*;
     #[link(name = "kernel32")]
     extern "system" {
@@ -195,7 +195,7 @@ const OPAQUE: c_int = 17;
 const OBJECT: c_int = 18;
 const NUMBERS: [Class; 10] = [Class::Double, Class::Single, Class::Int8, Class::UInt8, Class::Int16, Class::UInt16, Class::Int32, Class::UInt32, Class::Int64, Class::UInt64];
 
-fn id_of(c: Class) -> c_int {
+pub(crate) fn id_of(c: Class) -> c_int {
     match c {
         Class::Logical => LOGICAL,
         Class::Char => CHAR,

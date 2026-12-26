@@ -576,7 +576,8 @@ impl Gen<'_> {
                     None => return self.fail(i, &format!("the data store has {} elements, but the signal has width {}.", self.len(*k), self.len(from))),
                 };
             }
-            Op::Constraint(_) => return self.fail(i, "code cannot be generated for an algebraic constraint."),
+            // The solver of the loop looks for the output that makes the input zero.
+            Op::Constraint(_) => c.major = self.each(i, |g, k| format!("{} + {}", g.raw(i, k), g.u(i, 0, k))),
             Op::Kernel(k) => return self.kernel(i, &**k),
         }
         Ok(c)

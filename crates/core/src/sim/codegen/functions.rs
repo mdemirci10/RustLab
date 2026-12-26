@@ -195,6 +195,53 @@ impl Tr<'_, '_> {
             self.f.live = false;
         }
     }
+    /// The largest singular value of a matrix; with a place to put it, the pseudoinverse.
+    fn singular(&mut self, x: &Num, to: Option<&str>) -> R<Num> {
+        let (m, n) = (x.dims[0], x.dims[1]);
+        let tall = if m < n { self.turn(x) } else { x.clone() };
+        let (h, w) = (m.max(n), m.min(n));
+        // The matrix is overwritten.
+        let (u, v, s) = (self.unique("u1"), self.unique("v1"), self.unique("s1"));
+        for (c, n) in [(&u, h * w), (&v, w * w), (&s, w)] {
+            self.f.decls.push((c.clone(), format!("real_T {c}[{n}];")));
+        }
+        let f = tall.num();
+        self.emit(&looped(h * w, "i", &format!("{u}[i] = {};\n", f("i"))));
+        let top = self.unique("t1");
+        self.f.decls.push((top.clone(), format!("real_T {top};")));
+        self.emit(&format!("{top} = rt_svd({u}, {h}, {w}, {v}, {s});\n"));
+        if let Some(to) = to {
+            self.emit(&format!("rt_pinv({u}, {h}, {w}, {v}, {s}, {top}, {}, {to});\n", (m < n) as u8));
+        }
+        Ok(Self::stored(top, String::new(), &Ty::new(vec![1, 1], Class::Double)))
+    }
+    /// The discrete Fourier transform of each column or row.
+    fn fourier(&mut self, x: &Num, d: usize, len: Option<usize>, back: bool) -> Num {
+        let (r, c) = (x.dims[0], x.dims[1]);
+        let (had, m) = if d == 0 { (r, c) } else { (c, r) };
+        let n = len.unwrap_or(had);
+        let class = if x.class == Class::Single { x.class } else { Class::Double };
+        // Lines of numbers one after the other, cut or filled with zeros.
+        let pos = (0..n * m).map(|k| if k % n >= had { -1 } else if d == 0 { (k % n + r * (k / n)) as i64 } else { (k / n + r * (k % n)) as i64 }).collect();
+        let q = Num { class: Class::Double, konst: None, base: None, plain: false, im: Some(x.dim()), re: x.num(), pos: false, aff: None, ..x.clone() };
+        let q = self.moved(&q, pos, vec![n, m]);
+        let q = self.tmp(&Num { plain: false, ..q });
+        let mut y = q.clone();
+        if n > 1 {
+            let (a, b) = q.base.clone().unwrap();
+            let c = self.unique("v1");
+            let to = (format!("{c}_re"), format!("{c}_im"));
+            for c in [&to.0, &to.1] {
+                self.f.decls.push((c.clone(), format!("real_T {c}[{}];", n * m)));
+            }
+            let at = |s: &str| if m == 1 { s.to_string() } else { format!("{s} + {n} * i") };
+            let b = format!("rt_fourier({}, {}, {n}, {}, {}, {});\n", at(&a), at(&b), back as u8, at(&to.0), at(&to.1));
+            self.emit(&looped(m, "i", &b));
+            y = Self::stored(to.0, to.1, &Ty { complex: true, ..Ty::new(vec![n, m], Class::Double) });
+        }
+        let y = Num { class, base: if class == Class::Double { y.base.clone() } else { None }, ..y };
+        if d == 0 { y } else { self.turn(&y) }
+    }
     pub(super) fn builtin(&mut self, name: &str, a: Vec<V>, nout: usize) -> R<Option<Vec<V>>> {
         let listed = |l: &str| l.contains(&format!(" {name} "));
         // Constants are computed right away.
@@ -215,6 +262,7 @@ impl Tr<'_, '_> {
                     }
                     V::Struct(_) => StructArr::from_pairs(vec![("a", 0.0.into())]).into(),
                     V::Str(s) => (**s).into(),
+                    V::Cell(d, c) => Arr::new(d.clone(), vec![Value::empty(); c.len()]).into(),
                     _ => return self.fail(&format!("'{name}' does not work on a function here.")),
                 });
             }
@@ -312,6 +360,9 @@ impl Tr<'_, '_> {
             ("angle" | "arg" | "phase", Some(n)) => {
                 let (x, y) = (n.num(), n.dim());
                 Num::new(n.dims.clone(), Class::Double, Rc::new(move |k| format!("atan2({}, {})", y(k), x(k))))
+            }
+            ("complex", Some(x)) if a.len() == 1 => {
+                if x.im.is_some() { x } else { Num { im: Some(Rc::new(|_| "0.0".into())), base: None, konst: None, plain: false, pos: false, aff: None, ..x } }
             }
             ("complex", Some(x)) if a.len() == 2 => {
                 let y = self.one(&a, 1)?;
@@ -516,8 +567,12 @@ impl Tr<'_, '_> {
                     Some(V::Num(n)) => n.value().unwrap_or(0.0),
                     _ => 0.0,
                 };
+                if !x.vector() && kind == 2.0 {
+                    let s = self.singular(&x, None)?;
+                    return Ok(Some(vec![V::Num(s)]));
+                }
                 if !x.vector() && kind != 3.0 {
-                    return self.fail("only the 'fro' norm of a matrix is supported in generated code.");
+                    return self.fail("only the 2-norm and the 'fro' norm of a matrix are supported in generated code.");
                 }
                 let x = Num { dims: vec![x.len(), 1], ..self.once(&x) };
                 let f = x.num();
@@ -527,6 +582,22 @@ impl Tr<'_, '_> {
                     v if v == f64::INFINITY => self.reduce(&x, 0, Class::Double, "real_T most = 0.0;\n", |k, _| format!("most = fmax(most, fabs({}));\n", f(k)), |_| "most".into()),
                     _ => return self.fail("this norm is not supported in generated code."),
                 }
+            }
+            ("pinv", Some(x)) if a.len() == 1 => {
+                self.real(&[&x])?;
+                if x.dims.len() > 2 || x.len() == 0 {
+                    return self.fail("'pinv' needs a matrix.");
+                }
+                let (m, n) = (x.dims[0], x.dims[1]);
+                if m * n == 1 {
+                    let x = self.once(&x);
+                    let f = x.num();
+                    return Ok(Some(vec![V::Num(Num::new(vec![1, 1], Class::Double, Rc::new(move |k| format!("({0} == 0.0 ? 0.0 : 1.0 / {0})", p(&f(k))))))]));
+                }
+                let c = self.unique("v1");
+                self.f.decls.push((c.clone(), format!("real_T {c}[{}];", m * n)));
+                self.singular(&x, Some(&c))?;
+                Self::stored(c, String::new(), &Ty::new(vec![n, m], Class::Double))
             }
             ("inv" | "det", Some(x)) => {
                 self.real(&[&x])?;
@@ -546,6 +617,59 @@ impl Tr<'_, '_> {
                     let r = Num::new(vec![1, 1], Class::Double, Rc::new(move |_| format!("rt_det({c}, {n})")));
                     self.tmp(&r)
                 }
+            }
+            ("fft" | "ifft", Some(x)) if a.len() < 4 => {
+                let len = match a.get(1) {
+                    Some(V::Num(n)) if n.len() == 0 => None,
+                    Some(V::Num(n)) => match n.value() {
+                        Some(v) if v >= 1.0 && v.fract() == 0.0 => Some(v as usize),
+                        _ => return self.fail(&format!("the length of '{name}' must be a constant.")),
+                    },
+                    Some(_) => return self.fail(&format!("options of '{name}' are not supported in generated code.")),
+                    None => None,
+                };
+                let d = self.along(&x, a.get(2))?;
+                if x.dims.len() > 2 || x.len() == 0 {
+                    return self.fail(&format!("'{name}' works on vectors and matrices here."));
+                }
+                self.fourier(&x, d, len, name == "ifft")
+            }
+            ("accumarray", Some(k)) if a.len() < 4 => {
+                // Counts, or sums of values, for one column of positions.
+                let v = if a.len() > 1 { self.one(&a, 1)? } else { let V::Num(n) = self.scalar(1.0) else { unreachable!() }; n };
+                self.real(&[&k, &v])?;
+                let Some(Value::Num(t)) = a.get(2).and_then(|v| self.known(v)) else { return self.fail("'accumarray' needs a constant size as its third argument here.") };
+                let n = t.re.first().copied().unwrap_or(0.0) as usize;
+                if !k.vector() || t.re.len() != 2 || t.re[1] != 1.0 || n == 0 || v.len() != 1 && v.len() != k.len() {
+                    return self.fail("'accumarray' is supported for one column of positions only.");
+                }
+                let c = self.unique("v1");
+                self.f.decls.push((c.clone(), if n == 1 { format!("real_T {c};") } else { format!("real_T {c}[{n}];") }));
+                let r = Self::stored(c, String::new(), &Ty::new(vec![n, 1], Class::Double));
+                let (f, g) = (k.num(), v.num());
+                let at = if n == 1 { format!("(void)rt_index({}, 1);\n{} += {};\n", f("i"), (r.re)("0"), g("i")) } else { format!("{} += {};\n", (r.re)(&format!("rt_index({}, {n})", f("i"))), g("i")) };
+                let b = looped(n, "i", &format!("{} = 0.0;\n", (r.re)("i"))) + &looped(k.len(), "i", &at);
+                self.emit(&b);
+                r
+            }
+            ("cellfun", None) if a.len() > 1 => {
+                let (V::Fun(f), Some(V::Cell(d, c))) = (&a[0], a.get(1)) else { return self.fail("'cellfun' needs a function handle and a cell array here.") };
+                let keep = match &a[2..] {
+                    [] => false,
+                    [V::Str(o), v] if o.eq_ignore_ascii_case("UniformOutput") => self.known(v).is_some_and(|v| !v.is_true().unwrap_or(true)),
+                    _ => return self.fail("'cellfun' works on one cell array here."),
+                };
+                let mut o = vec![];
+                for v in c.iter() {
+                    let r = self.apply(f, vec![v.clone()], 1)?.into_iter().next();
+                    let Some(r) = r else { return self.fail("the function gives no value.") };
+                    o.push(self.frozen(r)?);
+                }
+                if keep {
+                    return Ok(Some(vec![V::Cell(d.clone(), Rc::new(o))]));
+                }
+                let (h, w) = (d[0], d[1]);
+                return Ok(Some(vec![self.concat((0..h).map(|i| (0..w).map(|j| o[i + h * j].clone()).collect()).collect())?]));
             }
             ("polyval", Some(c)) if a.len() == 2 => {
                 let x = self.one(&a, 1)?;

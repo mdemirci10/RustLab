@@ -18,10 +18,10 @@ pub struct MaskForm {
 }
 /// The pages of the settings dialog, and the settings on each.
 const PAGES: [(&str, &[&str]); 6] = [
-    ("Solver", &["StartTime", "StopTime", "Solver", "FixedStep", "MaxStep", "InitialStep", "RelTol", "AbsTol", "MaxOrder", "ExtrapolationOrder", "ZeroCrossControl"]),
+    ("Solver", &["StartTime", "StopTime", "Solver", "FixedStep", "MaxStep", "InitialStep", "RelTol", "AbsTol", "MaxOrder", "ExtrapolationOrder", "ZeroCrossControl", "SimulationMode"]),
     ("Data Import/Export", &["SimscapeLogType", "SimscapeLogName", "LoadExternalInput", "ExternalInput", "LoadInitialState", "InitialState", "SaveState", "SaveFormat", "SignalLogging", "SignalLoggingName"]),
     ("Diagnostics", &["AlgebraicLoopMsg", "UnconnectedInputMsg"]),
-    ("Code Generation", &["SystemTargetFile", "GenCodeOnly"]),
+    ("Code Generation", &["TargetLang", "SystemTargetFile", "GenCodeOnly", "ExtMode", "ExtModeHost", "ExtModePort", "ExtModeRealTime"]),
     ("Model Workspace", &["ModelWorkspaceCode", "ParameterArgumentNames"]),
     ("Callbacks", &["PreLoadFcn", "PostLoadFcn", "InitFcn", "StartFcn", "StopFcn", "CloseFcn", "Description"]),
 ];

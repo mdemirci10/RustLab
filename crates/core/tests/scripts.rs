@@ -5,7 +5,7 @@ use std::path::Path;
 fn script(name: &str) {
     // Some of them change the folder of the whole process, so they run while no other does.
     static FOLDER: std::sync::RwLock<()> = std::sync::RwLock::new(());
-    let alone = ["t_files.m", "t_slx.m", "t_codegen.m", "t_models.m"].contains(&name);
+    let alone = ["t_files.m", "t_slx.m", "t_codegen.m", "t_accel.m", "t_external.m", "t_models.m"].contains(&name);
     let _alone = alone.then(|| FOLDER.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!alone).then(|| FOLDER.read().unwrap_or_else(|e| e.into_inner()));
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts").join(name);
@@ -37,5 +37,5 @@ scripts!(control, signal, stats, optim, imaging);
 scripts!(slx, blocks, types, addons, physics, physics_parts, physics_three, physics_solver, physics_fluids, physics_drive, physics_bodies, physics_lines);
 scripts!(charts, charts2, charts3, charts4, vision, excel, objects);
 scripts!(control2, signal2, learn, optim2, comm2, deep);
-scripts!(ui, mex, sfun, codegen);
+scripts!(ui, mex, sfun, codegen, accel, external);
 scripts!(aero, radar);

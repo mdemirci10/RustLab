@@ -5,7 +5,7 @@ use super::Block;
 use crate::builtins::mex::block::{get, put, Data, Do, Instance, Offer};
 use crate::interp::Interp;
 use crate::value::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Data types in the order of `simstruc.h`.
 const TYPES: [Class; 9] = [Class::Double, Class::Single, Class::Int8, Class::UInt8, Class::Int16, Class::UInt16, Class::Int32, Class::UInt32, Class::Logical];
@@ -15,26 +15,32 @@ fn unset() -> f64 {
     f64::from_bits(1)
 }
 
-struct Compiled {
+pub(in crate::sim) struct Compiled {
     b: Instance,
+    pub file: PathBuf,
+    pub params: Vec<Value>,
+    /// What was offered to it, in order: what, port, size, data type, complex.
+    pub offers: Vec<(i32, usize, Vec<usize>, i32, bool)>,
+    /// It has mdlUpdate.
+    pub updates: bool,
     /// Sample time and offset of each task.
-    tasks: Vec<(f64, f64)>,
+    pub tasks: Vec<(f64, f64)>,
     outs: Option<Ty>,
     /// The inputs that decided the sizes, and the class of each port.
-    seen: Vec<Ty>,
+    pub seen: Vec<Ty>,
     classes: Vec<Class>,
-    out_types: Vec<(Class, usize, bool)>,
-    nx: usize,
+    pub out_types: Vec<(Class, usize, bool)>,
+    pub nx: usize,
     crossings: bool,
     marks: Vec<f64>,
     begun: bool,
     /// The states start anew.
     anew: bool,
-    calls: bool,
+    pub calls: bool,
     /// Next hit of a variable sample time.
     next: f64,
     stop: f64,
-    step: Option<f64>,
+    pub step: Option<f64>,
 }
 /// Times of the simulation that S-functions may ask for.
 pub struct Span {
@@ -45,7 +51,7 @@ pub struct Span {
 /// The kernel, its rate, and further rates at which it has to run.
 pub fn block(it: &mut Interp, file: &Path, params: Vec<Value>, b: &Block, path: &str, span: Span) -> R<(Boxed, Rate, Vec<Rate>)> {
     let e = |e: MError| from(path, e);
-    let mut s = Instance::new(it, file, path, params).map_err(e)?;
+    let mut s = Instance::new(it, file, path, params.clone()).map_err(e)?;
     s.run(it, Do::SampleTimes).map_err(e)?;
     let bad = |m: String| err_id("Simulink:SFunctions:SampleTime", format!("Error in '{path}': {m}"));
     let have = (s.num(get::INPUTS, 0) as usize, s.num(get::OUTPUTS, 0) as usize);
@@ -72,7 +78,8 @@ pub fn block(it: &mut Interp, file: &Path, params: Vec<Value>, b: &Block, path: 
     let more = if many { tasks.iter().filter_map(every).collect() } else { vec![] };
     let calls = s.num(get::CALLS, 0) != 0.0;
     let crossings = s.has(Do::Crossings);
-    Ok((Box::new(Compiled { b: s, tasks, outs: None, seen: vec![], classes: vec![], out_types: vec![], nx: 0, crossings, marks: vec![], begun: false, anew: false, calls, next: f64::NEG_INFINITY, stop: span.stop, step: span.step }), rate, more))
+    let updates = s.has(Do::Update);
+    Ok((Box::new(Compiled { b: s, file: file.into(), params, offers: vec![], updates, tasks, outs: None, seen: vec![], classes: vec![], out_types: vec![], nx: 0, crossings, marks: vec![], begun: false, anew: false, calls, next: f64::NEG_INFINITY, stop: span.stop, step: span.step }), rate, more))
 }
 pub fn ports(it: &mut Interp, file: &Path, params: Vec<Value>, path: &str) -> R<(usize, usize)> {
     let s = Instance::new(it, file, path, params)?;
@@ -80,6 +87,14 @@ pub fn ports(it: &mut Interp, file: &Path, params: Vec<Value>, path: &str) -> R<
 }
 
 impl Compiled {
+    /// Width of an input, and whether it is held as pairs of real and imaginary parts.
+    pub fn width(&self, k: usize) -> (usize, bool) {
+        (self.b.num(get::WIDTH, k) as usize, self.b.num(get::COMPLEX, k) > 0.0)
+    }
+    fn offer(&mut self, it: &mut Interp, what: Offer, port: usize, d: &[usize], ty: i32, complex: bool) -> R<()> {
+        self.offers.push((what as i32, port, d.to_vec(), ty, complex));
+        self.b.offer(it, what, port, d, ty, complex)
+    }
     fn variable(&self) -> bool {
         self.tasks[0].0 == -2.0
     }
@@ -132,7 +147,7 @@ impl Compiled {
             let Some(id) = TYPES.iter().position(|c| *c == t.class) else { return err(format!("an S-function cannot take signals of the class {}.", t.class.name())) };
             if num(self, get::WIDTH, k) < 0 {
                 let d = if expands && t.numel() == 1 { widest.clone() } else { t.dims.clone() };
-                self.b.offer(it, Offer::In, k, &d, 0, false)?;
+                self.offer(it, Offer::In, k, &d, 0, false)?;
                 any = any.or(Some(d));
             }
             let w = num(self, get::WIDTH, k);
@@ -140,7 +155,7 @@ impl Compiled {
                 return clash(format!("input {} has width {}, but the S-function needs {w}.", k + 1, t.numel()));
             }
             if num(self, get::TYPE, k) < 0 {
-                self.b.offer(it, Offer::InType, k, &[], id as i32, false)?;
+                self.offer(it, Offer::InType, k, &[], id as i32, false)?;
                 kind = kind.or(Some(id));
             }
             let want = num(self, get::TYPE, k);
@@ -149,7 +164,7 @@ impl Compiled {
                 return err_id("Simulink:Engine:DataType", format!("input {} has the data type {}, but the S-function needs {}. Put a Data Type Conversion block in front.", k + 1, name(id as i32), name(want)));
             }
             if num(self, get::COMPLEX, k) < 0 {
-                self.b.offer(it, Offer::InComplex, k, &[], 0, t.complex)?;
+                self.offer(it, Offer::InComplex, k, &[], 0, t.complex)?;
                 complex = complex.or(Some(t.complex));
             }
             if t.complex && num(self, get::COMPLEX, k) <= 0 {
@@ -160,21 +175,21 @@ impl Compiled {
         let no = self.b.num(get::OUTPUTS, 0) as usize;
         let open = |s: &Self, w: i32| (0..no).any(|k| num(s, w + get::OUT, k) < 0);
         if open(self, get::WIDTH) {
-            self.b.offer(it, Offer::Defaults, 0, &widest, 0, false)?;
+            self.offer(it, Offer::Defaults, 0, &widest, 0, false)?;
         }
         if open(self, get::TYPE) {
-            self.b.offer(it, Offer::DefaultTypes, 0, &[], 0, false)?;
+            self.offer(it, Offer::DefaultTypes, 0, &[], 0, false)?;
         }
         for k in 0..no {
             if num(self, get::WIDTH + get::OUT, k) < 0 {
                 let d = any.clone().unwrap_or(widest.clone());
-                self.b.offer(it, Offer::Out, k, &if expands { widest.clone() } else { d }, 0, false)?;
+                self.offer(it, Offer::Out, k, &if expands { widest.clone() } else { d }, 0, false)?;
             }
             if num(self, get::TYPE + get::OUT, k) < 0 {
-                self.b.offer(it, Offer::OutType, k, &[], kind.unwrap_or(0) as i32, false)?;
+                self.offer(it, Offer::OutType, k, &[], kind.unwrap_or(0) as i32, false)?;
             }
             if num(self, get::COMPLEX + get::OUT, k) < 0 {
-                self.b.offer(it, Offer::OutComplex, k, &[], 0, complex.unwrap_or(false))?;
+                self.offer(it, Offer::OutComplex, k, &[], 0, complex.unwrap_or(false))?;
             }
         }
         self.outs = self.out_ty()?;
@@ -279,6 +294,9 @@ impl Compiled {
     }
 }
 impl Kernel for Compiled {
+    fn compiled(&self) -> Option<&Compiled> {
+        Some(self)
+    }
     fn ty(&mut self, it: &mut Interp, u: &[Option<&Ty>]) -> R<Option<Ty>> {
         if self.outs.is_none() {
             match u.iter().copied().collect::<Option<Vec<_>>>() {

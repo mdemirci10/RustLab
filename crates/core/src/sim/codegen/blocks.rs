@@ -66,8 +66,11 @@ impl Gen<'_> {
         let kind = self.kind(i);
         let kind = kind.as_str();
         let ni = nd.ins.len();
+        if let Some(k) = k.compiled() {
+            return self.sfunction(i, k);
+        }
         if ["S-Function", "M-S-Function"].contains(&kind) {
-            return self.fail(i, "S-functions are not supported in generated code. Use a MATLAB Function block or blocks of the library.");
+            return self.fail(i, "S-functions in the MATLAB language are not supported in generated code. Use a MATLAB Function block or blocks of the library.");
         }
         if nd.src.is_none() {
             return self.fail(i, "physical networks are not supported in generated code. The block belongs to one; build the model from ordinary blocks instead.");
@@ -77,9 +80,6 @@ impl Gen<'_> {
         }
         if kind == "MATLABSystem" {
             return self.fail(i, "System objects are not supported in generated code. Use a MATLAB Function block.");
-        }
-        if k.pace() != 1.0 {
-            return self.fail(i, &format!("a block of type '{kind}' that gives outputs at another rate than its inputs is not supported in generated code."));
         }
         if let Some(m) = k.chart() {
             return crate::sim::chart_run::code::block(self, i, m);
