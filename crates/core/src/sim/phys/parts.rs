@@ -1,5 +1,5 @@
 //! The equations of each physical block.
-use super::net::{Net, Src};
+use super::net::{Net, Src, Terms};
 use super::units::{unit, Dims};
 use super::{Dom, Part};
 use crate::value::{err_id, R};
@@ -18,6 +18,8 @@ pub struct Found {
     pub pins: Vec<usize>,
     /// The node that leads a signal in or out.
     pub node: Option<usize>,
+    /// What turns the subsystem around it on and off.
+    pub gate: Option<usize>,
 }
 impl Found {
     pub fn fail<T>(&self, m: &str) -> R<T> {
@@ -27,6 +29,13 @@ impl Found {
         match self.num.get(n).map(|v| v.as_slice()) {
             Some([x]) if x.is_finite() => Ok(*x),
             _ => self.fail(&format!("the parameter '{n}' must be a finite scalar.")),
+        }
+    }
+    /// A setting that may be infinite.
+    pub fn any(&self, n: &str) -> R<f64> {
+        match self.num.get(n).map(|v| v.as_slice()) {
+            Some([x]) if *x > 0.0 => Ok(*x),
+            _ => self.fail(&format!("the parameter '{n}' must be a positive scalar.")),
         }
     }
     pub fn pos(&self, n: &str) -> R<f64> {
@@ -40,8 +49,11 @@ impl Found {
     pub fn is(&self, n: &str, v: &str) -> bool {
         self.text.get(n).is_some_and(|x| x == v)
     }
+    pub fn text(&self, n: &str) -> &str {
+        self.text.get(n).map_or("", |s| s)
+    }
     /// Initial value of a state, and how firmly it is meant.
-    fn init(&self, n: &str) -> R<(f64, u8)> {
+    pub fn init(&self, n: &str) -> R<(f64, u8)> {
         let used = !self.is(&format!("{n}_specify"), "off");
         let v = self.v(n)?;
         let rank = match self.text.get(&format!("{n}_priority")).map(|s| s.as_str()) {
@@ -57,10 +69,11 @@ impl Found {
 }
 /// One point where ports meet.
 pub struct Point {
-    pub var: usize,
+    /// Its values: one, or several for three phases, a gas or a vector signal.
+    pub vars: Vec<usize>,
     pub dom: Dom,
-    /// What flows out of it.
-    pub flow: Vec<(usize, f64)>,
+    /// What flows out of it, for each value.
+    pub flow: Vec<Terms>,
     /// The block whose signal it carries.
     pub driver: Option<usize>,
     pub count: usize,
@@ -69,24 +82,18 @@ pub struct Asm<'a> {
     pub net: &'a mut Net,
     pub points: &'a mut HashMap<usize, Point>,
     pub f: &'a Found,
-    /// Inputs of the network so far: the nodes they come from.
-    pub ins: &'a mut Vec<usize>,
+    /// Inputs of the network so far: the nodes they come from, and the elements before each.
+    pub ins: &'a mut Vec<(usize, usize)>,
+    pub fluid: super::fluid::Fluid,
 }
 /// How the ports of a block share circuits, for finding ones without a reference.
 /// Each entry is a group of ports; `true` marks one that has a fixed point of its own.
 pub fn circuits(part: &Part) -> Vec<(Vec<usize>, bool)> {
-    let doms: Vec<Dom> = part.left.iter().chain(part.right).map(|p| p.1).collect();
-    let all: Vec<usize> = (0..doms.len()).filter(|i| !matches!(doms[*i], Dom::Signal | Dom::Any)).collect();
-    match part.kind {
-        "IdealTransformer" | "MutualInductor" | "Gyrator" => vec![(vec![0, 1], false), (vec![2, 3], false)],
-        "OpAmp" => vec![(vec![0, 1], false), (vec![2], true)],
-        "RotationalElectromechanicalConverter" | "TranslationalElectromechanicalConverter" => vec![(vec![0, 1], false), (vec![2, 3], false)],
-        "HydroMechanicalConverter" => vec![(vec![0], true), (vec![1, 2], false)],
-        "WheelAndAxle" => vec![(vec![0, 1], false)],
-        "ElectricalReference" | "TranslationalReference" | "RotationalReference" | "ThermalReference" | "HydraulicReference" | "Mass" | "Inertia" | "ThermalMass" | "HydraulicChamber" | "HydraulicTank" => vec![(all, true)],
-        _ if all.is_empty() => vec![],
-        _ => vec![(all, false)],
+    if !part.nets.is_empty() {
+        return part.nets.iter().map(|n| (n.0.to_vec(), n.1)).collect();
     }
+    let all: Vec<usize> = part.left.iter().chain(part.right).enumerate().filter(|p| !matches!(p.1.dom, Dom::Signal | Dom::Any)).map(|p| p.0).collect();
+    if all.is_empty() { vec![] } else { vec![(all, false)] }
 }
 
 const GRAVITY: f64 = 9.81;
@@ -95,24 +102,45 @@ pub fn dims(u: &str) -> Dims {
 }
 impl Asm<'_> {
     /// The value at port `k`.
-    fn at(&self, k: usize) -> usize {
-        self.points[&self.f.pins[k]].var
+    pub fn at(&self, k: usize) -> usize {
+        self.points[&self.f.pins[k]].vars[0]
     }
-    fn wired(&self, k: usize) -> bool {
+    /// Element `j` of port `k`; a scalar stands for a vector of any length.
+    pub fn el(&self, k: usize, j: usize) -> usize {
+        let v = &self.points[&self.f.pins[k]].vars;
+        v[if v.len() == 1 { 0 } else { j }]
+    }
+    pub fn wide(&self, k: usize) -> usize {
+        self.points[&self.f.pins[k]].vars.len()
+    }
+    pub fn wired(&self, k: usize) -> bool {
         self.points[&self.f.pins[k]].count > 1
     }
     /// `i` flows into the block at port `k`.
-    fn draw(&mut self, k: usize, i: usize, sign: f64) {
-        self.points.get_mut(&self.f.pins[k]).unwrap().flow.push((i, sign));
+    pub fn draw(&mut self, k: usize, i: usize, sign: f64) {
+        self.draw_el(k, 0, i, sign);
     }
-    fn flow(&mut self, k: usize, name: &str) -> usize {
+    pub fn draw_el(&mut self, k: usize, j: usize, i: usize, sign: f64) {
+        self.points.get_mut(&self.f.pins[k]).unwrap().flow[j].push((i, sign));
+    }
+    /// A point inside the block.
+    pub fn inner(&mut self, name: &str, unit: &str) -> usize {
+        self.net.var(name, dims(unit))
+    }
+    /// The difference of two values as an unknown of its own.
+    pub fn across(&mut self, a: usize, b: usize, name: &str) -> usize {
+        let v = self.net.var(name, self.net.vars[a].dims);
+        self.net.row(&[(v, 1.0), (a, -1.0), (b, 1.0)]);
+        v
+    }
+    pub fn flow(&mut self, k: usize, name: &str) -> usize {
         let d = self.points[&self.f.pins[k]].dom.pair().3;
         let i = self.net.var(name, dims(d));
         self.draw(k, i, 1.0);
         i
     }
     /// Difference between ports `a` and `b`, and the flow from `a` to `b` through the block.
-    fn branch(&mut self, a: usize, b: usize, tag: &str) -> (usize, usize) {
+    pub fn branch(&mut self, a: usize, b: usize, tag: &str) -> (usize, usize) {
         let p = self.points[&self.f.pins[a]].dom.pair();
         let v = self.net.var(&format!("{}{tag}", p.0), dims(p.1));
         self.net.row(&[(v, 1.0), (self.at(a), -1.0), (self.at(b), 1.0)]);
@@ -170,25 +198,27 @@ impl Asm<'_> {
     }
     /// The derivatives an incoming signal can offer depend on how it is handled.
     fn input(&mut self) -> R<()> {
-        let s = self.at(0);
         let (a, b) = (self.f.v("#factor")?, self.f.v("#offset")?);
-        let k = self.ins.len();
-        self.ins.push(self.f.node.unwrap());
+        let k = self.ins.last().map_or(0, |i| i.1);
+        self.ins.push((self.f.node.unwrap(), k + self.wide(0)));
         let steps = self.f.is("FilteringAndDerivatives", "zero");
-        let src = self.net.source(Src::In { k, steps });
-        if !self.f.is("FilteringAndDerivatives", "filter") {
-            self.net.row_with(&[(s, 1.0)], &[(src, -a)], -b);
-            return Ok(());
+        for j in 0..self.wide(0) {
+            let s = self.el(0, j);
+            let src = self.net.source(Src::In { k: k + j, steps });
+            if !self.f.is("FilteringAndDerivatives", "filter") {
+                self.net.row_with(&[(s, 1.0)], &[(src, -a)], -b);
+                continue;
+            }
+            let tau = self.f.pos("InputFilterTimeConstant")?;
+            let mut from = self.net.var("u", [0; 5]);
+            self.net.row_with(&[(from, 1.0)], &[(src, -a)], -b);
+            for i in 0..if self.f.is("SimscapeFilterOrder", "2") { 2 } else { 1 } {
+                let x = self.net.var(&format!("filter{}", i + 1), [0; 5]);
+                self.net.state(x, &[(from, 1.0 / tau), (x, -1.0 / tau)], 0.0, 4);
+                from = x;
+            }
+            self.net.row(&[(s, 1.0), (from, -1.0)]);
         }
-        let tau = self.f.pos("InputFilterTimeConstant")?;
-        let mut from = self.net.var("u", [0; 5]);
-        self.net.row_with(&[(from, 1.0)], &[(src, -a)], -b);
-        for i in 0..if self.f.is("SimscapeFilterOrder", "2") { 2 } else { 1 } {
-            let x = self.net.var(&format!("filter{}", i + 1), [0; 5]);
-            self.net.state(x, &[(from, 1.0 / tau), (x, -1.0 / tau)], 0.0, 4);
-            from = x;
-        }
-        self.net.row(&[(s, 1.0), (from, -1.0)]);
         Ok(())
     }
     pub fn add(&mut self) -> R<()> {
@@ -423,7 +453,7 @@ impl Asm<'_> {
             "RadiativeHeatTransfer" => {
                 let i = self.branch(0, 1, "").1;
                 let k = f.nonneg("rad_tr_coeff")? * f.nonneg("area")?;
-                self.net.law(&[self.points[&f.pins[0]].var, self.points[&f.pins[1]].var, i], move |x, _, g| {
+                self.net.law(&[self.at(0), self.at(1), i], move |x, _, g| {
                     (g[0], g[1], g[2]) = (-4.0 * k * x[0].powi(3), 4.0 * k * x[1].powi(3), 1.0);
                     x[2] - k * (x[0].powi(4) - x[1].powi(4))
                 });
@@ -464,28 +494,61 @@ impl Asm<'_> {
                 self.net.row(&[(q, 1.0), (v, -a)]);
                 self.net.row(&[(i, 1.0), (self.at(0), a)]);
             }
-            "PSConstant" => self.net.row_with(&[(self.at(n), 1.0)], &[], -f.v("constant")?),
-            "PSGain" => self.net.row(&[(self.at(1), 1.0), (self.at(0), -f.v("gain")?)]),
-            "PSAdd" => self.net.row(&[(self.at(2), 1.0), (self.at(0), -1.0), (self.at(1), -1.0)]),
-            "PSSubtract" => self.net.row(&[(self.at(2), 1.0), (self.at(0), -1.0), (self.at(1), 1.0)]),
+            k if k.starts_with("PS") => {
+                for j in 0..self.wide(n) {
+                    self.signal(k, n, j)?;
+                }
+            }
+            // Bodies get their equations all at once, in `body`.
+            _ if f.part.left.iter().chain(f.part.right).any(|p| p.dom == Dom::Frame) => {}
+            k => {
+                if !self.semi(k)? && !self.three(k)? && !self.fluids(k)? && !self.driveline(k)? {
+                    return f.fail(&format!("blocks of type '{k}' are not supported."));
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Element `j` of the output, at port `n`, of a block that works element by element.
+    fn signal(&mut self, k: &str, n: usize, j: usize) -> R<()> {
+        let f = self.f;
+        let own = |q: &str| -> R<f64> {
+            match f.num[q].as_slice() {
+                [x] => Ok(*x),
+                v if v.len() == self.wide(n) => Ok(v[j]),
+                _ => f.fail(&format!("the parameter '{q}' must be a scalar or have an element for each signal.")),
+            }
+        };
+        let (o, a, b) = (self.el(n, j), if n > 0 { self.el(0, j) } else { 0 }, if n > 1 { self.el(1, j) } else { 0 });
+        match k {
+            "PSConstant" => {
+                let c = own("constant")?;
+                self.net.row_with(&[(o, 1.0)], &[], -c);
+            }
+            "PSGain" => {
+                let c = own("gain")?;
+                self.net.row(&[(o, 1.0), (a, -c)]);
+            }
+            "PSAdd" => self.net.row(&[(o, 1.0), (a, -1.0), (b, -1.0)]),
+            "PSSubtract" => self.net.row(&[(o, 1.0), (a, -1.0), (b, 1.0)]),
             "PSProduct" => {
-                self.net.law(&[self.points[&f.pins[0]].var, self.points[&f.pins[1]].var, self.points[&f.pins[2]].var], |x, _, g| {
+                self.net.law(&[a, b, o], |x, _, g| {
                     (g[0], g[1], g[2]) = (-x[1], -x[0], 1.0);
                     x[2] - x[0] * x[1]
                 });
             }
             "PSDivide" => {
-                self.net.law(&[self.points[&f.pins[0]].var, self.points[&f.pins[1]].var, self.points[&f.pins[2]].var], |x, _, g| {
+                self.net.law(&[a, b, o], |x, _, g| {
                     (g[0], g[1], g[2]) = (-1.0 / x[1], x[0] / (x[1] * x[1]), 1.0);
                     x[2] - x[0] / x[1]
                 });
             }
             "PSSaturation" => {
-                let (lo, hi) = (f.v("lower_limit")?, f.v("upper_limit")?);
+                let (lo, hi) = (own("lower_limit")?, own("upper_limit")?);
                 if lo > hi {
                     return f.fail("the lower limit must not exceed the upper limit.");
                 }
-                self.net.law(&[self.points[&f.pins[0]].var, self.points[&f.pins[1]].var], move |x, p, g| {
+                self.net.law(&[a, o], move |x, p, g| {
                     (g[0], g[1]) = (if p == 1 { -1.0 } else { 0.0 }, 1.0);
                     x[1] - match p {
                         0 => lo,
@@ -503,21 +566,27 @@ impl Asm<'_> {
                     return f.fail("the input vector must increase and match the table of outputs.");
                 }
                 let far = f.is("extrap_method", "Linear");
-                self.net.law(&[self.points[&f.pins[0]].var, self.points[&f.pins[1]].var], move |u, _, g| {
-                    let i = x.partition_point(|v| *v <= u[0]).clamp(1, x.len() - 1);
-                    let k = (y[i] - y[i - 1]) / (x[i] - x[i - 1]);
-                    let c = if far { u[0] } else { u[0].clamp(x[0], x[x.len() - 1]) };
-                    (g[0], g[1]) = (if c == u[0] { -k } else { 0.0 }, 1.0);
-                    u[1] - (y[i - 1] + k * (c - x[i - 1]))
+                self.net.law(&[a, o], move |u, _, g| {
+                    let (v, k) = along(&x, &y, u[0], far);
+                    (g[0], g[1]) = (-k, 1.0);
+                    u[1] - v
                 });
             }
             "PSIntegrator" => {
+                let c = own("x0")?;
                 let x = self.net.var("x", [0; 5]);
-                self.net.state(x, &[(self.points[&f.pins[0]].var, 1.0)], f.v("x0")?, 4);
-                self.net.row(&[(self.at(1), 1.0), (x, -1.0)]);
+                self.net.state(x, &[(a, 1.0)], c, 4);
+                self.net.row(&[(o, 1.0), (x, -1.0)]);
             }
             k => return f.fail(&format!("blocks of type '{k}' are not supported.")),
         }
         Ok(())
     }
+}
+/// A table at `u`, and its slope there. Beyond the ends it goes on, or stays level.
+pub fn along(x: &[f64], y: &[f64], u: f64, far: bool) -> (f64, f64) {
+    let i = x.partition_point(|v| *v <= u).clamp(1, x.len() - 1);
+    let k = (y[i] - y[i - 1]) / (x[i] - x[i - 1]);
+    let c = if far { u } else { u.clamp(x[0], x[x.len() - 1]) };
+    (y[i - 1] + k * (c - x[i - 1]), if c == u { k } else { 0.0 })
 }

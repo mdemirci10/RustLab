@@ -7,6 +7,7 @@
 //! equations. What remains is x' = f(t, x, u), with a small system for the laws inside.
 use super::units::Dims;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// A value that changes with time from outside the equations.
 #[derive(Clone, Debug)]
@@ -14,6 +15,8 @@ pub enum Src {
     Sine { amp: f64, w: f64, phase: f64 },
     /// An input of the network; whether it may be taken as constant between steps.
     In { k: usize, steps: bool },
+    /// Something the network remembers: whether a thyristor has fired, or a breaker is open.
+    Flag { k: usize },
 }
 pub type Terms = Vec<(usize, f64)>;
 /// `sum(terms) + sum(sources) + c = 0`
@@ -46,6 +49,16 @@ pub struct Law {
     pub marks: Option<Marks>,
     pub at: usize,
 }
+type Next = Box<dyn Fn(&[f64], f64, f64) -> f64>;
+/// A value that changes only at steps of the simulation, by a rule: the values it looks at,
+/// itself and the time give the new one.
+pub struct Flag {
+    pub vars: Vec<usize>,
+    pub init: f64,
+    pub next: Next,
+    /// Values whose change of sign may change it.
+    pub marks: Option<Marks>,
+}
 pub struct Var {
     pub name: String,
     pub dims: Dims,
@@ -58,6 +71,7 @@ pub struct Net {
     pub states: Vec<State>,
     pub laws: Vec<Law>,
     pub srcs: Vec<Src>,
+    pub flags: Vec<Flag>,
     /// Names of the parts, for messages.
     pub parts: Vec<String>,
 }
@@ -89,6 +103,13 @@ impl Net {
     pub fn law(&mut self, vars: &[usize], f: impl Fn(&[f64], u32, &mut [f64]) -> f64 + 'static) -> &mut Law {
         self.laws.push(Law { vars: vars.to_vec(), f: Box::new(f), piece: None, marks: None, at: self.parts.len().saturating_sub(1) });
         self.laws.last_mut().unwrap()
+    }
+    /// Remember something. What comes back can be used like any other unknown.
+    pub fn flag(&mut self, vars: &[usize], init: f64, next: impl Fn(&[f64], f64, f64) -> f64 + 'static, marks: impl Fn(&[f64], &mut dyn FnMut(f64)) + 'static) -> usize {
+        self.flags.push(Flag { vars: vars.to_vec(), init, next: Box::new(next), marks: Some(Box::new(marks)) });
+        let (s, v) = (self.source(Src::Flag { k: self.flags.len() - 1 }), self.var("flag", [0; 5]));
+        self.row_with(&[(v, 1.0)], &[(s, -1.0)], 0.0);
+        v
     }
     pub fn source(&mut self, s: Src) -> usize {
         self.srcs.push(s);
@@ -141,6 +162,7 @@ fn dot(s: &Sum, w: &[f64]) -> f64 {
 
 /// The network after elimination: everything as sums over
 /// `[states, unknowns of the laws, sources and two derivatives of each, 1]`.
+#[derive(Clone)]
 pub struct Solver {
     pub nx: usize,
     nq: usize,
@@ -151,9 +173,16 @@ pub struct Solver {
     dx: Vec<Sum>,
     /// Every unknown of the network.
     vars: Vec<Sum>,
-    laws: Vec<(Law, Vec<Sum>)>,
+    laws: Vec<(Rc<Law>, Vec<Sum>)>,
+    /// What the network remembers: rules, what they look at, and the present values.
+    flags: Vec<(Rc<Flag>, Vec<Sum>)>,
+    held: Vec<f64>,
     /// Inputs that matter for each unknown of the laws.
     reach: Vec<BTreeSet<usize>>,
+    /// Sources stand still, as in a steady state.
+    still: bool,
+    /// The states after an implicit step, if the network takes its own.
+    now: Vec<Sum>,
     // The point computed last.
     w: Vec<f64>,
     pieces: Vec<u32>,
@@ -246,7 +275,7 @@ impl Net {
                 } else if *k < nz + 2 * ns {
                     let j = (k - nz) % ns;
                     match &w.net.srcs[j] {
-                        Src::Sine { .. } | Src::In { steps: true, .. } => d = add(&d, 1.0, &vec![(k + ns, *a)]),
+                        Src::Sine { .. } | Src::Flag { .. } | Src::In { steps: true, .. } => d = add(&d, 1.0, &vec![(k + ns, *a)]),
                         Src::In { k, .. } => return Err(Fault::Slope(*k, who.into_iter().collect())),
                     }
                 } else if *k < one {
@@ -280,11 +309,16 @@ impl Net {
         let vars: Vec<Sum> = (0..nz).map(|k| done.get(&k).map_or_else(|| vec![(col[k], 1.0)], &map)).collect();
         let dx = kept.iter().map(|i| self.states[*i].rhs.iter().fold(vec![], |s, (k, a)| add(&s, *a, &vars[*k]))).collect();
         let x0: Vec<f64> = kept.iter().map(|i| self.states[*i].init).collect();
-        let laws: Vec<(Law, Vec<Sum>)> = self.laws.into_iter().map(|l| {
+        let laws: Vec<(Rc<Law>, Vec<Sum>)> = self.laws.into_iter().map(|l| {
             let v = l.vars.iter().map(|k| vars[*k].clone()).collect();
-            (l, v)
+            (Rc::new(l), v)
         }).collect();
-        let mut s = Solver { nx, nq, srcs: self.srcs, kept, x0, dx, vars, laws, reach: vec![], w: vec![0.0; nx + nq + 3 * ns + 1], pieces: vec![], fresh: false };
+        let flags: Vec<(Rc<Flag>, Vec<Sum>)> = self.flags.into_iter().map(|f| {
+            let v = f.vars.iter().map(|k| vars[*k].clone()).collect();
+            (Rc::new(f), v)
+        }).collect();
+        let held = flags.iter().map(|f| f.0.init).collect();
+        let mut s = Solver { nx, nq, flags, held, srcs: self.srcs, kept, x0, dx, vars, laws, reach: vec![], still: false, now: vec![], w: vec![0.0; nx + nq + 3 * ns + 1], pieces: vec![], fresh: false };
         *s.w.last_mut().unwrap() = 1.0;
         s.pieces = vec![0; nq];
         s.reach = s.coupling();
@@ -338,7 +372,104 @@ fn lu(a: &mut [f64], b: &mut [f64], n: usize) -> bool {
     b.iter().all(|v| v.is_finite())
 }
 
+/// How a step in time is taken by the network itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Step {
+    /// Backward Euler.
+    Euler,
+    Trapezoid,
+}
 impl Solver {
+    /// The same network after one implicit step of size `h`: what were states are now what
+    /// is known from the step before (see `carry`), and `now` gives the new states.
+    pub fn stepped(&self, h: f64, how: Step) -> Option<Solver> {
+        let (n, g) = (self.nx, if how == Step::Euler { h } else { h / 2.0 });
+        // x = p + g*(A*x + rest), so x = inv(1 - g*A)*(p + g*rest)
+        let mut m = vec![0.0; n * n];
+        let rest: Vec<Sum> = self.dx.iter().enumerate().map(|(i, d)| {
+            m[i * n + i] += 1.0;
+            d.iter().filter(|x| x.0 < n).for_each(|x| m[i * n + x.0] -= g * x.1);
+            let mut r: Sum = vec![(i, 1.0)];
+            r.extend(d.iter().filter(|x| x.0 >= n).map(|x| (x.0, x.1 * g)));
+            r
+        }).collect();
+        let mut now: Vec<Sum> = vec![vec![]; n];
+        for j in 0..n {
+            let mut e = vec![0.0; n];
+            e[j] = 1.0;
+            if !lu(&mut m.clone(), &mut e, n) {
+                return None;
+            }
+            (0..n).filter(|i| e[*i] != 0.0).for_each(|i| now[i] = add(&now[i], e[i], &rest[j]));
+        }
+        let put = |s: &Sum| s.iter().filter(|x| x.0 < n).fold(s.iter().filter(|x| x.0 >= n).copied().collect(), |o: Sum, (k, a)| add(&o, *a, &now[*k]));
+        let all = |v: &[Sum]| v.iter().map(put).collect::<Vec<_>>();
+        let mut s = self.clone();
+        s.vars = all(&self.vars);
+        s.dx = all(&self.dx);
+        s.laws = self.laws.iter().map(|(l, v)| (l.clone(), all(v))).collect();
+        s.flags = self.flags.iter().map(|(f, v)| (f.clone(), all(v))).collect();
+        s.now = now;
+        s.fresh = false;
+        s.reach = s.coupling();
+        Some(s)
+    }
+    /// The states after the step.
+    pub fn states(&self) -> Vec<f64> {
+        self.now.iter().map(|s| dot(s, &self.w)).collect()
+    }
+    /// What the next step has to know, from the states `x` at the present point.
+    pub fn carry(&self, x: Vec<f64>, h: f64, how: Step) -> Vec<f64> {
+        if how == Step::Euler { x } else { x.iter().zip(&self.dx).map(|(x, d)| x + h / 2.0 * dot(d, &self.w)).collect() }
+    }
+    /// Take over what `o` remembers and where its laws were.
+    pub fn follow(&mut self, o: &Solver) {
+        self.held = o.held.clone();
+        self.pieces = o.pieces.clone();
+        self.w[self.nx..self.nx + self.nq].copy_from_slice(&o.w[o.nx..o.nx + o.nq]);
+        self.fresh = false;
+    }
+    /// States at which nothing changes any more, with inputs and sources as they are at `t`.
+    /// Integrators whose input is zero keep their value. None if there are none.
+    pub fn steady(&mut self, t: f64, x: &[f64], u: &[f64]) -> Option<Vec<f64>> {
+        let (mut x, mut h) = (x.to_vec(), 1e-6);
+        self.still = true;
+        let mut found = None;
+        // Longer and longer steps of backward Euler; the last ones are Newton steps in effect.
+        let mut calm = 0;
+        for _ in 0..400 {
+            let mut s = self.stepped(h, Step::Euler)?;
+            s.follow(self);
+            let mut good = s.at(t, &x, u);
+            for _ in 0..50 {
+                if !good || !s.remember(t) {
+                    break;
+                }
+                s.fresh = false;
+                good = s.at(t, &x, u);
+            }
+            let new = if good { s.states() } else { vec![f64::NAN] };
+            if new.iter().any(|v| !v.is_finite()) {
+                h /= 8.0;
+                if h < 1e-15 {
+                    break;
+                }
+                continue;
+            }
+            let near = x.iter().zip(&new).all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-6));
+            self.follow(&s);
+            x = new;
+            calm = if near && h >= 1e8 { calm + 1 } else { 0 };
+            if calm == 2 {
+                found = Some(x);
+                break;
+            }
+            h = (h * 8.0).min(1e8);
+        }
+        self.still = false;
+        self.fresh = false;
+        found
+    }
     /// Inputs behind each unknown of the laws; laws that share an unknown share them.
     fn coupling(&self) -> Vec<BTreeSet<usize>> {
         let mut group: Vec<usize> = (0..self.nq).collect();
@@ -382,7 +513,7 @@ impl Solver {
     }
     /// Whether anything but inputs moves it.
     pub fn moves(&self) -> bool {
-        self.nx > 0 || self.srcs.iter().any(|s| matches!(s, Src::Sine { .. }))
+        self.nx > 0 || !self.flags.is_empty() || self.srcs.iter().any(|s| matches!(s, Src::Sine { .. }))
     }
     /// Move to a point. False if the laws have no solution that could be found.
     pub fn at(&mut self, t: f64, x: &[f64], u: &[f64]) -> bool {
@@ -397,9 +528,10 @@ impl Solver {
             let v = match s {
                 Src::Sine { amp, w, phase } => {
                     let (s, c) = (w * t + phase).sin_cos();
-                    [amp * s, amp * w * c, -amp * w * w * s]
+                    if self.still { [amp * s, 0.0, 0.0] } else { [amp * s, amp * w * c, -amp * w * w * s] }
                 }
                 Src::In { k, .. } => [u[*k], 0.0, 0.0],
+                Src::Flag { k } => [self.held[*k], 0.0, 0.0],
             };
             (0..3).for_each(|d| set(&mut self.w[nx + nq + d * ns + i], v[d]));
         }
@@ -526,6 +658,24 @@ impl Solver {
                 m(&v.iter().map(|s| dot(s, &self.w)).collect::<Vec<_>>(), push);
             }
         }
+        for (f, v) in &self.flags {
+            if let Some(m) = &f.marks {
+                m(&v.iter().map(|s| dot(s, &self.w)).collect::<Vec<_>>(), push);
+            }
+        }
+    }
+    pub fn recalls(&self) -> bool {
+        !self.flags.is_empty()
+    }
+    /// Apply the rules of what is remembered at the present point. True if anything changed.
+    pub fn remember(&mut self, t: f64) -> bool {
+        let mut moved = false;
+        for (k, (f, v)) in self.flags.iter().enumerate() {
+            let new = (f.next)(&v.iter().map(|s| dot(s, &self.w)).collect::<Vec<_>>(), self.held[k], t);
+            moved |= new != self.held[k];
+            self.held[k] = new;
+        }
+        moved
     }
     /// The parts whose laws cannot be solved for their unknowns at the present point.
     pub fn stuck(&self) -> Vec<usize> {

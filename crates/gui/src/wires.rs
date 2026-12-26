@@ -112,6 +112,9 @@ pub fn path_of(s: &System, l: &Line) -> Option<Vec<Pos2>> {
 pub fn path_of_wire(s: &System, w: &Wire) -> Option<Vec<Pos2>> {
     let (f, t) = (s.blocks.get(&w.a.0)?, s.blocks.get(&w.b.0)?);
     let (a, b) = (p2(f.conn_at(w.a.1, w.a.2)), p2(t.conn_at(w.b.1, w.b.2)));
+    if let Some(r) = s.bends.get(&(w.a, w.b)).filter(|r| !r.is_empty()) {
+        return Some(laid(a, facing(f, a), b, facing(t, b), r));
+    }
     let below = (f.pos[3].max(t.pos[3])) as f32 + 32.0;
     Some(around(s, [w.a.0, w.b.0], (a, facing(f, a)), (b, facing(t, b)), below, 0.0, 0.0))
 }

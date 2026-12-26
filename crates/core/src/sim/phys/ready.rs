@@ -15,6 +15,7 @@ struct Ready {
     wires: &'static [(&'static str, &'static str)],
 }
 const CIRCLE: &str = "plot(0.5+0.4*cos(linspace(0,2*pi,40)), 0.5+0.4*sin(linspace(0,2*pi,40)), [0 0], [0 1], [1 1], [0 1]);\ndisp('M');";
+const CHOPPER: &[(&str, &str, &str)] = &[("L", "Inductance (H)", "1e-3"), ("C", "Capacitance (F)", "1e-4"), ("Ron", "On resistance of switch and diode (Ohm)", "1e-3"), ("Vf", "Forward voltage of the diode (V)", "0.6"), ("i0", "Initial inductor current (A)", "0"), ("v0", "Initial output voltage (V)", "0")];
 const PARTS: &[Ready] = &[
     Ready {
         name: "dc motor",
@@ -51,6 +52,40 @@ const PARTS: &[Ready] = &[
             ("PMIOPort", "-", (600.0, 188.0), 2, &[("Side", "Right"), ("Port", "2")]),
         ],
         wires: &[("+/RConn1", "Ri/LConn1"), ("Ri/RConn1", "Current/LConn1"), ("Current/RConn2", "Voltage/LConn1"), ("Voltage/RConn2", "-/RConn1"), ("Current/RConn1", "Charge/LConn1"), ("Charge/RConn1", "Drop/LConn1"), ("Drop/RConn1", "Sum/LConn1"), ("Full/RConn1", "Sum/LConn2"), ("Sum/RConn1", "Voltage/RConn1")],
+    },
+    Ready {
+        name: "buck",
+        about: "Step-down converter: a switch, a diode, an inductor and a capacitor. The output is about the duty cycle times the input.",
+        display: "plot([0.1 0.9], [0.8 0.2], [0.1 0.4], [0.2 0.2], [0.6 0.9], [0.8 0.8]);",
+        params: CHOPPER,
+        blocks: &[
+            ("PMIOPort", "G", (40.0, 38.0), 0, &[("Side", "Left"), ("Port", "1")]),
+            ("PMIOPort", "+", (40.0, 98.0), 0, &[("Side", "Left"), ("Port", "2")]),
+            ("IdealSemiconductorSwitch", "Switch", (130.0, 80.0), 0, &[("Ron", "Ron"), ("Goff", "1e-8")]),
+            ("Diode", "Diode", (230.0, 170.0), 0, &[("Vf", "Vf"), ("Ron", "Ron")]),
+            ("Inductor", "L", (330.0, 87.0), 0, &[("L", "L"), ("g", "0"), ("i_L", "i0")]),
+            ("Capacitor", "C", (450.0, 170.0), 0, &[("C", "C"), ("r", "0"), ("vc", "v0")]),
+            ("PMIOPort", "out", (600.0, 98.0), 2, &[("Side", "Right"), ("Port", "3")]),
+            ("PMIOPort", "-", (600.0, 238.0), 2, &[("Side", "Right"), ("Port", "4")]),
+        ],
+        wires: &[("G/RConn1", "Switch/LConn1"), ("+/RConn1", "Switch/LConn2"), ("Switch/RConn1", "L/LConn1"), ("Switch/RConn1", "Diode/RConn1"), ("Diode/LConn1", "-/RConn1"), ("L/RConn1", "out/RConn1"), ("L/RConn1", "C/LConn1"), ("C/RConn1", "-/RConn1")],
+    },
+    Ready {
+        name: "boost",
+        about: "Step-up converter: an inductor, a switch, a diode and a capacitor. The output is about the input over one minus the duty cycle.",
+        display: "plot([0.1 0.9], [0.2 0.8], [0.1 0.4], [0.8 0.8], [0.6 0.9], [0.2 0.2]);",
+        params: CHOPPER,
+        blocks: &[
+            ("PMIOPort", "G", (40.0, 38.0), 0, &[("Side", "Left"), ("Port", "1")]),
+            ("PMIOPort", "+", (40.0, 98.0), 0, &[("Side", "Left"), ("Port", "2")]),
+            ("IdealSemiconductorSwitch", "Switch", (230.0, 160.0), 0, &[("Ron", "Ron"), ("Goff", "1e-8")]),
+            ("Diode", "Diode", (330.0, 87.0), 0, &[("Vf", "Vf"), ("Ron", "Ron")]),
+            ("Inductor", "L", (130.0, 87.0), 0, &[("L", "L"), ("g", "0"), ("i_L", "i0")]),
+            ("Capacitor", "C", (450.0, 170.0), 0, &[("C", "C"), ("r", "0"), ("vc", "v0")]),
+            ("PMIOPort", "out", (600.0, 98.0), 2, &[("Side", "Right"), ("Port", "3")]),
+            ("PMIOPort", "-", (600.0, 238.0), 2, &[("Side", "Right"), ("Port", "4")]),
+        ],
+        wires: &[("G/RConn1", "Switch/LConn1"), ("+/RConn1", "L/LConn1"), ("L/RConn1", "Switch/LConn2"), ("L/RConn1", "Diode/LConn1"), ("Switch/RConn1", "-/RConn1"), ("Diode/RConn1", "out/RConn1"), ("Diode/RConn1", "C/LConn1"), ("C/RConn1", "-/RConn1")],
     },
 ];
 

@@ -41,7 +41,7 @@ impl Block {
     /// Label, kind and direction of a port, as far as the block itself tells.
     pub fn conn(&self, right: bool, n: usize) -> Option<(String, Dom, bool)> {
         if let Some(p) = part(&self.kind) {
-            return if right { p.right } else { p.left }.get(n).map(|p| (p.0.to_string(), p.1, p.2));
+            return if right { p.right } else { p.left }.get(n).map(|p| (p.label.to_string(), p.dom, p.out));
         }
         if let Some(s) = &self.sub {
             return s.sided(right).get(n).map(|i| (plain_name(&s.blocks[i].name), Dom::Any, false));
@@ -52,7 +52,7 @@ impl Block {
     /// Where a line meets a physical port.
     pub fn conn_at(&self, right: bool, n: usize) -> (f64, f64) {
         let (w, h) = self.half();
-        if self.conns() == (1, 0) && self.kind.ends_with("Reference") {
+        if self.conns() == (1, 0) && (self.kind.ends_with("Reference") || self.kind.starts_with("AbsoluteReference")) {
             return self.turned(0.0, -h);
         }
         // They come below the signals on the same side.
@@ -86,6 +86,38 @@ impl System {
         }
         seen
     }
+    /// Corners on the way from one port to another along physical lines, if any were laid by hand.
+    pub(crate) fn way(&self, from: Pin, to: Pin) -> Vec<[f64; 2]> {
+        let (mut back, mut work, mut i) = (std::collections::BTreeMap::from([(from, from)]), vec![from], 0);
+        while i < work.len() {
+            let p = work[i];
+            for w in self.wires.iter().filter(|w| w.has(p)) {
+                let q = if w.a == p { w.b } else { w.a };
+                if !back.contains_key(&q) {
+                    back.insert(q, p);
+                    work.push(q);
+                }
+            }
+            i += 1;
+        }
+        let (mut v, mut q, mut laid) = (vec![], to, false);
+        while let Some(p) = back.get(&q).copied().filter(|p| *p != q) {
+            if let Some(r) = self.bends.get(&(p, q)) {
+                v.extend(r.iter().rev());
+                laid = true;
+            } else if let Some(r) = self.bends.get(&(q, p)) {
+                v.extend(r);
+                laid = true;
+            }
+            if let (true, Some(b)) = (p != from, self.blocks.get(&p.0)) {
+                let (x, y) = b.conn_at(p.1, p.2);
+                v.push([x, y]);
+            }
+            q = p;
+        }
+        v.reverse();
+        if laid { v } else { vec![] }
+    }
     /// What a port deals in, followed along its lines and into subsystems.
     pub fn domain(&self, p: Pin) -> Dom {
         for q in self.joined(p) {
@@ -110,6 +142,9 @@ impl System {
         let (a, b) = (self.domain(w.a), self.domain(w.b));
         if a != b && a != Dom::Any && b != Dom::Any {
             return err(format!("Ports of different kinds cannot be connected: '{}' ({}) and '{}' ({}).", self.blocks[&w.a.0].name, a.name(), self.blocks[&w.b.0].name, b.name()));
+        }
+        if (a == Dom::Link || b == Dom::Link) && !self.joined(w.a).contains(&w.b) && self.joined(w.a).len() + self.joined(w.b).len() > 2 {
+            return err("A two-way connection joins only two blocks.");
         }
         if a == Dom::Signal && b == Dom::Signal {
             let gives = |p: Pin| self.joined(p).iter().any(|q| self.blocks.get(&q.0).and_then(|b| b.conn(q.1, q.2)).is_some_and(|c| c.2));
@@ -140,6 +175,7 @@ impl System {
         let inside = |p: Pin| ids.contains(&p.0);
         let all = std::mem::take(&mut self.wires);
         s.wires = all.iter().filter(|w| inside(w.a) && inside(w.b)).copied().collect();
+        s.bends = self.bends.iter().filter(|b| inside(b.0 .0) && inside(b.0 .1)).map(|(k, v)| (*k, v.clone())).collect();
         for w in all {
             let (i, o) = match (inside(w.a), inside(w.b)) {
                 (true, true) => continue,

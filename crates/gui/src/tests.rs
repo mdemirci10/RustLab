@@ -455,7 +455,7 @@ fn every_block_draws() {
     click(&mut h, "Fit View");
     shot(&mut h, "model-blocks");
     if std::env::var_os("RUSTLAB_SHOTS").is_some() {
-        for (i, c) in [(300.0, 200.0), (850.0, 200.0), (300.0, 560.0), (850.0, 560.0), (300.0, 920.0), (850.0, 920.0), (300.0, 1280.0), (850.0, 1280.0), (300.0, 1540.0), (850.0, 1540.0), (300.0, 1800.0), (850.0, 1800.0)].iter().enumerate() {
+        for (i, c) in [(300.0, 200.0), (850.0, 200.0), (300.0, 560.0), (850.0, 560.0), (300.0, 920.0), (850.0, 920.0), (300.0, 1280.0), (850.0, 1280.0), (300.0, 1540.0), (850.0, 1540.0), (300.0, 1800.0), (850.0, 1800.0), (300.0, 2060.0), (850.0, 2060.0), (300.0, 2320.0), (850.0, 2320.0), (300.0, 2580.0), (850.0, 2580.0), (300.0, 2840.0), (850.0, 2840.0)].iter().enumerate() {
             h.state_mut().diagrams[0].look_at(egui::pos2(c.0, c.1), 1.7);
             shot(&mut h, &format!("blocks-{i}"));
         }
@@ -1025,6 +1025,22 @@ fn model_physical_lines() {
     assert_eq!(root(&h).wires.len(), 5);
     chord(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!(root(&h).wires.len(), 6);
+    // A piece of a line is pulled, stays so in a file, and goes back with undo.
+    drag(&mut h, q, q + egui::vec2(0.0, 40.0));
+    let bends = root(&h).bends.clone();
+    assert_eq!((bends.len(), root(&h).wires.len(), bends.values().next().map(|v| v.len())), (1, 6, Some(4)), "{bends:?}");
+    shot(&mut h, "physical-pulled");
+    let dir = std::env::temp_dir().join(format!("rl_wires_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["c.slx", "c.mdl"] {
+        assert!(h.state_mut().write_model(0, dir.join(f)));
+        let (m, _) = commands::read_file(&dir.join(f)).map_err(|e| e.msg).unwrap();
+        let (v, r) = (bends.values().next().unwrap(), m.root.bends.values().next().unwrap());
+        assert!(v == r || v.iter().eq(r.iter().rev()), "{f}: {v:?} {r:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    chord(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(root(&h).bends.is_empty());
     // Copy, paste, group.
     chord(&mut h, Modifiers::COMMAND, Key::A);
     h.event(egui::Event::Copy);

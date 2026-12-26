@@ -205,6 +205,20 @@ impl Reading<'_> {
             l.walk(&mut |x| ends.extend(["Src", "Dst"].iter().filter_map(|k| pin(x, k))));
             if let Some((a, rest)) = ends.split_first() {
                 o.wires.extend(rest.iter().filter(|b| *b != a).map(|b| Wire { a: *a, b: *b }));
+                if pin(l, "Src") == Some(*a) {
+                    let start = o.blocks[&a.0].conn_at(a.1, a.2);
+                    let mut todo = vec![(l, vec![[start.0, start.1]])];
+                    while let Some((x, mut path)) = todo.pop() {
+                        follow(x, &mut path);
+                        if let Some(b) = pin(x, "Dst") {
+                            let r = corners(&path, o.blocks[&b.0].conn_at(b.1, b.2));
+                            if !r.is_empty() {
+                                o.bends.insert((*a, b), r);
+                            }
+                        }
+                        todo.extend(x.all("Branch").map(|b| (b, path.clone())));
+                    }
+                }
                 continue;
             }
             let Some((from, port)) = end(l, "Src") else { continue };
@@ -215,10 +229,7 @@ impl Reading<'_> {
             let start = o.blocks[&from.0].out_at(from.1);
             let mut todo = vec![(l, vec![[start.0, start.1]])];
             while let Some((x, mut path)) = todo.pop() {
-                for d in numbers(x.get("Points").unwrap_or("")).chunks_exact(2) {
-                    let p = path[path.len() - 1];
-                    path.push([p[0] + d[0], p[1] + d[1]]);
-                }
+                follow(x, &mut path);
                 if let Some((to, port)) = end(x, "Dst") {
                     let b = &o.blocks[&to];
                     let to_port = match port.parse::<usize>() {
@@ -282,6 +293,13 @@ fn strip_tags(s: &str) -> String {
         }
     }
     o.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&nbsp;", " ").replace("&amp;", "&").trim().into()
+}
+/// Add the points of a line, written as steps.
+fn follow(x: &Elem, path: &mut Vec<[f64; 2]>) {
+    for d in numbers(x.get("Points").unwrap_or("")).chunks_exact(2) {
+        let p = path[path.len() - 1];
+        path.push([p[0] + d[0], p[1] + d[1]]);
+    }
 }
 /// Corners between the ends of a line; none when the line is straight or has one plain step.
 fn corners(path: &[[f64; 2]], end: (f64, f64)) -> Vec<[f64; 2]> {
@@ -520,20 +538,11 @@ impl Writing {
                 l.put("SrcPort", &port);
             }
             let start = a.out_at(f.1);
-            let points = |r: &[[f64; 2]]| {
-                let mut p = [start.0, start.1];
-                let d: Vec<String> = r.iter().map(|q| {
-                    let t = format!("{}, {}", tidy(q[0] - p[0]), tidy(q[1] - p[1]));
-                    p = *q;
-                    t
-                }).collect();
-                format!("[{}]", d.join("; "))
-            };
             let ends: Vec<Elem> = s.lines.iter().filter(|l| l.from == f).filter_map(|l| {
                 let b = s.blocks.get(&l.to.0)?;
                 let mut x = Elem::new("Branch");
                 if let Some(r) = s.routes.get(&l.to) {
-                    x.put("Points", &points(r));
+                    x.put("Points", &points(start, r));
                 }
                 let port = l.to.1.checked_sub(b.ports().0).and_then(|i| b.controls().get(i).map(|c| c.to_lowercase()));
                 if self.slx {
@@ -571,11 +580,21 @@ impl Writing {
             l.put("LineType", "Connection");
             put(&mut l, "Src", hub);
             let rest: Vec<Pin> = all.into_iter().filter(|p| *p != hub).collect();
+            // Lines that ran by way of another port still pass there.
+            let start = s.blocks[&hub.0].conn_at(hub.1, hub.2);
+            let bent = |x: &mut Elem, p: Pin| {
+                let r = s.way(hub, p);
+                if !r.is_empty() {
+                    x.put("Points", &points(start, &r));
+                }
+            };
             if let [p] = rest[..] {
+                bent(&mut l, p);
                 put(&mut l, "Dst", p);
             } else {
                 for p in rest {
                     let mut x = Elem::new("Branch");
+                    bent(&mut x, p);
                     put(&mut x, "Dst", p);
                     l.kids.push(x);
                 }
@@ -593,6 +612,16 @@ impl Writing {
         }
         e
     }
+}
+/// Corners as steps from where a line starts.
+fn points(start: (f64, f64), r: &[[f64; 2]]) -> String {
+    let mut p = [start.0, start.1];
+    let d: Vec<String> = r.iter().map(|q| {
+        let t = format!("{}, {}", tidy(q[0] - p[0]), tidy(q[1] - p[1]));
+        p = *q;
+        t
+    }).collect();
+    format!("[{}]", d.join("; "))
 }
 /// A difference without the noise of floating point.
 fn tidy(v: f64) -> f64 {
