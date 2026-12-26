@@ -68,14 +68,16 @@ The second command saves every figure as `out/figure_N.svg`.
   GIF, BMP, TIFF)
 - **Plots**: lines, scatter, bars, histograms, areas, pies, error bars, contours, surfaces,
   meshes, images, quiver, polar, log axes, subplots, legends, colour maps; saved as PNG or SVG
+- **Figures** can be zoomed, and two cursors show the values of all lines, their differences,
+  and the least, greatest, mean and RMS value between them
 - **Windows of your own**: `uicontrol`, `uifigure` and its components, menus, tabs, grid
   layouts, dialogs, timers, and apps written as `matlab.apps.AppBase` classes; see
   [interface.m](examples/interface.m)
 - **Toolbox functions**: control systems (`tf`, `ss`, `bode`, `margin`, `lqr`, `pidtune`),
   signal processing (filter design, spectra, resampling), statistics (distributions, tests,
   regression, clustering), optimization (`linprog`, `quadprog`, `fmincon`, `lsqnonlin`, `ga`),
-  curve fitting, stiff and boundary value problems, and image processing; see
-  [toolboxes.m](examples/toolboxes.m)
+  curve fitting, stiff and boundary value problems, image processing, and digital modulation
+  (`qammod`, `pskmod`, `awgn`, `biterr`); see [toolboxes.m](examples/toolboxes.m)
 - **Symbolic math**: `syms`, `solve`, `diff`, `int`, `limit`, `taylor`, `dsolve`, `laplace`,
   `fourier`, `ztrans`, `simplify`, `factor`, matrices, `vpa`, `latex` and `matlabFunction`; see
   [symbolic.m](examples/symbolic.m)
@@ -95,11 +97,18 @@ saved one or shows an example. Opening a `.slx` or `.mdl` file, such as
   pull lines from port to port, bend and branch them, name and log signals; notes, colours,
   rotation, commenting out; undo, copy and paste, subsystems, automatic arrangement, a model
   explorer, and scopes and displays that follow a running simulation
-- **About 170 blocks**: sources, sinks, continuous and discrete systems, PID, maths, matrices,
-  logic, lookup tables, buses, data types, signal routing, MATLAB functions, S-functions
-  written in the MATLAB language, and subsystems that are enabled, triggered, called or iterated
-- **State charts** with nested states, junctions, conditions and `after`, in an editor of their
-  own that shows the active state
+- **About 260 signal blocks**: sources, sinks, continuous and discrete systems, PID, maths,
+  matrices, logic, lookup tables, buses, data types with fixed-point numbers (`fixdt`), signal
+  routing, MATLAB functions, System objects, S-functions, and subsystems that are enabled,
+  triggered, called or iterated; and from the add-on libraries, blocks for control systems,
+  signal processing, communications and flip-flops
+- **Physical networks** in the style of Simscape: about 80 electrical, mechanical, thermal and
+  hydraulic parts with units, connected by lines without a direction and solved together with
+  the signals; see [motor_speed.mdl](examples/motor_speed.mdl)
+- **State charts** in the style of Stateflow: nested and parallel states, history, junctions,
+  events, timing (`after`, `every`, `temporalCount`), flow-chart and MATLAB functions, truth
+  tables and subcharts, in an editor of their own that shows the active states; see
+  [crossing.mdl](examples/crossing.mdl)
 - **Reuse**: masks, libraries of your own with linked blocks, and model references
 - **Simulation**: variable-step (`ode45`, `ode23`, `ode113`, `ode15s`, `ode23s`, `ode23t`,
   `ode23tb`), fixed-step (`ode1` to `ode5`, `ode8`, `ode14x`) and discrete solvers, several
@@ -113,13 +122,20 @@ Its limits:
 
 - `.slx` files are written from public knowledge of the format and have **not** been tried in
   Simulink itself. Blocks RustLab does not know stay in the model as placeholders, with a
-  warning, and are kept when saving.
-- Stateflow charts in existing files are not read, and Simulink does not see charts made here.
-  Charts have no parallel states.
-- `fixdt` types give a warning, and the block computes with the type of its inputs.
-- Scopes are plain figure windows, without cursors, triggers or measurements.
-- Physical modelling (Simscape), code generation, accelerator and external modes, compiled
-  S-functions, the MATLAB System block, model workspaces and the add-on blocksets are missing.
+  warning, and are kept when saving. The same holds for charts, physical parts and the add-on
+  blocks: their form in files comes from public knowledge and is not tested with real files.
+- Fixed-point arithmetic without an output type of its own is done in double precision, and
+  logged values are plain numbers, not `fi` objects.
+- Charts have no state transition tables, atomic subcharts, `enter`, `exit` and `change`
+  events, `count`, `duration`, edge operators, enumerated data or access from programs
+  through `Stateflow` objects.
+- Physical networks have only basic parts, with single values as physical signals: no
+  semiconductors beyond the diode, and no gas, magnetic, multibody or three-phase parts. There
+  is no start from steady state and no local solver, and the lines cannot be bent by hand. Stiff
+  circuits need `ode15s`, `ode23t` or `ode23s`.
+- Of the add-on libraries only the most used blocks exist. Aerospace, vehicle, radar, vision and
+  other blocksets are missing.
+- Scopes have no triggers. Accelerator and external modes and model workspaces are missing.
 
 ## What does not work yet
 
@@ -129,7 +145,8 @@ Its limits:
   - images: `watershed`, `imwarp` and registration, `adapthisteq`, `radon`, `imfindcircles`
   - statistics: machine learning, `fitglm`, `fitnlm`, `anovan`, `multcompare`
   - optimization: problems written with `optimvar`, `gamultiobj`, `GlobalSearch`, `dde23`
-  - and all other toolboxes, such as deep learning, communications and Simscape
+  - communications: channel coding, OFDM, synchronization and channel models
+  - and all other toolboxes, such as deep learning
 - **Symbolic math**: inequalities, `ReturnConditions`, Airy and Bessel type equations, and some
   definite integrals and sums, which stay unevaluated. Of assumptions such as `x > 5` only the
   sign is kept. Symbolic values cannot be saved in MAT-files.

@@ -442,7 +442,7 @@ fn every_block_draws() {
 #[test]
 fn example_models_open() {
     let mut h = start();
-    for n in ["bouncing_ball", "pid_control", "motor_speed"] {
+    for n in ["bouncing_ball", "pid_control", "motor_speed", "crossing"] {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../examples/{n}.mdl"));
         h.state_mut().open_doc(&p);
         idle(&mut h);
@@ -450,6 +450,17 @@ fn example_models_open() {
         shot(&mut h, n);
         let d = &h.state().diagrams;
         assert_eq!((d.len(), d[0].model.name.as_str(), d[0].model.dirty), (1, n, false), "{}", text(&h));
+        if n == "crossing" {
+            let c = spot(&h, "Crossing", None);
+            click_at(&mut h, c, 2);
+            shot(&mut h, "crossing-chart");
+            h.get_all_by_label("Run").last().unwrap().click();
+            h.run_steps(2);
+            idle(&mut h);
+            assert!(h.state().diagrams[0].error.is_empty(), "{}", h.state().diagrams[0].error);
+            shot(&mut h, "crossing-run");
+            h.state_mut().figs.clear();
+        }
         h.state_mut().close_model(0);
         h.run_steps(2);
     }
@@ -1053,4 +1064,14 @@ fn model_charts_with_parallel_states() {
     on.sort();
     assert_eq!(on, ["P", "P.P1", "Q", "Q.R", "S", "S.S1"]);
     shot(&mut h, "chart-parallel");
+}
+#[test]
+fn physical_turned_dark() {
+    let mut h = start();
+    h.ctx.set_theme(egui::Theme::Dark);
+    console(&mut h, "new_system('c'); r = {'right','down','left','up'}; \
+        for i = 1:4, add_block('Resistor', ['c/R' num2str(i)], 'Position', [80+110*i 60 130+110*i 96], 'Orientation', r{i}); add_block('Voltage Sensor', ['c/U' num2str(i)], 'Position', [80+110*i 160 120+110*i 200], 'Orientation', r{i}); add_line('c', ['R' num2str(i) '/RConn1'], ['U' num2str(i) '/LConn1']); end, open_system('c')");
+    h.run_steps(3);
+    shot(&mut h, "physical-turned");
+    assert_eq!(root(&h).wires.len(), 4, "{}", text(&h));
 }

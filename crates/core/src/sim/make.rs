@@ -517,12 +517,24 @@ impl Builder<'_> {
             "Sin" => {
                 Op::Sine { amp: a.vec("Amplitude")?, bias: a.vec("Bias")?, freq: a.vec("Frequency")?, phase: a.vec("Phase")? }
             }
-            "DiscretePulseGenerator" => {
+            "DiscretePulseGenerator" if a.is("PulseType", "Time based") => {
                 let (period, w) = (a.num("Period")?, a.num("PulseWidth")?);
                 if !(period > 0.0 && period.is_finite() && (0.0..=100.0).contains(&w)) {
                     return a.fail("the period must be positive and the pulse width between 0 and 100.");
                 }
                 Op::Pulse { amp: a.vec("Amplitude")?, period, width: period * w / 100.0, delay: a.num("PhaseDelay")? }
+            }
+            "DiscretePulseGenerator" => {
+                let ts = a.vec("SampleTime")?.first().copied().unwrap_or(0.0);
+                if !(ts > 0.0 && ts.is_finite()) {
+                    return a.fail("a sample based pulse needs a positive sample time.");
+                }
+                let (n, w, d) = (a.whole("Period", 1.0, 1e15)? as f64, a.whole("PulseWidth", 0.0, 1e15)? as f64, a.whole("PhaseDelay", 0.0, 1e15)? as f64);
+                if w > n {
+                    return a.fail("the pulse cannot be wider than the period.");
+                }
+                // Half a sample early, so that rounding of the time does not matter.
+                Op::Pulse { amp: a.vec("Amplitude")?, period: n * ts, width: w * ts, delay: (d - 0.5) * ts }
             }
             "SignalGenerator" => {
                 let (amp, f) = (a.num("Amplitude")?, a.num("Frequency")?);
@@ -1066,7 +1078,8 @@ impl Builder<'_> {
                 None => return err_id("Simulink:Engine:Unsupported", format!("Block '{path}' of type '{k}' is not supported.")),
             },
         };
-        let period = ["SampleTime", "tsamp", "samptime", "sample_time", "OutPortSampleTime"].into_iter().find(|n| spec(k).is_some_and(|s| s.params.iter().any(|p| p.name == *n))).or((["BandLimitedNoise", "FirstOrderHold"].contains(&k)).then_some("Ts"));
+        let timed = k == "DiscretePulseGenerator" && b.get("PulseType") == "Time based";
+        let period = ["SampleTime", "tsamp", "samptime", "sample_time", "OutPortSampleTime"].into_iter().find(|n| spec(k).is_some_and(|s| s.params.iter().any(|p| p.name == *n)) && !timed).or((["BandLimitedNoise", "FirstOrderHold"].contains(&k)).then_some("Ts"));
         if let Some(n) = period {
             let text = b.get(n).trim().to_string();
             if !text.is_empty() {
